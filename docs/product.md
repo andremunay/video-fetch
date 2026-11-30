@@ -1,0 +1,23 @@
+# First release
+
+Double-click the Windows launcher, paste one HTTP(S) page URL, and see progress followed by the paths to the saved video and HTML dump. A single-video page should need no further input. Use ordinary code for every decision. Proposed scope is public, on-demand video, including HLS and direct MP4. Authenticated sessions, DRM, live recording and batch downloads are outside the initial acceptance suite.
+
+## What to save and how to find the video
+
+For an HTML page, save the original response body after HTTP content decoding as page.dump in the run's output folder. Preserve it even if discovery fails. Use the final response URL and document base when resolving relative links. Look for media sources in markup and player configuration. A direct media URL can proceed straight to the downloader.
+
+When the static page is inconclusive, open the page in a browser with request observation active before navigation. Allow scripts to run, inspect player frames, and activate a recognizable Play control if necessary. Save the rendered page separately as rendered.dump. The original and rendered HTML answer different questions. A player can request an HLS playlist while exposing only a blob URL in the document. Inspect media responses as well as the DOM, recognize manifest content even without a filename suffix, and bound the wait for discovery.
+
+Deduplicate sources belonging to the same video and prefer its master playlist over an individual rendition or segment. Carry over required playback context for the selected origin. If several unrelated videos remain plausible, show a labeled choice and download only the selected one. If no source is found, show the stage that failed and the available dump path.
+
+## Quality and outputs
+
+Use yt-dlp's best available video and audio under its quality ordering, allowing separate streams and combined formats. Use FFmpeg for merging when required and retain source quality. Record selected format identifiers and output path. A successful run has a finished playable file, including sound when supplied. Proposed default destination is a fresh folder per run under the user's Downloads/Video Fetch directory. Repeated runs preserve earlier files.
+
+## Public sample
+
+The Mux test index links to multiple titles. Select **Big Buck Bunny - adaptive qualities** for the static-page test. Its master playlist advertised five variants when inspected on November 30, 2026, with a maximum resolution of 1920×1080. Re-read the manifest when testing. The separate 480p link is a rendition of the same movie. [Mux HTML test page](https://test-streams.mux.dev/) · [Adaptive master playlist](https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8)
+
+Big Buck Bunny © 2008 Blender Foundation, www.bigbuckbunny.org. The film is licensed under CC BY 3.0. Retain attribution and preserve the credits when sharing the complete film. [Blender license and credit instructions](https://peach.blender.org/about/) · [License](https://creativecommons.org/licenses/by/3.0/)
+
+Use a short locally generated clip in a controlled player for the Play-triggered case. The Mux index establishes static discovery and public interoperability. A local player makes timing and expected request behavior independently testable.
