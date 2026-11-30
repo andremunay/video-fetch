@@ -1,0 +1,393 @@
+"""Save the original page and report statically discoverable video URLs."""
+
+import codecs
+import ctypes
+from dataclasses import dataclass
+from datetime import datetime
+from email.message import Message
+import gzip
+from html.parser import HTMLParser
+from http.client import HTTPException
+import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
+import re
+import sys
+from tempfile import mkdtemp
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
+import zlib
+
+
+REQUEST_TIMEOUT = 10
+RETRIEVAL_TIMEOUT = 30
+HTML_TYPES = {"text/html", "application/xhtml+xml"}
+GENERIC_TYPES = {"", "application/octet-stream", "binary/octet-stream", "text/plain"}
+MEDIA_TYPES = {
+    "application/mpegurl": "HLS",
+    "application/vnd.apple.mpegurl": "HLS",
+    "application/x-mpegurl": "HLS",
+    "audio/mpegurl": "HLS",
+    "audio/x-mpegurl": "HLS",
+    "video/mp4": "MP4",
+}
+SCRIPT_LITERAL = re.compile(r'''(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)''')
+SCRIPT_ESCAPE = re.compile(r"\\(?:u([\da-fA-F]{4})|x([\da-fA-F]{2})|(.))")
+META_TAG = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    url: str
+    kind: str
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class FetchedPage:
+    url: str
+    headers: Message
+    body: bytes
+
+
+def http_url(value: str) -> str:
+    """Validate the URL and encode characters that cannot be sent as written."""
+    try:
+        if any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError
+        if any(character.isspace() for character in parts.netloc) or parts.username is not None:
+            raise ValueError
+        authority = parts.netloc.encode("idna").decode("ascii")
+        # Accessing port validates that an explicit port is in range and numeric.
+        _ = parts.port
+        return parts._replace(
+            netloc=authority,
+            path=quote(parts.path, safe="/%:@!$&'()*+,;="),
+            query=quote(parts.query, safe="/%?:@!$&'()*+,;=[]"),
+            fragment=quote(parts.fragment, safe="/%?:@!$&'()*+,;=[]"),
+        ).geturl()
+    except ValueError:
+        raise ValueError("Enter a complete HTTP or HTTPS URL.") from None
+
+
+def media_kind(url: str, content_type: str = "") -> str | None:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if mime in MEDIA_TYPES:
+        return MEDIA_TYPES[mime]
+    path = unquote(urlsplit(url).path).lower()
+    if path.endswith(".m3u8"):
+        return "HLS"
+    if path.endswith(".mp4"):
+        return "MP4"
+    return None
+
+
+class HTTPRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = http_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str) -> Candidate | FetchedPage:
+    request = Request(url, headers={"Accept-Encoding": "gzip, deflate", "User-Agent": "Video Fetch/1"})
+    with build_opener(HTTPRedirects()).open(request, timeout=REQUEST_TIMEOUT) as response:
+        final_url = response.url
+        # An explicit HTML response takes precedence over a media-looking URL.
+        mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
+        kind = MEDIA_TYPES.get(mime)
+        if mime in GENERIC_TYPES:
+            kind = media_kind(final_url)
+        if kind:
+            return Candidate(final_url, kind)
+        if mime not in HTML_TYPES and mime not in GENERIC_TYPES:
+            raise ValueError(f"Unsupported response type: {mime}.")
+        body = response.read()
+        if response.status == 206:
+            raise ValueError("The server returned only part of the page.")
+        return FetchedPage(final_url, response.headers, body)
+
+
+def fetch_with_deadline(url: str) -> Candidate | FetchedPage:
+    results = SimpleQueue()
+
+    def retrieve():
+        try:
+            results.put(fetch(url))
+        except Exception as error:
+            results.put(error)
+
+    # A socket timeout alone permits a server to keep the window waiting by
+    # sending small pieces of the response before each socket timeout expires.
+    Thread(target=retrieve, daemon=True).start()
+    try:
+        result = results.get(timeout=RETRIEVAL_TIMEOUT)
+    except Empty:
+        raise TimeoutError(f"The server did not finish responding within {RETRIEVAL_TIMEOUT} seconds.") from None
+    if isinstance(result, Exception):
+        raise result
+    return result
+
+
+def decode_content(body: bytes, encoding: str) -> bytes:
+    for coding in reversed(encoding.lower().split(",")):
+        coding = coding.strip()
+        if coding in {"gzip", "x-gzip"}:
+            body = gzip.decompress(body)
+        elif coding == "deflate":
+            try:
+                body = zlib.decompress(body)
+            except zlib.error:
+                body = zlib.decompress(body, -zlib.MAX_WBITS)
+        elif coding and coding != "identity":
+            raise ValueError(f"Unsupported HTTP content encoding: {coding}.")
+    return body
+
+
+def downloads_folder() -> Path:
+    if os.name != "nt":
+        return Path.home() / "Downloads"
+
+    folder_id = UUID("374DE290-123F-4565-9164-39C4925E467B")  # Windows Downloads
+    guid = (ctypes.c_byte * 16).from_buffer_copy(folder_id.bytes_le)
+    path = ctypes.c_wchar_p()
+    shell = ctypes.windll.shell32
+    ole = ctypes.windll.ole32
+    ole.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    ole.CoInitializeEx.restype = ctypes.c_long
+    shell.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    shell.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole.CoTaskMemFree.restype = None
+    dont_verify = 0x00004000  # Resolve the configured location even if it does not exist yet.
+    initialized = ole.CoInitializeEx(None, 2) >= 0  # COINIT_APARTMENTTHREADED
+    try:
+        if shell.SHGetKnownFolderPath(guid, dont_verify, None, ctypes.byref(path)) != 0 or not path.value:
+            raise OSError("Windows could not locate your Downloads folder.")
+        return Path(path.value)
+    finally:
+        ole.CoTaskMemFree(path)
+        if initialized:
+            ole.CoUninitialize()
+
+
+def save_dump(body: bytes) -> Path:
+    output = downloads_folder() / "Video Fetch"
+    output.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_")
+    dump = Path(mkdtemp(prefix=stamp, dir=output)) / "page.dump"
+    dump.write_bytes(body)
+    return dump
+
+
+def script_urls(script: str):
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+    def decode_escape(match):
+        unicode_hex, byte_hex, character = match.groups()
+        if unicode_hex or byte_hex:
+            return chr(int(unicode_hex or byte_hex, 16))
+        return escapes.get(character, character)
+
+    for match in SCRIPT_LITERAL.finditer(script):
+        value = match["value"]
+        if match["quote"] == "`" and "${" in value:
+            continue
+        yield SCRIPT_ESCAPE.sub(decode_escape, value)
+
+
+class MediaMarkup(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.bases = []
+        self.sources = []
+        self.charsets = []
+        self.anchor = None
+        self.anchor_text = []
+        self.video_label = ""
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        label = attributes.get("aria-label") or attributes.get("title") or ""
+        if tag == "base" and "href" in attributes:
+            self.bases.append(attributes["href"] or "")
+        if tag == "a":
+            self.finish_anchor()
+            self.anchor = (attributes.get("href"), attributes.get("type") or "", label)
+        if tag == "video":
+            self.video_label = label
+        if tag in {"video", "source", "iframe", "embed"}:
+            if tag == "source" and not label:
+                label = self.video_label
+            self.sources.append((attributes.get("src"), attributes.get("type") or "", label))
+        if tag == "link":
+            self.sources.append((attributes.get("href"), attributes.get("type") or "", label))
+        if tag == "meta":
+            self.read_meta(attributes)
+        if tag == "script":
+            self.in_script = True
+        for name in ("data-setup", "data-config"):
+            if attributes.get(name):
+                self.add_script_urls(attributes[name], label)
+
+    def read_meta(self, attributes):
+        content = attributes.get("content") or ""
+        key = (attributes.get("property") or attributes.get("name") or "").lower()
+        if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
+            self.sources.append((content, "", ""))
+        if attributes.get("charset"):
+            self.charsets.append(attributes["charset"])
+        if (attributes.get("http-equiv") or "").lower() == "content-type":
+            header = Message()
+            header["Content-Type"] = content
+            self.charsets.append(header.get_content_charset())
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.add_script_urls(data, "")
+        elif self.anchor:
+            self.anchor_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.finish_anchor()
+        if tag == "script":
+            self.in_script = False
+        if tag == "video":
+            self.video_label = ""
+
+    def finish_anchor(self):
+        if self.anchor:
+            url, mime, label = self.anchor
+            self.sources.append((url, mime, label or "".join(self.anchor_text)))
+            self.anchor = None
+            self.anchor_text.clear()
+
+    def add_script_urls(self, script, label):
+        for url in script_urls(script):
+            self.sources.append((url, "", label))
+
+
+def decode_html(body: bytes, charset: str | None) -> str:
+    for bom, encoding in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
+        if body.startswith(bom):
+            return body.decode(encoding, errors="replace")
+    prescan = MediaMarkup()
+    for match in META_TAG.finditer(body[:1024].decode("latin-1")):
+        prescan.feed(match[0])
+    for encoding in (charset, *prescan.charsets):
+        if encoding:
+            try:
+                codec = codecs.lookup(encoding).name
+                if codec in {"iso8859-1", "ascii"}:
+                    codec = "cp1252"
+                return body.decode(codec, errors="replace")
+            except (LookupError, ValueError):
+                continue
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body.decode("cp1252", errors="replace")
+
+
+def resolve_url(base: str, reference: str) -> str | None:
+    try:
+        return http_url(urljoin(base, reference.strip()))
+    except ValueError:
+        return None
+
+
+def display_label(label: str) -> str:
+    return "".join(character for character in " ".join(label.split()) if character.isprintable())
+
+
+def discover(html: str, final_url: str) -> list[Candidate]:
+    markup = MediaMarkup()
+    markup.feed(html)
+    markup.close()
+    markup.finish_anchor()
+    base_url = final_url
+    for reference in markup.bases:
+        base = resolve_url(final_url, reference)
+        if base:
+            base_url = base
+            break
+
+    candidates = {}
+    for reference, mime, label in markup.sources:
+        if not reference or not (url := resolve_url(base_url, reference)):
+            continue
+        if kind := media_kind(url, mime):
+            previous = candidates.get(url)
+            label = display_label(label)
+            if previous is None or (not previous.label and label):
+                candidates[url] = Candidate(url, kind, label)
+    return list(candidates.values())
+
+
+def main() -> int:
+    print("Video Fetch")
+    try:
+        url = http_url(input("Paste a video page or direct media URL and press Enter: ").strip())
+    except (EOFError, ValueError):
+        print("Input error: Enter a complete HTTP or HTTPS URL.")
+        return 1
+
+    print(f"Fetching {url}", flush=True)
+    try:
+        result = fetch_with_deadline(url)
+    except HTTPError as error:
+        error.close()
+        print(f"Page retrieval failed: HTTP {error.code} returned for {error.url}")
+        return 1
+    except (OSError, HTTPException, ValueError) as error:
+        print(f"Page retrieval failed: {error}")
+        return 1
+
+    print(f"Final URL: {result.url}")
+    if isinstance(result, Candidate):
+        print(f"Direct media ({result.kind}): {result.url}")
+        return 0
+
+    try:
+        body = decode_content(result.body, ",".join(result.headers.get_all("Content-Encoding", [])))
+    except (OSError, EOFError, ValueError, zlib.error) as error:
+        print(f"HTTP content decoding failed: {error}")
+        return 1
+    try:
+        dump = save_dump(body)
+    except OSError as error:
+        print(f"Could not save page.dump: {error}")
+        return 1
+
+    print(f"Saved HTML: {dump}", flush=True)
+    try:
+        html = decode_html(body, result.headers.get_content_charset())
+        candidates = discover(html, result.url)
+    except (AssertionError, ValueError) as error:
+        print(f"Static discovery failed while reading the page: {display_label(str(error))}")
+        return 1
+    if not candidates:
+        print("Static discovery found no HLS or MP4 sources in this page.")
+        return 0
+    print("Static candidates:")
+    for candidate in candidates:
+        filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
+        label = candidate.label or display_label(filename) or "Media source"
+        print(f"  [{candidate.kind}] {label}: {candidate.url}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nVideo Fetch was cancelled.")
+        sys.exit(1)
