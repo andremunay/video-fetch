@@ -497,9 +497,6 @@ def main() -> int:
             print(f"Browser discovery failed: {error}")
             print(f"Original HTML: {dump}")
             return 1
-        finally:
-            if rendered.exists():
-                print(f"Rendered HTML: {rendered}")
         print("Browser candidates:")
     for candidate in candidates:
         filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])

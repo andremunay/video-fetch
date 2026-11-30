@@ -2,17 +2,22 @@
 
 import asyncio
 import contextlib
+import gzip
 from importlib.util import find_spec
+from io import StringIO
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic, sleep
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from browser_discovery import BrowserDiscoveryError, MAX_MANIFEST_BYTES, ObservedMedia, discover_browser, inspect_response
-from step2_fixture import PlayerServer
-from video_fetch import Candidate
+from step2_fixture import MASTER, PlayerHandler, PlayerServer
+from video_fetch import Candidate, SNIFF_BYTES
+import browser_discovery
+import video_fetch
 
 
 class GroupingTests(unittest.TestCase):
@@ -47,6 +52,52 @@ class GroupingTests(unittest.TestCase):
                 self.assertEqual(bool(media.candidates()), expected)
                 response.body.assert_not_awaited()
 
+    def test_known_segments_skip_body_but_child_playlist_is_parsed(self):
+        media = ObservedMedia()
+        master = "https://media.example/master"
+        media.manifest(master, b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n")
+        def response(name, body):
+            item = Mock(ok=True, from_service_worker=False, url="https://media.example/" + name, headers={
+                "content-type": "application/octet-stream", "content-length": str(len(body)),
+            })
+            item.request.redirected_from = None
+            item.finished = AsyncMock()
+            item.request.sizes = AsyncMock(return_value={"responseBodySize": len(body)})
+            item.body = AsyncMock(return_value=body)
+            return item
+        child = response("child", b'#EXTM3U\n#EXT-X-MAP:URI="init"\npart.ts\n')
+        asyncio.run(inspect_response(child, media))
+        child.body.assert_awaited_once()
+        for name in ("part.ts", "init"):
+            segment = response(name, b"\0\0\0\x18ftypisom")
+            asyncio.run(inspect_response(segment, media))
+            segment.finished.assert_not_awaited()
+            segment.body.assert_not_awaited()
+        trailer = response("trailer", b"\0\0\0\x18ftypisom")
+        asyncio.run(inspect_response(trailer, media))
+        self.assertEqual(media.candidates(), [Candidate(master, "HLS master"), Candidate(trailer.url, "MP4")])
+
+
+class RegressionHandler(PlayerHandler):
+    def do_GET(self):
+        route = self.server.routes.get(self.path)
+        if route is None:
+            return super().do_GET()
+        self.server.requests.append(self.path)
+        if callable(route):
+            return route(self)
+        mime, body = route
+        self.reply(mime, body)
+
+    do_POST = do_GET
+
+    def reply(self, mime, body, **headers):
+        self.send_response(200)
+        for key, value in {"Content-Type": mime, "Content-Length": str(len(body)), **headers}.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
 
 @unittest.skipUnless(find_spec("playwright") and which("ffmpeg"), "Requires Playwright Chromium and FFmpeg")
 class BrowserPlayerTests(unittest.TestCase):
@@ -55,6 +106,10 @@ class BrowserPlayerTests(unittest.TestCase):
         cls.assets = TemporaryDirectory()
         cls.addClassCleanup(cls.assets.cleanup)
         cls.server = PlayerServer(cls.assets.name)
+        assets = Path(cls.assets.name)
+        cls.movie = ((assets / "init.mp4").read_bytes() + (assets / "index0.m4s").read_bytes()
+                     + (MAX_MANIFEST_BYTES + 8).to_bytes(4) + b"free" + bytes(MAX_MANIFEST_BYTES))
+        cls.server.RequestHandlerClass = RegressionHandler
         cls.addClassCleanup(cls.server.server_close)
         thread = Thread(target=cls.server.serve_forever, daemon=True)
         thread.start()
@@ -64,15 +119,15 @@ class BrowserPlayerTests(unittest.TestCase):
 
     def setUp(self):
         self.server.requests.clear()
+        self.server.routes = {}
         output = TemporaryDirectory()
         self.addCleanup(output.cleanup)
         self.rendered = Path(output.name) / "rendered.dump"
 
-    def scan(self, path):
-        from io import StringIO
+    def scan(self, path, timeout=12):
         with contextlib.redirect_stdout(StringIO()):
             try:
-                return discover_browser(self.origin + path, self.rendered, timeout=12)
+                return discover_browser(self.origin + path, self.rendered, timeout=timeout)
             except BrowserDiscoveryError as error:
                 if "Chromium is missing" in str(error):
                     self.skipTest(str(error))
@@ -94,3 +149,248 @@ class BrowserPlayerTests(unittest.TestCase):
         ])
         self.assertIn("/startup", self.server.requests)
         self.assertNotIn("/unexpected-click", self.server.requests)
+
+    def page(self, html, path="/case"):
+        self.server.routes[path] = ("text/html; charset=utf-8", html.encode("utf-8"))
+
+    def test_trailer_preview_and_covered_button_leave_feature_playable(self):
+        self.page("""<script>
+            addEventListener('DOMContentLoaded', () => {
+                const a = document.createElement('a');
+                a.href = '/catalog/' + 'trailer.m3u8'; a.textContent = 'Trailer';
+                document.body.append(a);
+            });
+        </script>
+        <iframe src="/preview"></iframe>
+        <div style="position:relative; width:max-content"><button>Play</button>
+        <div style="position:absolute;inset:0"></div></div>
+        <button onclick="fetch('/startup')">Play video</button>""")
+        self.page("<script>fetch('/preview-file')</script>", "/preview")
+        self.server.routes["/preview-file"] = ("video/mp4", b"Preview")
+        self.assertCountEqual(self.scan("/case"), [
+            Candidate(self.origin + self.server.master, "HLS master"),
+            Candidate(self.origin + "/catalog/trailer.m3u8", "HLS", "Trailer"),
+            Candidate(self.origin + "/preview-file", "MP4"),
+        ])
+        self.assertEqual(self.server.requests.count("/startup"), 1)
+
+    def test_detached_first_control_leaves_frame_reachable(self):
+        self.page("""<button>Play</button><iframe src="/feature"></iframe>""")
+        self.page("""<button onclick="fetch('/startup')">Play video</button>""", "/feature")
+        from playwright.async_api import Locator
+        visible = Locator.is_visible
+        removed = []
+        async def detach_first(locator):
+            result = await visible(locator)
+            if result and not removed:
+                await locator.evaluate("button => button.remove()")
+                removed.append(True)
+            return result
+        with patch.object(Locator, "is_visible", detach_first):
+            self.assertEqual(self.scan("/case", timeout=7), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertEqual(removed, [True])
+
+    def test_automatic_preview_master_shares_frame_with_idle_feature_player(self):
+        self.page("""<section><video></video></section><section><video id="feature"></video>
+            <button aria-controls="feature" onclick="fetch('/startup')">Play video</button></section>
+            <script>fetch('/ad')</script>""")
+        self.server.routes["/ad"] = ("application/octet-stream", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nad-child\n")
+        self.assertCountEqual(self.scan("/case"), [
+            Candidate(self.origin + "/ad", "HLS master"), Candidate(self.origin + self.server.master, "HLS master"),
+        ])
+        self.assertEqual(self.server.requests.count("/startup"), 1)
+
+    def test_failed_native_play_attempt_leaves_sibling_reachable(self):
+        self.page("""<video controls></video><video controls></video><script>
+            const [first, second] = document.querySelectorAll('video');
+            first.play = () => { throw new Error('Player detached'); };
+            second.play = async () => { await fetch('/startup'); };
+        </script>""")
+        self.assertEqual(self.scan("/case", timeout=7), [Candidate(self.origin + self.server.master, "HLS master")])
+
+    def test_late_handler_retries_then_stops_after_feature_starts(self):
+        self.page("""<button>Play</button><script>
+            const button = document.querySelector('button');
+            button.addEventListener('click', () => fetch('/attempt'));
+            setTimeout(() => button.onclick = () => fetch('/startup'), 1800);
+        </script>""")
+        self.server.routes["/attempt"] = ("text/plain", b"ok")
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertGreaterEqual(self.server.requests.count("/attempt"), 2)
+        self.assertEqual(self.server.requests.count("/startup"), 1)
+
+    def test_issued_master_with_late_headers_groups_immediate_child(self):
+        self.page("""<script>fetch('/slow-master'); fetch('/child');</script>""")
+        self.server.routes["/child"] = ("application/octet-stream", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+        def slow(handler):
+            sleep(2.6)
+            handler.reply("application/octet-stream", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n")
+        self.server.routes["/slow-master"] = slow
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/slow-master", "HLS master")])
+
+    def test_unfinished_generic_body_does_not_delay_master_to_discovery_timeout(self):
+        self.page("""<script>fetch('/unfinished'); fetch('/startup');</script>""")
+        release = Event()
+        self.addCleanup(release.set)
+        def unfinished(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.end_headers()
+            handler.wfile.write(b"pending")
+            handler.wfile.flush()
+            release.wait(15)
+        self.server.routes["/unfinished"] = unfinished
+        start = monotonic()
+        self.assertEqual(self.scan("/case", timeout=12), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertLess(monotonic() - start, 9)
+
+    def test_single_use_blob_mp4_inspects_only_prefix_and_preserves_playback(self):
+        seen = []
+        def single_use(handler):
+            seen.append((handler.headers.get("Cookie"), handler.headers.get("X-Player"), handler.headers.get("Range")))
+            if len(seen) != 1 or seen[-1][:2] != ("ticket=issued", "yes"):
+                return handler.send_error(403)
+            handler.reply("application/octet-stream", self.movie)
+        self.server.routes["/play?id=42"] = single_use
+        self.page("""<video muted playsinline></video><button>Play video</button><script>
+            document.cookie='ticket=issued';
+            document.querySelector('button').onclick=async () => {
+                const response=await fetch('/play?id=42',{headers:{'X-Player':'yes'}});
+                const video=document.querySelector('video');
+                video.src=URL.createObjectURL(new Blob([await response.blob()], {type:'video/mp4'}));
+                await video.play(); document.body.dataset.playing='yes';
+            }
+        </script>""")
+        lengths = []
+        original = browser_discovery.inspect_body
+        def measure(media, url, body):
+            if url.endswith("/play?id=42"):
+                lengths.append(len(body))
+            return original(media, url, body)
+        with patch.object(browser_discovery, "inspect_body", measure):
+            self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/play?id=42", "MP4")])
+        self.assertEqual(seen, [("ticket=issued", "yes", None)])
+        self.assertEqual(len(lengths), 1)
+        self.assertLessEqual(lengths[0], SNIFF_BYTES)
+        self.assertIn('data-playing="yes"', self.rendered.read_text(encoding="utf-8"))
+
+    def test_compressed_post_and_large_decoded_binary_never_copy_whole_responses(self):
+        self.page("""<script>
+            fetch('/signed', {method:'POST'}).then(r=>r.text());
+            fetch('/large').then(r=>r.arrayBuffer());
+        </script>""")
+        calls = []
+        def manifest(handler):
+            calls.append(handler.command)
+            handler.reply("application/octet-stream", gzip.compress(MASTER), **{"Content-Encoding": "gzip"})
+        self.server.routes["/signed"] = manifest
+        huge = b"padding" * 380826
+        self.server.routes["/large"] = lambda handler: handler.reply(
+            "application/octet-stream", gzip.compress(huge), **{"Content-Encoding": "gzip"})
+        from playwright.async_api import Response
+        with patch.object(Response, "body", AsyncMock(side_effect=AssertionError("Unbounded response.body()"))) as body:
+            self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/signed", "HLS master")])
+        body.assert_not_awaited()
+        self.assertEqual(calls, ["POST"])
+        self.assertEqual(self.server.requests.count("/large"), 1)
+
+    def test_unknown_length_compressed_xhr_post_preserves_original_request(self):
+        self.page("""<script>
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', '/single'); xhr.send('ticket');
+        </script>""")
+        posted = []
+        def compressed(handler):
+            posted.append((handler.command, handler.rfile.read(int(handler.headers["Content-Length"]))))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.send_header("Content-Encoding", "gzip")
+            handler.end_headers()
+            handler.wfile.write(gzip.compress(MASTER))
+        self.server.routes["/single"] = compressed
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/single", "HLS master")])
+        self.assertEqual(posted, [("POST", b"ticket")])
+
+    def test_native_extensionless_mp4_preserves_context_and_bounds_ignored_range(self):
+        seen = []
+        def native(handler):
+            seen.append((handler.headers.get("Range"), handler.headers.get("Cookie"), handler.headers.get("Referer")))
+            if seen[-1][1:] != ("ticket=native", self.origin + "/case"):
+                return handler.send_error(403)
+            with contextlib.suppress(ConnectionError):
+                handler.reply("application/octet-stream", self.movie)
+        self.server.routes["/play?id=42"] = native
+        self.page("""<video muted playsinline autoplay></video><script>
+            document.cookie = 'ticket=native';
+            document.querySelector('video').src = '/play?id=42';
+        </script>""")
+        lengths = []
+        inspect = browser_discovery.inspect_body
+        def measure(media, url, body):
+            lengths.append(len(body))
+            return inspect(media, url, body)
+        with patch.object(browser_discovery, "inspect_body", measure):
+            self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/play?id=42", "MP4")])
+        self.assertIn((f"bytes=0-{MAX_MANIFEST_BYTES}", "ticket=native", self.origin + "/case"), seen)
+        self.assertEqual(lengths, [SNIFF_BYTES])
+
+    def test_native_probe_does_not_follow_redirect_with_original_credentials(self):
+        self.page("""<video muted autoplay></video><script>
+            document.cookie = 'ticket=private';
+            document.querySelector('video').src='/native'; fetch('/startup');
+        </script>""")
+        reached = []
+        def native(handler):
+            if handler.headers.get("Range") == f"bytes=0-{MAX_MANIFEST_BYTES}":
+                reached.append(handler.headers.get("Cookie"))
+                handler.send_response(302)
+                handler.send_header("Location", self.origin.replace("127.0.0.1", "localhost") + "/unexpected")
+                handler.end_headers()
+                return
+            with contextlib.suppress(ConnectionError):
+                handler.reply("application/octet-stream", bytes(MAX_MANIFEST_BYTES + 1))
+        self.server.routes["/native"] = native
+        self.server.routes["/unexpected"] = ("text/plain", b"redirected")
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertIn("ticket=private", reached)
+        self.assertNotIn("/unexpected", self.server.requests)
+
+    def test_rendered_unicode_surrogate_and_original_bytes(self):
+        self.page(r"""<p>雪🎬</p><script>document.querySelector('p').append('\ud800');
+            fetch('/startup');</script>""")
+        expected = self.server.routes["/case"][1]
+        with patch("builtins.input", return_value=self.origin + "/case"), patch.object(
+            video_fetch, "downloads_folder", return_value=self.rendered.parent
+        ), contextlib.redirect_stdout(StringIO()):
+            self.assertEqual(video_fetch.main(), 0)
+        dump, = self.rendered.parent.glob("Video Fetch/*/page.dump")
+        self.assertEqual(dump.read_bytes(), expected)
+        self.assertIn("雪🎬�", dump.with_name("rendered.dump").read_text(encoding="utf-8"))
+
+    def test_dump_failure_preserves_candidates_and_no_media_timeout(self):
+        self.page("<script>fetch('/startup');</script>")
+        for path, expected in (("/case", 0), ("/no-media", 1)):
+            with self.subTest(path=path):
+                def save_in_directory(body):
+                    dump = self.rendered.parent / "page.dump"
+                    dump.write_bytes(body)
+                    self.rendered.mkdir(exist_ok=True)
+                    return dump
+                output = StringIO()
+                with patch("builtins.input", return_value=self.origin + path), patch.object(
+                    video_fetch, "save_dump", side_effect=save_in_directory
+                ), patch.object(browser_discovery, "discover_browser", side_effect=lambda url, dest:
+                    discover_browser(url, dest, timeout=3)), contextlib.redirect_stdout(output):
+                    self.assertEqual(video_fetch.main(), expected)
+                self.assertIn("Could not save rendered.dump:", output.getvalue())
+                self.assertNotIn("Rendered HTML:", output.getvalue())
+                self.assertIn("Saved HTML:", output.getvalue())
+                if expected:
+                    self.assertIn("No HLS or MP4 source found within 3 seconds", output.getvalue())
+                else:
+                    self.assertIn(self.origin + self.server.master, output.getvalue())
+
+    def test_real_no_media_timeout_still_saves_rendered_page(self):
+        with self.assertRaisesRegex(BrowserDiscoveryError, "No HLS or MP4 source found within 3 seconds"):
+            self.scan("/no-media", timeout=3)
+        self.assertIn("Empty player", self.rendered.read_text(encoding="utf-8"))
