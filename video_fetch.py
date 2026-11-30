@@ -1,4 +1,4 @@
-"""Save the original page and report statically discoverable video URLs."""
+"""Save the original page and discover static or browser-requested video URLs."""
 
 import codecs
 import ctypes
@@ -415,7 +415,7 @@ def display_label(label: str) -> str:
     return "".join(character for character in " ".join(label.split()) if character.isprintable())
 
 
-def discover(html: str, final_url: str) -> list[Candidate]:
+def discover(html: str, final_url: str, *, document_base: str | None = None) -> list[Candidate]:
     markup = MediaMarkup()
     markup.feed(html)
     markup.close()
@@ -429,7 +429,7 @@ def discover(html: str, final_url: str) -> list[Candidate]:
 
     candidates = {}
     for reference, mime, label in markup.sources:
-        if not reference or not (url := resolve_url(base_url, reference)):
+        if not reference or not (url := resolve_url(document_base or base_url, reference)):
             continue
         if kind := media_kind(url, mime):
             previous = candidates.get(url)
@@ -484,10 +484,23 @@ def main() -> int:
     except (AssertionError, ValueError) as error:
         print(f"Static discovery failed while reading the page: {display_label(str(error))}")
         return 1
-    if not candidates:
-        print("Static discovery found no HLS or MP4 sources in this page.")
-        return 0
-    print("Static candidates:")
+    if candidates:
+        print("Static candidates:")
+    else:
+        from browser_discovery import BrowserDiscoveryError, discover_browser
+
+        print("Static discovery found no HLS or MP4 sources. Checking the player in Chromium...", flush=True)
+        rendered = dump.with_name("rendered.dump")
+        try:
+            candidates = discover_browser(url, rendered)
+        except (BrowserDiscoveryError, OSError) as error:
+            print(f"Browser discovery failed: {error}")
+            print(f"Original HTML: {dump}")
+            return 1
+        finally:
+            if rendered.exists():
+                print(f"Rendered HTML: {rendered}")
+        print("Browser candidates:")
     for candidate in candidates:
         filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
         label = candidate.label or display_label(filename) or "Media source"

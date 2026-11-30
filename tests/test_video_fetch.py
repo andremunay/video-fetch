@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from browser_discovery import BrowserDiscoveryError
 from step1_fixture import BASED_HTML, EMPTY_HTML, GENERIC_HTML, PLAIN_HTML, FixtureHandler
 import video_fetch
 
@@ -82,9 +83,13 @@ class LauncherProgramTests(unittest.TestCase):
 
     def test_no_video_preserves_html_including_html_served_at_mp4_url(self):
         for path in ("/no-video", "/lookalike.mp4"):
-            with self.subTest(path=path):
+            with self.subTest(path=path), patch(
+                "browser_discovery.discover_browser", side_effect=BrowserDiscoveryError("No media")
+            ) as browser:
                 status, output = self.run_program(self.origin + path)
-                self.assertEqual(status, 0)
+                self.assertEqual(status, 1)
+                browser.assert_called_once_with(self.origin + path, self.read_dump_path(output).with_name("rendered.dump"))
+                self.assertIn("Browser discovery failed: No media", output)
                 self.assertIn("Static discovery found no HLS or MP4 sources", output)
                 self.assertEqual(self.read_dump_path(output).read_bytes(), EMPTY_HTML)
 
