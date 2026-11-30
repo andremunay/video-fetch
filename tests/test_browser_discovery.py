@@ -5,6 +5,7 @@ import contextlib
 import gzip
 from importlib.util import find_spec
 from io import StringIO
+import json
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
@@ -199,6 +200,111 @@ class BrowserPlayerTests(unittest.TestCase):
             Candidate(self.origin + "/ad", "HLS master"), Candidate(self.origin + self.server.master, "HLS master"),
         ])
         self.assertEqual(self.server.requests.count("/startup"), 1)
+
+    def test_two_play_controls_in_one_frame_request_both_titles_once(self):
+        self.page("""<main><video></video><section><button>Play</button></section>
+            <section><button>Play video</button></section></main><script>
+            const [preview, feature] = document.querySelectorAll('button');
+            preview.onclick = () => fetch('/preview');
+            feature.onclick = async () => fetch(await (await fetch('/play')).json());
+            </script>""")
+        self.server.routes["/preview"] = ("application/octet-stream",
+                                          b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=10\npreview-child\n")
+        self.assertCountEqual(self.scan("/case"), [
+            Candidate(self.origin + "/preview", "HLS master"),
+            Candidate(self.origin + self.server.master, "HLS master"),
+        ])
+        self.assertEqual([path for path in self.server.requests if path != "/favicon.ico"],
+                         ["/case", "/preview", "/play", self.server.master])
+
+    def test_play_worker_samples_single_use_compressed_master_and_bounds_binary(self):
+        self.page("""<button>Play</button><script>
+            document.querySelector('button').onclick = async () => {
+                const url = await (await fetch('/play')).json();
+                const worker = new Worker('/worker.js#' + encodeURIComponent(url));
+                worker.onmessage = e => document.body.dataset.worker = e.data;
+            };
+        </script>""")
+        self.server.routes["/worker.js"] = ("text/javascript", br"""
+            (async () => {
+                const url = decodeURIComponent(location.hash.slice(1));
+                const master = await fetch(url, {method: 'POST', body: 'issued-ticket'});
+                const child = (await master.text()).trim().split('\n').pop();
+                const variant = await fetch(new URL(child, master.url));
+                const text = await variant.text();
+                const binary = await (await fetch('/large')).arrayBuffer();
+                const init = text.match(/#EXT-X-MAP:URI="([^"]+)"/)[1];
+                await (await fetch(new URL(init, variant.url))).arrayBuffer();
+                postMessage(text.startsWith('#EXTM3U') && binary.byteLength);
+            })();
+        """)
+        posted = []
+        def signed_master(handler):
+            posted.append((handler.command, handler.rfile.read(int(handler.headers.get("Content-Length", 0)))))
+            if len(posted) > 1:
+                return handler.send_error(403)
+            handler.reply("application/octet-stream", gzip.compress(MASTER), **{"Content-Encoding": "gzip"})
+        self.server.routes[self.server.master] = signed_master
+        large = bytes(MAX_MANIFEST_BYTES + 1024)
+        self.server.routes["/large"] = lambda handler: handler.reply(
+            "application/octet-stream", gzip.compress(large), **{"Content-Encoding": "gzip"})
+        self.server.routes["/stream/low/init.mp4"] = lambda handler: handler.reply(
+            "application/octet-stream", gzip.compress(self.movie), **{"Content-Encoding": "gzip"})
+        copied = {}
+        inspect = browser_discovery.inspect_body
+        def measure(media, url, body):
+            copied[url] = len(body)
+            return inspect(media, url, body)
+        from playwright.async_api import CDPSession, Response
+        worker_urls = {}
+        body_requests = []
+        send = CDPSession.send
+        async def track_worker_reads(session, method, params=None, **options):
+            if method == "Target.setDiscoverTargets":
+                def track(payload):
+                    message = json.loads(payload["message"])
+                    if message.get("method") == "Network.responseReceived":
+                        event = message["params"]
+                        worker_urls[event["requestId"]] = event["response"]["url"]
+                session.on("Target.receivedMessageFromTarget", track)
+            elif method == "Target.sendMessageToTarget":
+                message = json.loads(params["message"])
+                if message["method"] == "Network.getResponseBody":
+                    body_requests.append(worker_urls[message["params"]["requestId"]])
+            return await send(session, method, params, **options)
+        read_body = Response.body
+        async def bounded_body(response):
+            if response.url.endswith("/large"):
+                self.fail("Copied an oversized decoded worker response")
+            return await read_body(response)
+        with (patch.object(Response, "body", bounded_body), patch.object(browser_discovery, "inspect_body", measure),
+              patch.object(CDPSession, "send", track_worker_reads)):
+            candidates = self.scan("/case", timeout=8)
+        self.assertEqual(candidates, [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertEqual(body_requests, [self.origin + self.server.master])
+        self.assertEqual(copied[self.origin + self.server.master], len(MASTER))
+        self.assertNotIn(self.origin + "/large", copied)
+        self.assertNotIn(self.origin + "/stream/low/init.mp4", copied)
+        self.assertIn("/stream/low/init.mp4", self.server.requests)
+        self.assertEqual(posted, [("POST", b"issued-ticket")])
+        self.assertEqual(self.server.requests.count("/large"), 1)
+        self.assertIn(f'data-worker="{len(large)}"', self.rendered.read_text(encoding="utf-8"))
+
+    def test_cross_origin_frame_blob_worker_fetches_issued_master_at_startup(self):
+        frame_origin = self.origin.replace("127.0.0.1", "localhost")
+        self.page(f'<iframe src="{frame_origin}/worker-frame"></iframe>')
+        self.page("""<button>Play</button><script>
+            document.querySelector('button').onclick = async () => {
+                const url = new URL(await (await fetch('/play')).json(), location.href);
+                const script = 'fetch(' + JSON.stringify(url.href) + ').then(r => r.text())';
+                new Worker(URL.createObjectURL(new Blob([script], {type: 'text/javascript'})));
+            };
+        </script>""", "/worker-frame")
+        self.server.routes[self.server.master] = lambda handler: handler.reply(
+            "application/octet-stream", gzip.compress(MASTER), **{"Content-Encoding": "gzip"})
+        self.assertEqual(self.scan("/case"), [Candidate(frame_origin + self.server.master, "HLS master")])
+        self.assertEqual(self.server.requests.count("/play"), 1)
+        self.assertEqual(self.server.requests.count(self.server.master), 1)
 
     def test_failed_native_play_attempt_leaves_sibling_reachable(self):
         self.page("""<video controls></video><video controls></video><script>
