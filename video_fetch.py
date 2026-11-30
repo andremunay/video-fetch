@@ -24,6 +24,7 @@ import zlib
 
 REQUEST_TIMEOUT = 10
 RETRIEVAL_TIMEOUT = 30
+SNIFF_BYTES = 8192
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 GENERIC_TYPES = {"", "application/octet-stream", "binary/octet-stream", "text/plain"}
 MEDIA_TYPES = {
@@ -34,7 +35,12 @@ MEDIA_TYPES = {
     "audio/x-mpegurl": "HLS",
     "video/mp4": "MP4",
 }
-SCRIPT_LITERAL = re.compile(r'''(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\\r\n])*)(?P=quote)''')
+SCRIPT_TOKEN = re.compile(
+    r'''//[^\r\n]* | /\*[\s\S]*?(?:\*/|\Z)
+        | (?P<quote>["'`])(?:\\[\s\S]|(?!(?P=quote))[^\\])*(?P=quote)
+        | [\w$]+ | [^\s]''',
+    re.VERBOSE,
+)
 SCRIPT_ESCAPE = re.compile(r"\\(?:u([\da-fA-F]{4})|x([\da-fA-F]{2})|(.))")
 META_TAG = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 
@@ -63,9 +69,16 @@ def http_url(value: str) -> str:
             raise ValueError
         if any(character.isspace() for character in parts.netloc) or parts.username is not None:
             raise ValueError
-        authority = parts.netloc.encode("idna").decode("ascii")
-        # Accessing port validates that an explicit port is in range and numeric.
-        _ = parts.port
+        port = parts.port  # Validates an explicit port before rebuilding the authority.
+        if parts.netloc.startswith("["):
+            bracketed, _, suffix = parts.netloc.partition("]")
+            if suffix and not suffix.startswith(":"):
+                raise ValueError
+            authority = bracketed + "]"
+        else:
+            authority = parts.hostname.encode("idna").decode("ascii")
+        if port is not None:
+            authority += f":{port}"
         return parts._replace(
             netloc=authority,
             path=quote(parts.path, safe="/%:@!$&'()*+,;="),
@@ -101,13 +114,17 @@ def fetch(url: str) -> Candidate | FetchedPage:
         # An explicit HTML response takes precedence over a media-looking URL.
         mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
         kind = MEDIA_TYPES.get(mime)
+        prefix = b""
         if mime in GENERIC_TYPES:
-            kind = media_kind(final_url)
+            prefix = response.read(SNIFF_BYTES)
+            encoding = ",".join(response.headers.get_all("Content-Encoding", []))
+            decoded = decode_content(prefix, encoding, prefix_only=True)
+            kind = sniff_media(decoded, final_url)
         if kind:
             return Candidate(final_url, kind)
         if mime not in HTML_TYPES and mime not in GENERIC_TYPES:
             raise ValueError(f"Unsupported response type: {mime}.")
-        body = response.read()
+        body = prefix + response.read()
         if response.status == 206:
             raise ValueError("The server returned only part of the page.")
         return FetchedPage(final_url, response.headers, body)
@@ -134,16 +151,37 @@ def fetch_with_deadline(url: str) -> Candidate | FetchedPage:
     return result
 
 
-def decode_content(body: bytes, encoding: str) -> bytes:
+def sniff_media(prefix: bytes, url: str) -> str | None:
+    # Other ISO base media files (e.g. AVIF images) also start with an ftyp box.
+    brand = prefix[8:12]
+    if prefix[4:8] == b"ftyp" and (
+        brand in {b"isom", b"mp41", b"mp42", b"avc1", b"dash", b"M4V ", b"MSNV"}
+        or re.fullmatch(rb"iso[0-9]", brand)
+    ):
+        return "MP4"
+    text = prefix.removeprefix(codecs.BOM_UTF8).lstrip()
+    if re.match(rb"#EXTM3U(?:\r|\n|$)", text):
+        return "HLS"
+    if text.startswith(b"<") or prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return None
+    return media_kind(url)
+
+
+def decode_content(body: bytes, encoding: str, *, prefix_only: bool = False) -> bytes:
+    def inflate(window_bits):
+        if prefix_only:
+            return zlib.decompressobj(window_bits).decompress(body, SNIFF_BYTES)
+        return zlib.decompress(body, window_bits)
+
     for coding in reversed(encoding.lower().split(",")):
         coding = coding.strip()
         if coding in {"gzip", "x-gzip"}:
-            body = gzip.decompress(body)
+            body = inflate(16 + zlib.MAX_WBITS) if prefix_only else gzip.decompress(body)
         elif coding == "deflate":
             try:
-                body = zlib.decompress(body)
+                body = inflate(zlib.MAX_WBITS)
             except zlib.error:
-                body = zlib.decompress(body, -zlib.MAX_WBITS)
+                body = inflate(-zlib.MAX_WBITS)
         elif coding and coding != "identity":
             raise ValueError(f"Unsupported HTTP content encoding: {coding}.")
     return body
@@ -185,7 +223,7 @@ def save_dump(body: bytes) -> Path:
     return dump
 
 
-def script_urls(script: str):
+def script_sources(script: str):
     escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 
     def decode_escape(match):
@@ -194,11 +232,43 @@ def script_urls(script: str):
             return chr(int(unicode_hex or byte_hex, 16))
         return escapes.get(character, character)
 
-    for match in SCRIPT_LITERAL.finditer(script):
-        value = match["value"]
-        if match["quote"] == "`" and "${" in value:
-            continue
-        yield SCRIPT_ESCAPE.sub(decode_escape, value)
+    # Keep quoted strings intact so comment delimiters inside URLs are literal.
+    tokens = [match for match in SCRIPT_TOKEN.finditer(script) if not match[0].startswith(("//", "/*"))]
+    records = []
+    for index, match in enumerate(tokens):
+        token = match[0]
+        if token == "{":
+            records.append({})
+        elif token == "}" and records:
+            record = records.pop()
+            for key in ("src", "file", "url"):
+                if key in record:
+                    yield record[key], record.get("type", "")
+        elif index >= 2 and match["quote"]:
+            if token[0] == "`" and "${" in token:
+                continue
+            operator = tokens[index - 1][0]
+            name = tokens[index - 2][0]
+            next_match = tokens[index + 1] if index + 1 < len(tokens) else None
+            following = next_match[0] if next_match else ""
+            value = SCRIPT_ESCAPE.sub(decode_escape, token[1:-1])
+            if value.strip().lower() in {".mp4", ".m3u8"}:
+                continue
+            if operator == ":" and records and following in {",", "}"}:
+                key = name.strip("\"'")
+                if key in {"src", "file", "url", "type"}:
+                    records[-1][key] = value
+                else:
+                    yield value, ""
+            elif operator == "=" and (name.isidentifier() or name == "]"):
+                if following in {"", ";", ",", "}", ")"} or (
+                    following.isidentifier() and re.search(r"[\r\n]", script[match.end():next_match.start()])
+                ):
+                    yield value, ""
+            elif operator in {"[", ","} and following in {",", "]"}:
+                yield value, ""
+            elif operator == "(" and name in {"loadSource", "setSrc", "src"} and following == ")":
+                yield value, ""
 
 
 class MediaMarkup(HTMLParser):
@@ -270,8 +340,8 @@ class MediaMarkup(HTMLParser):
             self.anchor_text.clear()
 
     def add_script_urls(self, script, label):
-        for url in script_urls(script):
-            self.sources.append((url, "", label))
+        for url, mime in script_sources(script):
+            self.sources.append((url, mime, label))
 
 
 def decode_html(body: bytes, charset: str | None) -> str:
@@ -345,6 +415,9 @@ def main() -> int:
     except HTTPError as error:
         error.close()
         print(f"Page retrieval failed: HTTP {error.code} returned for {error.url}")
+        return 1
+    except zlib.error as error:
+        print(f"HTTP content decoding failed: {error}")
         return 1
     except (OSError, HTTPException, ValueError) as error:
         print(f"Page retrieval failed: {error}")

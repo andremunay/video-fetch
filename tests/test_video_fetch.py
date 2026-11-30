@@ -1,7 +1,8 @@
 import contextlib
+from email.message import Message
 from hashlib import sha256
 from http.server import ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from step1_fixture import BASED_HTML, EMPTY_HTML, PLAIN_HTML, FixtureHandler
+from step1_fixture import BASED_HTML, EMPTY_HTML, GENERIC_HTML, PLAIN_HTML, FixtureHandler
 import video_fetch
 
 
@@ -94,15 +95,78 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertNotIn("\x1b", output)
 
     def test_direct_hls_and_mp4_are_distinguished_without_an_html_dump(self):
-        for path, kind in (("/direct-hls?token=2", "HLS"), ("/direct.mp4?download=1", "MP4")):
+        for path, kind in (
+            ("/direct-hls?token=2", "HLS"), ("/direct.mp4?download=1", "MP4"),
+            ("/manifest", "HLS"), ("/stream", "MP4"), ("/deflated-stream", "MP4"),
+        ):
             with self.subTest(path=path):
                 status, output = self.run_program(self.origin + path)
                 self.assertEqual(status, 0)
                 self.assertIn(f"Direct media ({kind}): {self.origin}{path}", output)
                 self.assertEqual(list(self.downloads.iterdir()), [])
 
+    def test_generic_html_at_media_url_preserves_full_decoded_body(self):
+        for path in ("/generic.mp4", "/compressed.mp4"):
+            with self.subTest(path=path):
+                status, output = self.run_program(self.origin + path)
+                self.assertEqual(status, 0)
+                self.assertEqual(self.read_dump_path(output).read_bytes(), GENERIC_HTML)
+                self.assertIn(f"[MP4] real.mp4: {self.origin}/real.mp4", output)
+
+    def test_generic_direct_media_reads_only_a_bounded_prefix(self):
+        class MediaResponse(BytesIO):
+            url = "https://example.test/stream"
+            headers = Message()
+            headers["Content-Type"] = "application/octet-stream"
+
+            def read(self, amount=-1):
+                if not 0 < amount <= video_fetch.SNIFF_BYTES:
+                    raise AssertionError(f"Unbounded direct media read: {amount}")
+                if self.tell() + amount > video_fetch.SNIFF_BYTES:
+                    raise AssertionError("Read past the direct media prefix")
+                return super().read(amount)
+
+        response = MediaResponse(b"\x00\x00\x00\x18ftypmp42" + bytes(video_fetch.SNIFF_BYTES * 8))
+        with patch.object(video_fetch, "build_opener") as opener:
+            opener.return_value.open.return_value = response
+            result = video_fetch.fetch(response.url)
+        self.assertEqual(result, video_fetch.Candidate(response.url, "MP4"))
+        self.assertIsNone(video_fetch.sniff_media(b"\x00\x00\x00\x18ftypavif", response.url))
+
+    def test_typed_source_records_and_comment_aware_assignments(self):
+        status, output = self.run_program(self.origin + "/configured")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            [line.strip() for line in output.splitlines() if line.startswith("  [")],
+            [
+                f"[HLS] Configured: {self.origin}/manifest?id=12",
+                f"[MP4] Configured: {self.origin}/asset?id=4",
+                f"[MP4] js-asset: {self.origin}/js-asset",
+                f"[HLS] js-manifest: {self.origin}/js-manifest",
+                f"[MP4] movie.mp4: {self.origin}/movie.mp4",
+                "[MP4] it's.mp4: https://cdn.example/it's.mp4?next=//path",
+                f"[MP4] array.mp4: {self.origin}/array.mp4",
+                f"[HLS] master.m3u8: {self.origin}/master.m3u8",
+                f"[MP4] without-semicolon.mp4: {self.origin}/without-semicolon.mp4",
+            ],
+        )
+
+    def test_international_and_ipv6_authorities_in_inputs_and_sources(self):
+        for authority, expected in (
+            ("例子.中国:8080", "xn--fsqu00a.xn--fiqs8s:8080"),
+            ("[2001:db8::1]:8443", "[2001:db8::1]:8443"),
+        ):
+            with self.subTest(authority=authority):
+                url = f"https://{authority}/watch"
+                with patch.object(video_fetch, "fetch_with_deadline", side_effect=OSError("test")) as fetch:
+                    self.run_program(url)
+                fetch.assert_called_once_with(f"https://{expected}/watch")
+                html = f'<source src="https://{authority}/movie.mp4">'
+                self.assertEqual(video_fetch.discover(html, self.origin),
+                                 [video_fetch.Candidate(f"https://{expected}/movie.mp4", "MP4")])
+
     def test_blank_invalid_unreachable_and_redirect_loop_have_readable_errors(self):
-        for url in (" ", "file:///video.mp4", "http://127.0.0.1:invalid"):
+        for url in (" ", "file:///video.mp4", "http://127.0.0.1:invalid", "https://例子.中国:65536/watch"):
             with self.subTest(url=url):
                 status, output = self.run_program(url)
                 self.assertEqual(status, 1)

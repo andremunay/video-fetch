@@ -28,6 +28,23 @@ PLAIN_HTML = b"""<!doctype html><html><body>
 EMPTY_HTML = b"<!doctype html><html><body><p>No video here.</p></body></html>\n"
 EDGE_HTML = b'<base href=""><base href="/ignored/"><video src="%1Bclip.mp4"></video>'
 MALFORMED_HTML = b'<!doctype html><html><body><![unknown]></body></html>\n'
+GENERIC_HTML = b"\xef\xbb\xbf  <html>\r\n" + b" " * 12000 + b'<video src="/real.mp4"></video>\r\n</html>'
+PLAYER_HTML = br"""<video title="Configured" data-setup='{"sources":[
+    {"src":"/manifest?id=12","type":"application/vnd.apple.mpegurl"},
+    {"src":"/untyped"},{"type":"video/mp4","src":"/asset?id=4"}]}'></video>
+<script>
+    const player = {sources: [{type: 'video/mp4', src: '/js-asset'},
+                              {file: '/js-manifest', type: 'application/x-mpegURL'}]};
+    const hasSuffix = path.endsWith('.mp4');
+    // let ignored = '/comment.m3u8'; it's just a comment
+    /* it's here */ let video='/movie.mp4';
+    const escaped = 'https://cdn.example/it\'s.mp4?next=//path';
+    /* const ghost = '/comment.mp4'; */
+    const options = {sources: ['array.mp4']};
+    hls.loadSource('/master.m3u8');
+    const standalone = '/without-semicolon.mp4'
+    play(standalone);
+</script>"""
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -49,6 +66,20 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.respond(b"#EXTM3U\n#EXT-X-ENDLIST\n", "application/vnd.apple.mpegurl")
         elif path == "/direct.mp4":
             self.respond(b"\x00\x00\x00\x18ftypmp42", "application/octet-stream")
+        elif path == "/manifest":
+            self.respond(gzip.compress(b"#EXTM3U\r\n#EXT-X-ENDLIST\r\n"), "text/plain", "gzip")
+        elif path == "/stream":
+            self.respond(b"\x00\x00\x00\x18ftypmp42", "application/octet-stream")
+        elif path == "/deflated-stream":
+            compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+            body = compressor.compress(b"\x00\x00\x00\x18ftypisom" + bytes(65536)) + compressor.flush()
+            self.respond(body, "application/octet-stream", "deflate")
+        elif path == "/generic.mp4":
+            self.respond(GENERIC_HTML, "application/octet-stream")
+        elif path == "/compressed.mp4":
+            self.respond(zlib.compress(gzip.compress(GENERIC_HTML)), "text/plain", "gzip, deflate")
+        elif path == "/configured":
+            self.respond(PLAYER_HTML, "text/html")
         elif path == "/loop":
             self.redirect("/loop")
         else:
