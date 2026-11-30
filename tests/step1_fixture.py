@@ -51,6 +51,14 @@ PLAYER_HTML = br"""<video title="Configured" data-setup='{"sources":[
     )
     video.setAttribute('title', '/ignored-title.mp4');
 </script>"""
+JSON_LD_HTML = b"""<base href="/catalog/">
+<script type="application/ld+json">{"unfinished":</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+    {"@type":"VideoObject","name":"demo.mp4","contentUrl":"film.mp4"},
+    {"@type":["MediaObject","VideoObject"],"encodingFormat":"application/vnd.apple.mpegurl",
+     "contentUrl":"/playlist?id=2"},
+    {"@type":"ImageObject","contentUrl":"/unrelated.mp4","url":"/metadata.mp4"}
+]}</script>"""
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -86,6 +94,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.respond(zlib.compress(gzip.compress(GENERIC_HTML)), "text/plain", "gzip, deflate")
         elif path == "/configured":
             self.respond(PLAYER_HTML, "text/html")
+        elif path == "/structured":
+            self.respond(JSON_LD_HTML, "text/html")
         elif path == "/loop":
             self.redirect("/loop")
         else:

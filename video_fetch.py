@@ -8,6 +8,7 @@ from email.message import Message
 import gzip
 from html.parser import HTMLParser
 from http.client import HTTPException
+import json
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -283,6 +284,28 @@ def script_sources(script: str):
                     yield value, ""
 
 
+def json_ld_sources(script: str):
+    try:
+        pending = [json.loads(script)]
+    except (ValueError, RecursionError):
+        return
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(reversed(node))
+        elif isinstance(node, dict):
+            types = node.get("@type", [])
+            if isinstance(types, str):
+                types = [types]
+            video_types = ("VideoObject", "https://schema.org/VideoObject", "http://schema.org/VideoObject")
+            if isinstance(types, list) and any(kind in video_types for kind in types):
+                url = node.get("contentUrl")
+                mime = node.get("encodingFormat")
+                if isinstance(url, str):
+                    yield url, mime if isinstance(mime, str) else ""
+            pending.extend(value for key, value in reversed(node.items()) if key != "@context")
+
+
 class MediaMarkup(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -292,7 +315,7 @@ class MediaMarkup(HTMLParser):
         self.anchor = None
         self.anchor_text = []
         self.video_label = ""
-        self.in_script = False
+        self.script_type = None
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -313,7 +336,7 @@ class MediaMarkup(HTMLParser):
         if tag == "meta":
             self.read_meta(attributes)
         if tag == "script":
-            self.in_script = True
+            self.script_type = (attributes.get("type") or "").partition(";")[0].strip().lower()
         for name in ("data-setup", "data-config"):
             if attributes.get(name):
                 self.add_script_urls(attributes[name], label)
@@ -331,7 +354,10 @@ class MediaMarkup(HTMLParser):
             self.charsets.append(header.get_content_charset())
 
     def handle_data(self, data):
-        if self.in_script:
+        if self.script_type == "application/ld+json":
+            for url, mime in json_ld_sources(data):
+                self.sources.append((url, mime, ""))
+        elif self.script_type is not None:
             self.add_script_urls(data, "")
         elif self.anchor:
             self.anchor_text.append(data)
@@ -340,7 +366,7 @@ class MediaMarkup(HTMLParser):
         if tag == "a":
             self.finish_anchor()
         if tag == "script":
-            self.in_script = False
+            self.script_type = None
         if tag == "video":
             self.video_label = ""
 

@@ -153,6 +153,14 @@ class LauncherProgramTests(unittest.TestCase):
             ],
         )
 
+    def test_json_ld_video_object_content_urls(self):
+        status, output = self.run_program(self.origin + "/structured")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            [line.strip() for line in output.splitlines() if line.startswith("  [")],
+            [f"[MP4] film.mp4: {self.origin}/catalog/film.mp4", f"[HLS] playlist: {self.origin}/playlist?id=2"],
+        )
+
     def test_international_and_ipv6_authorities_in_inputs_and_sources(self):
         for authority, expected in (
             ("例子.中国:8080", "xn--fsqu00a.xn--fiqs8s:8080"),
