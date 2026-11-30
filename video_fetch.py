@@ -235,10 +235,19 @@ def script_sources(script: str):
     # Keep quoted strings intact so comment delimiters inside URLs are literal.
     tokens = [match for match in SCRIPT_TOKEN.finditer(script) if not match[0].startswith(("//", "/*"))]
     records = []
+    source_arrays = []
     for index, match in enumerate(tokens):
         token = match[0]
         if token == "{":
             records.append({})
+        elif token == "[":
+            if index >= 2 and tokens[index - 1][0] == ":":
+                key = tokens[index - 2][0].strip("\"'")
+                source_arrays.append(key in {"sources", "src", "file", "url"})
+            else:
+                source_arrays.append(not source_arrays or source_arrays[-1])
+        elif token == "]" and source_arrays:
+            source_arrays.pop()
         elif token == "}" and records:
             record = records.pop()
             for key in ("src", "file", "url"):
@@ -258,17 +267,20 @@ def script_sources(script: str):
                 key = name.strip("\"'")
                 if key in {"src", "file", "url", "type"}:
                     records[-1][key] = value
-                else:
-                    yield value, ""
             elif operator == "=" and (name.isidentifier() or name == "]"):
                 if following in {"", ";", ",", "}", ")"} or (
                     following.isidentifier() and re.search(r"[\r\n]", script[match.end():next_match.start()])
                 ):
                     yield value, ""
-            elif operator in {"[", ","} and following in {",", "]"}:
+            elif source_arrays and source_arrays[-1] and operator in {"[", ","} and following in {",", "]"}:
                 yield value, ""
             elif operator == "(" and name in {"loadSource", "setSrc", "src"} and following == ")":
                 yield value, ""
+            elif operator == "," and following == ")" and index >= 5:
+                call = [part[0] for part in tokens[index - 5:index - 2]]
+                attribute = tokens[index - 2]
+                if call == [".", "setAttribute", "("] and attribute["quote"] and name[1:-1].lower() == "src":
+                    yield value, ""
 
 
 class MediaMarkup(HTMLParser):

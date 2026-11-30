@@ -148,6 +148,8 @@ class LauncherProgramTests(unittest.TestCase):
                 f"[MP4] array.mp4: {self.origin}/array.mp4",
                 f"[HLS] master.m3u8: {self.origin}/master.m3u8",
                 f"[MP4] without-semicolon.mp4: {self.origin}/without-semicolon.mp4",
+                f"[MP4] setter.mp4: {self.origin}/setter.mp4",
+                f"[HLS] setter.m3u8: {self.origin}/relative/setter.m3u8",
             ],
         )
 

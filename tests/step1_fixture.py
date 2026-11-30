@@ -30,11 +30,12 @@ EDGE_HTML = b'<base href=""><base href="/ignored/"><video src="%1Bclip.mp4"></vi
 MALFORMED_HTML = b'<!doctype html><html><body><![unknown]></body></html>\n'
 GENERIC_HTML = b"\xef\xbb\xbf  <html>\r\n" + b" " * 12000 + b'<video src="/real.mp4"></video>\r\n</html>'
 PLAYER_HTML = br"""<video title="Configured" data-setup='{"sources":[
-    {"src":"/manifest?id=12","type":"application/vnd.apple.mpegurl"},
+    {"src":"/manifest?id=12","type":"application/vnd.apple.mpegurl","label":"demo.mp4"},
     {"src":"/untyped"},{"type":"video/mp4","src":"/asset?id=4"}]}'></video>
 <script>
-    const player = {sources: [{type: 'video/mp4', src: '/js-asset'},
+    const player = {sources: [{type: 'video/mp4', src: '/js-asset', title: '/other.mp4'},
                               {file: '/js-manifest', type: 'application/x-mpegURL'}]};
+    const metadata = {titles: ['trailer.mp4', 'preview.m3u8']};
     const hasSuffix = path.endsWith('.mp4');
     // let ignored = '/comment.m3u8'; it's just a comment
     /* it's here */ let video='/movie.mp4';
@@ -44,6 +45,11 @@ PLAYER_HTML = br"""<video title="Configured" data-setup='{"sources":[
     hls.loadSource('/master.m3u8');
     const standalone = '/without-semicolon.mp4'
     play(standalone);
+    video.setAttribute('src', '/setter.mp4');
+    source . setAttribute (
+        "SRC", 'relative/setter.m3u8'
+    )
+    video.setAttribute('title', '/ignored-title.mp4');
 </script>"""
 
 
