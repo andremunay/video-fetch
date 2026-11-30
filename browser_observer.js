@@ -9,6 +9,8 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         return btoa(pieces.join(""));
     };
 
+    const playlistPrefix = data => /^(?:\xEF\xBB\xBF)?\s*#EXTM3U(?:\r|\n|$)/.test(atob(data));
+
     // All sizes here measure decoded bytes. Read at most a signature unless
     // those bytes identify a playlist, even when the server ignores Range.
     async function sample(read) {
@@ -25,7 +27,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         }
         if (await fill(sniffBytes)) return {data: encode(chunks), complete: true};
         const prefix = encode(chunks);
-        if (/^(?:\xEF\xBB\xBF)?\s*#EXTM3U(?:\r|\n|$)/.test(atob(prefix)) && await fill(manifestBytes + 1)) {
+        if (playlistPrefix(prefix) && await fill(manifestBytes + 1)) {
             return {data: encode(chunks), complete: true};
         }
         return {data: prefix, complete: false};
@@ -82,43 +84,54 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         return response;
     };
 
-    const send = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.send = function (...args) {
-        this.addEventListener("load", async event => {
-            const url = this.responseURL;
+    async function onXHRLoad(event) {
+        const url = this.responseURL;
+        let token;
+        let result;
+        try {
             if (!url || this.status < 200 || this.status >= 300 || !needsSample(url, name => this.getResponseHeader(name))) return;
-            let token;
-            let result;
-            try {
-                token = await report(url);
-                if (!token) return;
-                let offset = 0;
-                if (this.responseType === "blob") {
-                    const blob = this.response;
-                    result = await sample(async size => {
-                        const start = offset;
-                        offset += size;
-                        return new Uint8Array(await blob.slice(start, offset).arrayBuffer());
-                    });
-                } else if (this.responseType === "arraybuffer") {
-                    const bytes = new Uint8Array(this.response);
-                    result = await sample(size => {
-                        const start = offset;
-                        offset += size;
-                        return bytes.subarray(start, offset);
-                    });
-                } else if (["", "text"].includes(this.responseType) && event.loaded > 0 && event.loaded <= manifestBytes) {
-                    // Chromium's XHR load event counts decoded bytes.
-                    const text = this.responseText;
-                    if (text.length <= manifestBytes && /^\uFEFF?\s*#EXTM3U(?:\r|\n|$)/.test(text)) {
-                        const bytes = new Uint8Array(Math.min(text.length * 3, manifestBytes));
-                        const {read, written} = new TextEncoder().encodeInto(text, bytes);
-                        if (read === text.length) result = {data: encode([bytes.subarray(0, written)]), complete: true};
-                    }
+            // The player's onload can reopen the XHR and transfer its ArrayBuffer.
+            // Keep an immutable Blob or a bounded sample before yielding to it.
+            const blob = this.responseType === "blob" ? this.response : null;
+            if (this.responseType === "arraybuffer") {
+                const bytes = new Uint8Array(this.response);
+                const prefix = encode([bytes.subarray(0, sniffBytes)]);
+                if (bytes.length > sniffBytes && bytes.length <= manifestBytes && playlistPrefix(prefix)) {
+                    result = {data: encode([bytes]), complete: true};
+                } else {
+                    result = {data: prefix, complete: bytes.length <= sniffBytes};
                 }
-            } catch { /* The caller can reopen an XHR in its load handler. */ }
-            finally { if (token) report(url, token, result || null).catch(() => {}); }
-        }, {once: true});
-        return send.apply(this, args);
-    };
+            } else if (["", "text"].includes(this.responseType) && event.loaded > 0 && event.loaded <= manifestBytes) {
+                // Chromium's XHR load event counts decoded bytes.
+                const text = this.responseText;
+                if (text.length <= manifestBytes && /^\uFEFF?\s*#EXTM3U(?:\r|\n|$)/.test(text)) {
+                    const bytes = new Uint8Array(Math.min(text.length * 3, manifestBytes));
+                    const {read, written} = new TextEncoder().encodeInto(text, bytes);
+                    if (read === text.length) result = {data: encode([bytes.subarray(0, written)]), complete: true};
+                }
+            }
+            if (!blob && !result) return;
+            token = await report(url);
+            if (token && blob) {
+                let offset = 0;
+                result = await sample(async size => {
+                    const start = offset;
+                    offset += size;
+                    return new Uint8Array(await blob.slice(start, offset).arrayBuffer());
+                });
+            }
+        } catch { /* Observation must not interfere with the player's response. */ }
+        finally { if (token) report(url, token, result || null).catch(() => {}); }
+    }
+
+    // Chromium dispatches XHR load listeners in registration order. Install
+    // ours before page code can assign onload, once for the object's lifetime.
+    window.XMLHttpRequest = new Proxy(XMLHttpRequest, {
+        construct(target, args, newTarget) {
+            const xhr = Reflect.construct(target, args, newTarget);
+            EventTarget.prototype.addEventListener.call(xhr, "load", onXHRLoad);
+            return xhr;
+        },
+    });
+    XMLHttpRequest.prototype.constructor = XMLHttpRequest;
 }

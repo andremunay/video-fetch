@@ -308,7 +308,8 @@ CONTROL_STATE = """(control, [native, masters, nextId]) => {
         if (!videos.length && control.parentElement === document.body)
             videos = [...document.body.querySelectorAll(':scope > video')];
     }
-    if (videos.length ? !videos.some(idle) : masters.length) return null;
+    // A separate preview can fetch a master before this button mounts its video.
+    if (videos.length && !videos.some(idle)) return null;
     // Keep identity across locator reordering without changing rendered HTML.
     const ids = window[Symbol.for('video-fetch.controls')] ||= new WeakMap();
     const identify = (node, id) => {

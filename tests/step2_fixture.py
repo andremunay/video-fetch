@@ -20,13 +20,8 @@ addEventListener("message", event => {
 });
 </script>"""
 
-FRAME_HTML = br"""<!doctype html><title>Fixture clip</title>
-<video muted playsinline></video><button aria-label="Play video">Play</button>
-<script>
-fetch('/on-load');
-document.querySelector('button').onclick = async () => {
-    const issued = await (await fetch('/play')).json();
-    const master = await fetch(issued);
+PLAY_MASTER = br"""
+async function playMaster(master) {
     const variant = (await master.text()).trim().split('\n').pop();
     const child = await fetch(new URL(variant, master.url));
     const lines = (await child.text()).trim().split('\n');
@@ -39,14 +34,25 @@ document.querySelector('button').onclick = async () => {
     const video = document.querySelector('video');
     video.src = URL.createObjectURL(new Blob(chunks, {type: 'video/mp4'}));
     await video.play();
+}
+"""
+
+FRAME_HTML = b"""<!doctype html><title>Fixture clip</title>
+<video muted playsinline></video><button aria-label="Play video">Play</button>
+<script>""" + PLAY_MASTER + b"""
+fetch('/on-load');
+document.querySelector('button').onclick = async () => {
+    const issued = await (await fetch('/play')).json();
+    await playMaster(await fetch(issued));
     parent.postMessage('playing', location.origin);
 };
 </script>"""
 
 AUTO_HTML = b"""<!doctype html><base href="./catalog/">
-<button onclick="fetch('/unexpected-click')">Play</button>
-<script>
-fetch('/startup');
+<video id="preview" muted playsinline loop></video>
+<button aria-controls="preview" onclick="fetch('/unexpected-click')">Play</button>
+<script>""" + PLAY_MASTER + b"""
+fetch('/startup').then(playMaster).then(() => frameElement.dataset.player = 'playing');
 fetch('/listing').then(r => r.json()).then(item => {
     const a = document.createElement('a');
     a.href = item.href;

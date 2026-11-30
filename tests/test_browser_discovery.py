@@ -1,6 +1,7 @@
 """Grouping and Windows browser integration for Step 2."""
 
 import asyncio
+from base64 import b64decode
 import contextlib
 import gzip
 from importlib.util import find_spec
@@ -149,6 +150,7 @@ class BrowserPlayerTests(unittest.TestCase):
             Candidate(self.origin + "/catalog/trailer.m3u8", "HLS", "Independent trailer"),
         ])
         self.assertIn("/startup", self.server.requests)
+        self.assertIn('data-player="playing"', self.rendered.read_text(encoding="utf-8"))
         self.assertNotIn("/unexpected-click", self.server.requests)
 
     def page(self, html, path="/case"):
@@ -200,6 +202,25 @@ class BrowserPlayerTests(unittest.TestCase):
             Candidate(self.origin + "/ad", "HLS master"), Candidate(self.origin + self.server.master, "HLS master"),
         ])
         self.assertEqual(self.server.requests.count("/startup"), 1)
+
+    def test_prefetched_master_leaves_unmounted_feature_playable(self):
+        self.page("""<button>Play video</button><script>
+            fetch('/ad');
+            document.querySelector('button').onclick = async () => {
+                document.body.append(document.createElement('video'));
+                const feature = await fetch('/feature');
+                document.body.dataset.feature = (await feature.text()).split('\\n')[0];
+            };
+        </script>""")
+        for name in ("ad", "feature"):
+            self.server.routes["/" + name] = (
+                "application/octet-stream", f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{name}-child\n".encode(),
+            )
+        self.assertCountEqual(self.scan("/case"), [
+            Candidate(self.origin + "/ad", "HLS master"), Candidate(self.origin + "/feature", "HLS master"),
+        ])
+        self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"], ["/case", "/ad", "/feature"])
+        self.assertIn('data-feature="#EXTM3U"', self.rendered.read_text(encoding="utf-8"))
 
     def test_two_play_controls_in_one_frame_request_both_titles_once(self):
         self.page("""<main><video></video><section><button>Play</button></section>
@@ -416,6 +437,75 @@ class BrowserPlayerTests(unittest.TestCase):
         self.server.routes["/single"] = compressed
         self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/single", "HLS master")])
         self.assertEqual(posted, [("POST", b"ticket")])
+
+    def test_reused_xhr_preserves_compressed_master_and_player_responses(self):
+        master = b"#EXTM3U\n#" + b"x" * SNIFF_BYTES + b"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nnext\n"
+        child = b"#EXTM3U\n#EXTINF:1,\npart.ts\n"
+        self.server.routes["/first"] = lambda handler: handler.reply(
+            "application/octet-stream", gzip.compress(master), **{"Content-Encoding": "gzip"})
+        self.server.routes["/next"] = ("application/octet-stream", child)
+        for response_type in ("", "text", "arraybuffer", "blob"):
+            with self.subTest(response_type=response_type):
+                self.server.requests.clear()
+                self.page("""<body><script>
+                    const xhr = new XMLHttpRequest();
+                    if (xhr.constructor !== XMLHttpRequest || !(xhr instanceof XMLHttpRequest)) throw Error('XHR identity');
+                    const responses = [];
+                    xhr.onload = () => {
+                        let body = xhr.response;
+                        if (body instanceof ArrayBuffer) {
+                            body = new TextDecoder().decode(structuredClone(body, {transfer: [body]}));
+                        }
+                        responses.push(body instanceof Blob ? body.text() : body);
+                        if (responses.length === 1) request('/next');
+                        else Promise.all(responses).then(texts => {
+                            document.body.dataset.playlists = texts.map(s => s.trim().split('\\n').pop()).join(',');
+                        });
+                    };
+                    function request(url) {
+                        xhr.open('GET', url);
+                        xhr.responseType = %s;
+                        xhr.send();
+                    }
+                    request('/first');
+                </script>""" % json.dumps(response_type))
+                candidates = self.scan("/case")
+                self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"], ["/case", "/first", "/next"])
+                self.assertIn('data-playlists="next,part.ts"', self.rendered.read_text(encoding="utf-8"))
+                self.assertEqual(candidates, [Candidate(self.origin + "/first", "HLS master")])
+
+    def test_large_decoded_xhr_samples_only_binary_prefixes(self):
+        compressed = gzip.compress(self.movie)
+        for kind in ("text", "arraybuffer", "blob"):
+            self.server.routes["/" + kind] = lambda handler: handler.reply(
+                "application/octet-stream", compressed, **{"Content-Encoding": "gzip"})
+        self.page("""<body><script>
+            const types = ['text', 'arraybuffer', 'blob'];
+            const xhr = new XMLHttpRequest();
+            function next() {
+                if (!types.length) { document.body.dataset.done = 'yes'; return; }
+                const type = types.shift();
+                xhr.open('GET', '/' + type);
+                xhr.responseType = type;
+                xhr.send();
+            }
+            xhr.onload = next;
+            next();
+        </script>""")
+        samples = []
+        inspect = browser_discovery.inspect_sample
+        def measure(media, url, sample):
+            if sample:
+                samples.append((url, len(b64decode(sample["data"])), sample["complete"]))
+            return inspect(media, url, sample)
+        with patch.object(browser_discovery, "inspect_sample", measure):
+            candidates = self.scan("/case")
+        urls = [self.origin + "/" + kind for kind in ("arraybuffer", "blob")]
+        self.assertCountEqual(candidates, [Candidate(url, "MP4") for url in urls])
+        self.assertCountEqual(samples, [(url, SNIFF_BYTES, False) for url in urls])
+        self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"],
+                         ["/case", "/text", "/arraybuffer", "/blob"])
+        self.assertIn('data-done="yes"', self.rendered.read_text(encoding="utf-8"))
 
     def test_native_extensionless_mp4_preserves_context_and_bounds_ignored_range(self):
         seen = []
