@@ -164,6 +164,19 @@ class Step3Handler(BaseHTTPRequestHandler):
             mime, body = "text/html", TRUNCATED
         elif path == "/slow.mp4":
             return self.slow(send_body)
+        elif path == "/unknown.mp4":
+            mime, body = self.file("direct", "clip.mp4")
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.end_headers()
+            if send_body:
+                try:
+                    for start in range(0, len(body), 4096):
+                        self.wfile.write(body[start:start + 4096])
+                        sleep(0.15)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+            return
         elif path in ("/direct.mp4", "/unused.mp4", "/truncated.mp4"):
             mime, body = self.file("direct", "clip.mp4")
         else:
@@ -241,7 +254,8 @@ if __name__ == "__main__":
     options = parser.parse_args()
     with TemporaryDirectory() as directory, Step3Server(directory, options.port) as server:
         base = f"http://127.0.0.1:{server.server_port}"
-        for path in ("/direct.mp4", "/watch", "/separate", "/choice", "/interrupt", "/invalid", "/truncated"):
+        for path in ("/direct.mp4", "/watch", "/separate", "/choice", "/interrupt", "/invalid", "/truncated",
+                     "/unknown.mp4"):
             print(base + path)
         for name, html in (("/watch", WATCH_HTML), ("/choice", CHOICE), ("/interrupt", SLOW), ("/invalid", BROKEN),
                            ("/truncated", TRUNCATED)):

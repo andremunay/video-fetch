@@ -100,6 +100,21 @@ class LauncherProgramTests(unittest.TestCase):
                 self.assertIn("Static discovery found no HLS or MP4 sources", output)
                 self.assertEqual(self.read_dump_path(output).read_bytes(), EMPTY_HTML)
 
+    def test_failed_partial_dump_write_is_never_reported_as_saved(self):
+        write = Path.write_bytes
+
+        def disk_full(path, data):
+            write(path, data[:6])
+            raise OSError("disk full")
+
+        with patch.object(Path, "write_bytes", disk_full):
+            status, output = self.run_program(self.origin + "/start")
+        self.assertEqual(status, 1)
+        self.assertIn("Could not save page.dump: disk full", output)
+        self.assertNotIn("Saved HTML:", output)
+        folder, = (self.downloads / "Video Fetch").iterdir()
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_empty_base_wins_and_printed_filename_excludes_terminal_escapes(self):
         status, output = self.run_program(f"{self.origin}/pages/edge.html")
         self.assertEqual(status, 0)

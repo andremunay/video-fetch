@@ -3,26 +3,26 @@ setlocal
 title Video Fetch
 set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
 
-py -3 -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
-if not errorlevel 1 goto run_py
-python -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
-if not errorlevel 1 goto run_python
-
-echo Video Fetch requires Python 3.10 or newer.
+py -3 -c "import sys, tkinter; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
+if not errorlevel 1 (
+    set "python=py -3"
+    goto launch
+)
+python -c "import sys, tkinter; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
+if not errorlevel 1 (
+    set "python=python"
+    goto launch
+)
+echo Video Fetch requires Python 3.10 or newer with Tcl/Tk.
 echo Install Python from https://www.python.org/downloads/windows/ and open this launcher again.
-set "result=1"
-goto finish
+goto failed
 
-:run_py
-py -3 "%~dp0video_fetch.py"
-set "result=%errorlevel%"
-goto finish
+:launch
+%python% "%~dp0launch_window.py"
+if not errorlevel 1 exit /b 0
+echo Video Fetch could not start its window. Check that all application files are present
+echo and repair the Tcl/Tk component of your Python installation if needed.
 
-:run_python
-python "%~dp0video_fetch.py"
-set "result=%errorlevel%"
-
-:finish
-echo.
+:failed
 pause
-exit /b %result%
+exit /b 1
