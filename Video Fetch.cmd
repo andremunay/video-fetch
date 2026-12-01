@@ -18,8 +18,10 @@ echo Install Python from https://www.python.org/downloads/windows/ and open this
 goto failed
 
 :launch
-%python% -c "import pathlib,subprocess,sys; subprocess.Popen([pathlib.Path(sys.executable).with_name('pythonw.exe'), sys.argv[1]], close_fds=True)" "%~dp0progress_window.py"
+%python% "%~dp0launch_window.py"
 if not errorlevel 1 exit /b 0
+echo Video Fetch could not start its window. Check that all application files are present
+echo and repair the Tcl/Tk component of your Python installation if needed.
 
 :failed
 pause

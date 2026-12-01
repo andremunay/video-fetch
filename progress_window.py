@@ -8,12 +8,13 @@ from queue import Empty, SimpleQueue
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic, sleep
 import tkinter as tk
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
+from process_output import output_lines
 from progress_events import event_sink, report
 from video_fetch import candidate_label, run
 from windows_job import WindowsJob
@@ -44,9 +45,43 @@ def worker():
             return 1
 
 
+def worker_event(line):
+    event = json.loads(line)
+
+    def text(value):
+        # Tk must be able to encode each string passed to its commands.
+        return isinstance(value, str) and "\x00" not in value and value.encode("utf-8")
+
+    if not isinstance(event, dict) or not text(event.get("kind")):
+        raise ValueError("Expected a worker event with a kind")
+    kind = event["kind"]
+    if kind not in {"folder", "html", "rendered", "stage", "note", "choices", "transfer",
+                    "success", "cancelled", "error"}:
+        raise ValueError(f"Unknown worker event: {kind}")
+    if event.get("message") != "" and not text(event.get("message")):
+        raise ValueError("Expected a message")
+    if ("stage" in event or kind in {"stage", "transfer"}) and not text(event.get("stage")):
+        raise ValueError("Expected a stage")
+    if kind == "folder" and not text(event.get("folder")):
+        raise ValueError("Expected a run folder")
+    if kind in {"html", "rendered", "success"} and not text(event.get("path")):
+        raise ValueError("Expected a file path")
+    if kind == "choices":
+        titles = event.get("titles")
+        if not isinstance(titles, list) or not titles or not all(map(text, titles)):
+            raise ValueError("Expected a list of titles")
+    if kind == "transfer":
+        percent = event.get("percent")
+        if ("percent" not in event or type(event.get("finished")) is not bool or
+                percent is not None and (type(percent) not in {int, float} or not 0 <= percent <= 100)):
+            raise ValueError("Invalid transfer progress")
+    return event
+
+
 class RunWorker:
     def __init__(self, url):
         self.events = SimpleQueue()
+        self.input_lock = Lock()
         self.scratch = TemporaryDirectory(prefix="video-fetch-run-")
         python = Path(sys.executable).with_name("python.exe")
         # Keep temporary downloader metadata and Chromium profiles under a
@@ -77,18 +112,28 @@ class RunWorker:
             raise
 
     def send(self, value):
-        self.process.stdin.write(json.dumps(value) + "\n")
-        self.process.stdin.flush()
+        with self.input_lock:
+            if self.process.stdin.closed:
+                raise BrokenPipeError("The worker has stopped")
+            self.process.stdin.write(json.dumps(value) + "\n")
+            self.process.stdin.flush()
 
     def receive(self):
         try:
-            with self.process.stdout as output:
-                for line in output:
-                    self.events.put(json.loads(line))
-        except (ValueError, OSError) as error:
+            with self.process.stdout:
+                for line in output_lines(self.process):
+                    self.events.put(worker_event(line))
+        except (ValueError, OSError, RecursionError) as error:
             self.events.put({"kind": "error", "message": f"Could not read worker progress: {error}"})
+            self.stop()
         finally:
             status = self.process.wait()
+            self.stop()
+            with self.input_lock:
+                try:
+                    self.process.stdin.close()
+                except BrokenPipeError:
+                    pass
             # Job termination may release the last child's file handle just
             # after the worker exits. Retry on this background thread.
             for attempt in range(21):
@@ -104,7 +149,6 @@ class RunWorker:
 
     def stop(self):
         self.job.close()
-        self.process.stdin.close()
 
 
 class ProgressWindow:
@@ -240,6 +284,7 @@ class ProgressWindow:
                     self.discovering_since = monotonic()
             else:
                 self.discovering_since = None
+                self.elapsed.set("")
             self.status.set(stage)
         if kind == "transfer":
             self.progress["value"] = event["percent"] or 0
@@ -249,6 +294,9 @@ class ProgressWindow:
             self.last_transfer = self.stage
             return
         self.last_transfer = None
+        if kind in {"choices", "error", "cancelled", "success"}:
+            self.discovering_since = None
+            self.elapsed.set("")
         if kind == "choices" and not self.stopping:
             self.choice.configure(values=event["titles"])
             self.choice.current(0)
@@ -256,7 +304,6 @@ class ProgressWindow:
             self.choice.focus_set()
         if kind in {"error", "cancelled", "success"}:
             self.outcome = kind
-            self.discovering_since = None
             self.cancel.state(["disabled"])
         if kind == "stage":
             self.detail.set("")
@@ -269,6 +316,7 @@ class ProgressWindow:
         self.active = None
         self.selection.grid_remove()
         self.discovering_since = None
+        self.elapsed.set("")
         self.url.state(["!disabled"])
         self.start_button.state(["!disabled"])
         self.cancel.state(["disabled"])
@@ -323,9 +371,13 @@ class ProgressWindow:
             self.log(f"Could not open folder: {error}")
 
 
+def create_window():
+    root = tk.Tk()
+    ProgressWindow(root)
+    return root
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--worker"]:
         sys.exit(worker())
-    root = tk.Tk()
-    ProgressWindow(root)
-    root.mainloop()
+    create_window().mainloop()

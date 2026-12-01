@@ -117,6 +117,20 @@ Double-clicking `Video Fetch.cmd` in Explorer opened a single URL and progress w
 
 **To repeat** Start `py -3 tests/step3_fixture.py` for the download cases and `py -3 tests/step2_fixture.py` for the no-media case. Double-click `Video Fetch.cmd` and paste a printed URL. The Python CLI remains available with `py -3 video_fetch.py`. Run `py -3 -m unittest discover -s tests -v` for the regression suite.
 
+**Review remediation verification, December 1, 2026**
+
+Double-clicking `Video Fetch.cmd` in Explorer opened one progress window. The following runs used that same window. Output paths are under `D:\Libraries\Downloads\Video Fetch`.
+
+- At `http://127.0.0.1:60927/watch`, **Saved HTML**, **Chromium opened**, **Waiting for a stream** and **Play clicked** matched the fixture's two visits to the page followed by `/frame`, `/play`, the extensionless master and playback of the low variant. yt-dlp selected format `450`. FFprobe found 384×216 H.264 and AAC, 2.187683 s, in `2026-12-01_11-57-23_csnvkj73\video.mp4`. The 240-byte original matched the fixture SHA-256 `320b981bf976723bc599d2be966c5c03190e7e3635ce061c7df08d767109a9c1`. The rendered HTML contained `data-player="playing"`.
+- At `http://127.0.0.1:60927/separate`, **Video transfer (520)** showed ≈100.0% and then 100.0%. **Audio transfer (sound-English)** showed ≈50.0% and then 100.0%. **Merging video and audio** and **Verifying the saved video with FFmpeg** preceded **Verified · Download complete**. FFprobe found 320×180 H.264 and AAC, 2.021333 s, in `2026-12-01_11-59-27_7urbtg2k\video.mp4`.
+- For the same 52,434-byte MP4 served with Content-Length at `http://127.0.0.1:61592/known.mp4` and without it at `/unknown.mp4`, the downloader emitted **60.5% · 49.0 KiB/s · ETA 0:00** and **31,744 bytes received · 48.9 KiB/s**, respectively. Both finished files matched the fixture bytes.
+- At `http://127.0.0.1:60925/no-media`, the discovery clock advanced from 10 to 16 s while the window maximized and restored. It cleared when the 30-second wait ended with **Failed · Browser discovery**. The window listed both dumps in `2026-12-01_11-58-00_h9l6ezan`. **View HTML** opened the 48-byte original in Notepad, showing `<title>Empty player</title><button>Play</button>`.
+- At `http://127.0.0.1:60927/interrupt`, the window showed **22.9% · 429.0 KiB/s · ETA 0:23**. **Cancel** restored the URL and Download controls and reported **Cancelled · Media transfer (mp4)**. It retained `page.dump` and a 4,878,937-byte `video.mp4.part` in `2026-12-01_12-00-19_hvujfhd6`. Real Windows Ctrl+C events during CLI runs on Python 3.12.10 and 3.14.6 each produced exit 1, an incomplete-run message and empty stderr.
+- The worker regressions exercised malformed JSON, invalid event fields and a worker exiting with status 7 while a descendant held stdout and a scratch file open. The window recovered after each protocol failure, and scratch cleanup preserved the normal exit status. An interrupted six-byte HTML write left **View HTML** disabled. Cancellation just after atomic publication enabled it and recovered the full original before the saved event arrived.
+- Both Python versions passed the 16 progress-window tests, including final diagnostic delivery with an inherited writer, Ctrl+C during a blocked 256 KiB CLI output write, and clearing discovery time. The batch launcher exited 1 with repair instructions for a broken Tcl initialization script and a missing application import. All 15 static retrieval tests passed on Python 3.14.6, including a simulated disk-full error during the original HTML write.
+
+- The final Windows suite passed all 155 tests in 647.950 seconds on Python 3.14.6. An earlier run returned child playlists in the compressed-master browser test. That test passed on its targeted rerun and in the final suite.
+
 ## Step 5 - Filter likely ads during video discovery
 
 **Depends on** Step 4. **Outcome** A page with a recognizable ad MP4 in its HTML and a feature revealed only after Play downloads the feature through the same launcher.

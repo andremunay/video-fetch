@@ -1,7 +1,6 @@
 """Group media sources and run the installed yt-dlp downloader."""
 
 from contextlib import ExitStack, contextmanager, suppress
-from contextvars import copy_context
 import codecs
 from collections import deque
 from dataclasses import replace
@@ -29,6 +28,7 @@ import zlib
 from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables, is_audio_rendition
 from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
 from playback import Playback, header_referrer_policy, origin, referrer_for
+from process_output import output_lines
 from progress_events import report
 from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT, RETRIEVAL_TIMEOUT, SNIFF_BYTES,
                          resolve_url, resource_url, sniff_media)
@@ -394,9 +394,13 @@ def downloader_line(line):
         else:
             label = "Media transfer"
         received = progress.get("downloaded_bytes", 0)
-        total = progress.get("total_bytes")
+        exact = progress.get("total_bytes")
+        total = exact or progress.get("total_bytes_estimate")
         percent = min(100, 100 * received / total) if total else None
-        parts = [f"{percent:.1f}%" if percent is not None else f"{received:,} bytes received"]
+        if percent is None:
+            parts = [f"{received:,} bytes received"]
+        else:
+            parts = [f"{'' if exact else '≈'}{percent:.1f}%"]
         if speed := progress.get("speed"):
             parts.append(f"{speed / 1024:,.1f} KiB/s")
         if (eta := progress.get("eta")) is not None:
@@ -417,34 +421,21 @@ def downloader_line(line):
 def run_downloader(args):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          encoding="utf-8", errors="replace", creationflags=flags) as process:
-        def read_progress():
-            for line in process.stdout:
+                          creationflags=flags) as process:
+        try:
+            for line in output_lines(process, errors="replace"):
                 try:
                     downloader_line(line)
                 except (ValueError, TypeError, AttributeError, OverflowError):
                     report("note", "yt-dlp sent an unreadable progress update.")
-
-        # Drain the pipe while the main thread remains interruptible on Windows.
-        reader = Thread(target=copy_context().run, args=(read_progress,), daemon=True)
-        reader.start()
-        try:
-            # Windows delivers Ctrl+C to Python between waits. An unbounded
-            # wait can defer the interrupt until after the transfer finishes.
-            while True:
-                try:
-                    status = process.wait(timeout=0.25)
-                    reader.join()
-                    return status
-                except subprocess.TimeoutExpired:
-                    pass
+            return process.returncode
         except KeyboardInterrupt:
-            try:
-                process.send_signal(signal.CTRL_BREAK_EVENT if flags else signal.SIGINT)
-                process.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                process.kill()
-                process.wait()
+            if process.poll() is None:
+                try:
+                    process.send_signal(signal.CTRL_BREAK_EVENT if flags else signal.SIGINT)
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    process.kill()
             raise
 
 
@@ -536,7 +527,7 @@ def download(candidate, folder):
         args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--no-playlist", "--abort-on-error",
                 "--abort-on-unavailable-fragments", "--no-simulate", "--quiet", "--progress", "--newline",
                 "--progress-template", "download:transfer\t%(info.{format_id,vcodec,acodec})j\t"
-                "%(progress.{downloaded_bytes,total_bytes,speed,eta,status})j",
+                "%(progress.{downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,status})j",
                 "--progress-template", "postprocess:postprocess\t%(progress.{postprocessor,status})j",
                 "--progress-delta", "0.5", "--no-colors", "--encoding", "utf-8", "--ffmpeg-location", ffmpeg,
                 "--socket-timeout", str(REQUEST_TIMEOUT), "--retries", "2", "--fragment-retries", "2",

@@ -245,7 +245,12 @@ def create_run_folder() -> Path:
 
 def save_dump(body: bytes) -> Path:
     dump = create_run_folder() / "page.dump"
-    dump.write_bytes(body)
+    partial = dump.with_suffix(".dump.part")
+    try:
+        partial.write_bytes(body)
+        partial.replace(dump)
+    finally:
+        partial.unlink(missing_ok=True)
     return dump
 
 

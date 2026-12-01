@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+from threading import Lock
 
 
 class BasicLimits(ctypes.Structure):
@@ -28,6 +29,7 @@ class WindowsJob:
         api.AssignProcessToJobObject.argtypes = [handle, handle]
         api.CloseHandle.argtypes = [handle]
         self.api = api
+        self.lock = Lock()
         self.handle = api.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -49,6 +51,7 @@ class WindowsJob:
             raise
 
     def close(self):
-        if self.handle:
-            self.api.CloseHandle(self.handle)
-            self.handle = None
+        with self.lock:
+            if self.handle:
+                self.api.CloseHandle(self.handle)
+                self.handle = None
