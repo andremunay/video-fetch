@@ -42,11 +42,16 @@ class DownloadError(Exception):
     pass
 
 
+class FilteredAdRedirect(Exception):
+    pass
+
+
 class ScopedRedirects(HTTPRedirectHandler):
-    def __init__(self, playback, root, inherited):
+    def __init__(self, playback, root, inherited, ad_filter=None):
         self.playback = playback
         self.root = root
         self.inherited = inherited
+        self.ad_filter = ad_filter
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = resolve_url(req.full_url, newurl)
@@ -56,6 +61,9 @@ class ScopedRedirects(HTTPRedirectHandler):
         # playback headers and cookies against the destination of each hop.
         keep = {name: value for name, value in req.header_items() if name.lower() == "range"}
         target = resource_url(target)
+        if self.ad_filter is not None and self.ad_filter(target):
+            fp.close()
+            raise FilteredAdRedirect
         redirected = self.playback.request(self.root, target, method=req.get_method(), headers=keep,
                                            inherited=self.inherited)
         policy = header_referrer_policy(",".join(headers.get_all("Referrer-Policy", [])))
@@ -77,13 +85,13 @@ class ScopedRedirects(HTTPRedirectHandler):
         return redirected
 
 
-def open_media(playback, root, url, *, method="GET", headers=None, inherited=None):
-    opener = build_opener(ScopedRedirects(playback, root, inherited), HTTPCookieProcessor(playback.cookies))
+def open_media(playback, root, url, *, method="GET", headers=None, inherited=None, ad_filter=None):
+    opener = build_opener(ScopedRedirects(playback, root, inherited, ad_filter), HTTPCookieProcessor(playback.cookies))
     request = playback.request(root, url, method=method, headers=headers, inherited=inherited)
     return opener.open(request, timeout=REQUEST_TIMEOUT)
 
 
-def group_static_candidates(candidates, playback):
+def group_static_candidates(candidates, playback, *, ad_filter=None):
     scopes = {}
 
     def scoped(candidate):
@@ -98,7 +106,7 @@ def group_static_candidates(candidates, playback):
 
     candidates = [scoped(candidate) for candidate in candidates]
     playlists = {candidate.url: candidate.playback for candidate in candidates if candidate.kind == "HLS"}
-    media = ObservedMedia()
+    media = ObservedMedia(ad_filter)
     for candidate in candidates:
         media.add(candidate)
     if not playlists or len(candidates) < 2:
@@ -106,7 +114,7 @@ def group_static_candidates(candidates, playback):
 
     def inspect(url, session):
         try:
-            with open_media(session, url, url) as response:
+            with open_media(session, url, url, ad_filter=ad_filter) as response:
                 mime = response.headers.get_content_type()
                 if mime in HTML_TYPES or MEDIA_TYPES.get(mime) == "MP4":
                     return None
@@ -129,7 +137,11 @@ def group_static_candidates(candidates, playback):
     deadline = monotonic() + RETRIEVAL_TIMEOUT
 
     def probe(url, session):
-        results.put((url, inspect(url, session), session))
+        try:
+            result = inspect(url, session)
+        except FilteredAdRedirect as error:
+            result = error
+        results.put((url, result, session))
 
     while (remaining or active) and monotonic() < deadline:
         if remaining and active < 8:
@@ -148,7 +160,10 @@ def group_static_candidates(candidates, playback):
         except Empty:
             continue
         active -= 1
-        if result:
+        if isinstance(result, FilteredAdRedirect):
+            ad_filter.reject_root(url, playlists[url])
+            media.failed.add(url)
+        elif result:
             captured[url] = result
             final, body, _ = result
             family = ObservedMedia()
@@ -179,6 +194,8 @@ class MediaRelay(ThreadingHTTPServer):
     def __init__(self, candidate):
         super().__init__(("127.0.0.1", 0), RelayHandler)
         self.root = candidate.url
+        self.ad_filter = candidate.ad_filter
+        self.root_blocked = False
         self.playback = (candidate.playback or Playback()).snapshot()
         self.manifests = self.playback.manifests.copy()
         self.probes = self.playback.manifest_cookies.copy()
@@ -296,6 +313,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         responded = False
         self.close_connection = True
         try:
+            root_filter = self.server.ad_filter if url == self.server.root else None
+            if root_filter and self.server.root_blocked:
+                raise FilteredAdRedirect
             cached = self.server.cached_playlist(url) if kind == "HLS" else None
             if cached is not None:
                 final, body = cached
@@ -303,7 +323,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                     self.send_playlist(final, playlist, variables, inherited)
                 return
             with open_media(self.server.playback, self.server.root, url, method=self.command, headers=headers,
-                            inherited=inherited) as response:
+                            inherited=inherited, ad_filter=root_filter) as response:
                 mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
                 is_playlist = kind == "HLS" or MEDIA_TYPES.get(mime) == "HLS"
                 if is_playlist and self.command == "GET":
@@ -333,6 +353,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                         self.wfile.write(b"0\r\n\r\n")
                     else:
                         shutil.copyfileobj(response, self.wfile, length=BLOCK)
+        except FilteredAdRedirect:
+            self.server.root_blocked = True
+            root_filter.reject_root(url, self.server.playback)
+            self.send_error(403, "Filtered likely ad redirect")
         except HTTPError as error:
             error.close()
             if not responded:
@@ -520,7 +544,7 @@ def download(candidate, folder):
     playback = candidate.playback
     path = urlsplit(candidate.url).path.lower()
     suffix = ".m3u8" if candidate.kind.startswith("HLS") else ".mp4"
-    direct = (not candidate.alternatives and suffix == ".mp4" and path.endswith(suffix)
+    direct = (candidate.ad_filter is None and not candidate.alternatives and suffix == ".mp4" and path.endswith(suffix)
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
     with TemporaryDirectory(prefix="video-fetch-") as work, ExitStack() as stack:
         result_path = Path(work) / "result.jsonl"

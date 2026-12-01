@@ -1888,8 +1888,8 @@ class BrowserPlayerTests(unittest.TestCase):
                 with patch("builtins.input", return_value=self.origin + path), patch.object(
                     video_fetch, "save_dump", side_effect=save_in_directory
                 ), patch("download_video.download", return_value=("test", self.rendered.parent / "video.mp4")), \
-                        patch.object(browser_discovery, "discover_browser", side_effect=lambda url, dest:
-                    discover_browser(url, dest, timeout=15)), ready_deadline, contextlib.redirect_stdout(output):
+                        patch.object(browser_discovery, "discover_browser", side_effect=lambda url, dest, **kwargs:
+                    discover_browser(url, dest, timeout=15, **kwargs)), ready_deadline, contextlib.redirect_stdout(output):
                     self.assertEqual(video_fetch.main(), expected)
                 self.assertIn("Could not save rendered.dump:", output.getvalue())
                 self.assertNotIn("Rendered HTML:", output.getvalue())

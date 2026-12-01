@@ -28,18 +28,22 @@ def worker():
     def send(event):
         print(json.dumps(event, ensure_ascii=True), file=wire, flush=True)
 
-    def choose(candidates):
-        if len(candidates) == 1:
+    def choose(candidates, *, confirm_single=False):
+        if len(candidates) == 1 and not confirm_single:
             return candidates[0]
         titles = [f"{candidate_label(item)}  [{item.kind}]  {item.url}" for item in candidates]
         report("choices", "Choose a title", titles=titles)
         index = json.loads(sys.stdin.readline())
         return candidates[index] if isinstance(index, int) and 0 <= index < len(candidates) else None
 
+    def retry_unfiltered(allow_continue=False):
+        answer = json.loads(sys.stdin.readline())
+        return "continue" if allow_continue and answer == "continue" else answer is True
+
     with redirect_stdout(sys.stderr):
         event_sink.set(send)
         try:
-            return run(json.loads(sys.stdin.readline()), choose)
+            return run(json.loads(sys.stdin.readline()), choose, retry_unfiltered)
         except Exception as error:
             report("error", f"The run stopped: {error}")
             return 1
@@ -55,7 +59,7 @@ def worker_event(line):
     if not isinstance(event, dict) or not text(event.get("kind")):
         raise ValueError("Expected a worker event with a kind")
     kind = event["kind"]
-    if kind not in {"folder", "html", "rendered", "stage", "note", "choices", "transfer",
+    if kind not in {"folder", "html", "rendered", "stage", "note", "choices", "retry", "transfer",
                     "success", "cancelled", "error"}:
         raise ValueError(f"Unknown worker event: {kind}")
     if event.get("message") != "" and not text(event.get("message")):
@@ -185,6 +189,12 @@ class ProgressWindow:
         self.choice.grid(row=0, column=0, sticky="ew")
         ttk.Button(self.selection, text="Download title", command=self.select).grid(row=0, column=1, padx=(8, 0))
         self.choice.bind("<Return>", lambda _: self.select())
+        self.retry = ttk.Button(panel, text="Retry without filtering", command=self.retry_unfiltered)
+        self.retry.bind("<Return>", self.retry_unfiltered)
+        self.continue_titles = ttk.Button(panel, text="Continue with available titles",
+                                          command=lambda: self.retry_unfiltered(answer="continue"))
+        self.continue_titles.bind("<Return>", lambda event: self.retry_unfiltered(event, answer="continue"))
+        self.awaiting_retry = False
         self.history = ScrolledText(panel, height=12, wrap="word", state="disabled", font=("Segoe UI", 10))
         self.history.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(8, 10))
         actions = ttk.Frame(panel)
@@ -250,6 +260,20 @@ class ProgressWindow:
                 self.log(f"Could not send the choice: {error}")
             self.selection.grid_remove()
 
+    def hide_retry(self):
+        self.awaiting_retry = False
+        self.retry.grid_remove()
+        self.continue_titles.grid_remove()
+
+    def retry_unfiltered(self, event=None, *, answer=True):
+        if self.awaiting_retry and self.active and not self.stopping:
+            self.hide_retry()
+            try:
+                self.active.send(answer)
+            except OSError as error:
+                self.log(f"Could not send the retry choice: {error}")
+        return "break"
+
     def poll(self):
         for _ in range(100):
             try:
@@ -294,7 +318,7 @@ class ProgressWindow:
             self.last_transfer = self.stage
             return
         self.last_transfer = None
-        if kind in {"choices", "error", "cancelled", "success"}:
+        if kind in {"choices", "retry", "error", "cancelled", "success"}:
             self.discovering_since = None
             self.elapsed.set("")
         if kind == "choices" and not self.stopping:
@@ -302,6 +326,13 @@ class ProgressWindow:
             self.choice.current(0)
             self.selection.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
             self.choice.focus_set()
+        if kind == "retry" and not self.stopping:
+            self.status.set("Retry available")
+            self.awaiting_retry = True
+            if event.get("allow_continue"):
+                self.continue_titles.grid(row=5, column=1, sticky="w", pady=(6, 0))
+            self.retry.grid(row=5, column=0, sticky="w", pady=(6, 0))
+            self.retry.focus_set()
         if kind in {"error", "cancelled", "success"}:
             self.outcome = kind
             self.cancel.state(["disabled"])
@@ -315,6 +346,7 @@ class ProgressWindow:
         self.active.stop()
         self.active = None
         self.selection.grid_remove()
+        self.hide_retry()
         self.discovering_since = None
         self.elapsed.set("")
         self.url.state(["!disabled"])
@@ -339,7 +371,7 @@ class ProgressWindow:
                         if path.name == "page.dump":
                             self.html = path
                             self.view.state(["!disabled"])
-                        elif path.name == "rendered.dump":
+                        elif path.name == "rendered-retry.dump" or (path.name == "rendered.dump" and not self.rendered):
                             self.rendered = path
                             self.rendered_view.state(["!disabled"])
         if self.folder and self.folder.is_dir():
@@ -351,6 +383,7 @@ class ProgressWindow:
             self.stopping = True
             self.cancel.state(["disabled"])
             self.selection.grid_remove()
+            self.hide_retry()
             self.active.stop()
 
     def close(self):

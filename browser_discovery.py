@@ -18,8 +18,8 @@ from urllib.parse import unquote, urlsplit
 from hls_body import MAX_MANIFEST_BYTES
 from progress_events import report
 from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
-from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
-                         resolve_url, resource_url, sniff_media)
+from video_fetch import (AD_FILENAME_STEMS, AD_MEDIA_EXTENSIONS, AD_PATH_COMPONENTS, Candidate, GENERIC_TYPES,
+                         MEDIA_TYPES, SNIFF_BYTES, discover, http_url, resolve_url, resource_url, sniff_media)
 
 
 DISCOVERY_TIMEOUT = 30
@@ -39,6 +39,10 @@ def is_audio_rendition(tag, attributes):
 
 
 class BrowserDiscoveryError(Exception):
+    pass
+
+
+class NoBrowserMedia(BrowserDiscoveryError):
     pass
 
 
@@ -100,7 +104,8 @@ class PlaylistVariables:
 
 
 class ObservedMedia:
-    def __init__(self):
+    def __init__(self, ad_filter=None):
+        self.ad_filter = ad_filter
         self.sources = {}
         self.confirmed = {}
         self.masters = set()
@@ -120,6 +125,9 @@ class ObservedMedia:
         self.variants = {}
         self.documents = {}
         self.request_sources = {}
+
+    def excludes(self, url):
+        return self.ad_filter is not None and self.ad_filter(url)
 
     def add(self, candidate, *, observed=False):
         url = resource_url(candidate.url)
@@ -335,6 +343,8 @@ class ObservedMedia:
         documents = [self.sources.values(), *self.documents.values()]
         for source in chain.from_iterable(documents):
             url = resource_url(source.url)
+            if self.excludes(url) or self.ad_filter and self.ad_filter.rejected_root(url, source.playback):
+                continue
             if url in self.redirect_finals:
                 destinations = self.redirect_finals[url]
                 confirmed = [target for target in destinations if target in self.confirmed and target not in self.nonmedia]
@@ -351,14 +361,14 @@ class ObservedMedia:
                 continue
             url = aliases.get(url, url)
             resolved[resource_url(source.url)] = url
-            if url in self.nonmedia or url in hidden:
+            if url in self.nonmedia or url in hidden or self.excludes(url):
                 continue
             previous = roots.get(url)
             declared = previous.kind if previous else source.kind
             kind = "HLS master" if url in self.masters else self.confirmed.get(url, declared)
             label = (previous.label if previous else "") or source.label
             playback = (previous.playback if previous else None) or source.playback
-            roots[url] = Candidate(url, kind, label, playback=playback)
+            roots[url] = Candidate(url, kind, label, playback=playback, ad_filter=self.ad_filter)
         groups = {}
         equivalent = {}
         grouped = set()
@@ -427,7 +437,9 @@ async def inspect_response(response, media, probe=None):
         media.failed.add(url)
         return
     media.failed.discard(url)
-    if url in media.segments:
+    mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if url in media.segments or ((request.resource_type != "document" or mime in MEDIA_TYPES)
+                                and media.excludes(url)):
         return
     complete = body_extent(response.status, response.headers.get("content-range", ""))
     length = response.headers.get("content-length", "").strip()
@@ -435,7 +447,6 @@ async def inspect_response(response, media, probe=None):
     if complete and request.method != "HEAD" and empty:
         media.nonmedia.add(url)
         return
-    mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     kind = MEDIA_TYPES.get(mime)
     if complete is not None and not kind and mime not in GENERIC_TYPES:
         media.nonmedia.add(url)
@@ -473,6 +484,8 @@ async def inspect_response(response, media, probe=None):
 
 def inspect_body(media, url, body, *, complete=True):
     detected = sniff_media(body[:SNIFF_BYTES], "")
+    if detected and media.excludes(url):
+        return
     if complete and not detected:
         media.unrecognized_bodies.add(url)
     if detected == "HLS":
@@ -761,13 +774,15 @@ def decode_worker_body(result, size):
     return None
 
 
-async def observe_workers(context, page, media, mark_worker, observe_once, deadlines, pending, browser_error):
+async def observe_workers(context, page, media, mark_worker, observe_once, deadlines, pending, browser_error,
+                          block_ad=None):
     # Dedicated workers have no Window binding. Chromium reports the decoded
     # length of each data chunk, including for compressed, single-use POSTs.
     client = await context.new_cdp_session(page)
     network = await context.browser.new_browser_cdp_session()
     command_ids = count(1)
     replies = {}
+    parent_sessions = {}
     starting = {}
     observed_requests = set()
     paused_requests = {}
@@ -777,6 +792,9 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
     responses = {}
     originals = {}
     network_ids = {}
+    redirect_chains = {}
+    main_frame = (await client.send("Page.getFrameTree"))["frameTree"]["frame"]["id"] if block_ad else None
+    initial_navigation = True
 
     def remember_request(request):
         if request.resource_type in {"fetch", "xhr", "media"}:
@@ -798,9 +816,11 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
         reply = asyncio.get_running_loop().create_future()
         replies[command] = reply
         try:
-            await client.send("Target.sendMessageToTarget", {
-                "sessionId": session, "message": json.dumps({"id": command, "method": method, "params": params}),
-            })
+            envelope = {"sessionId": session, "message": json.dumps({"id": command, "method": method, "params": params})}
+            if parent := parent_sessions.get(session):
+                await send(parent, "Target.sendMessageToTarget", envelope)
+            else:
+                await client.send("Target.sendMessageToTarget", envelope)
             return await asyncio.wait_for(reply, REQUEST_GRACE)
         except (browser_error, asyncio.TimeoutError):
             return None  # The worker may have terminated.
@@ -821,6 +841,8 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
         info = event["targetInfo"]
         target_types[info["targetId"]] = info["type"]
         target_urls[info["targetId"]] = info["url"]
+        if block_ad and info["type"] in {"iframe", "service_worker"}:
+            return  # The startup-paused session enables network observation.
         task = schedule(attach(info["targetId"]))
         starting[task] = info.get("parentFrameId") or info["targetId"]
         task.add_done_callback(starting.pop)
@@ -876,7 +898,15 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
             if reply is not None and not reply.done():
                 reply.set_result(message.get("result"))
             return
-        handle_network(payload["sessionId"], message["method"], message["params"])
+        if message["method"] == "Target.receivedMessageFromTarget":
+            received(message["params"])
+        elif message["method"] == "Target.attachedToTarget" and block_ad:
+            watch_target(message["params"], parent=payload["sessionId"])
+        elif message["method"] == "Runtime.bindingCalled" and message["params"]["name"] == "__videoFetchBlocked":
+            if block_ad:
+                block_ad(message["params"]["payload"])
+        else:
+            handle_network(payload["sessionId"], message["method"], message["params"])
 
     def handle_network(session, method, event):
         request_id = event.get("requestId")
@@ -902,7 +932,8 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
             except ValueError:
                 return
             mime = response["mimeType"].partition(";")[0].strip().lower()
-            if not 200 <= response["status"] < 300 or url in media.segments:
+            if (not 200 <= response["status"] < 300 or url in media.segments
+                    or (event["type"] != "Document" or mime in MEDIA_TYPES) and media.excludes(url)):
                 return
             dedicated = target_types.get(session_targets.get(session)) == "worker"
             if dedicated and mime == "video/mp4":
@@ -936,11 +967,29 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
                     deadlines.pop(key, None)
 
     async def continue_request(event):
+        nonlocal initial_navigation
         # Playwright can resume a new worker before another CDP client attaches.
         # Hold its first fetch/XHR until chunk reporting is active. Continue the
         # original request without overriding its method, headers or body.
         request_id = event.get("networkId")
         url = resource_url(event["request"]["url"])
+        if block_ad:
+            # The browser target sees every network redirect, including those
+            # for which Playwright never emits a terminal request/response.
+            previous, explicit = redirect_chains.pop(event.get("redirectedRequestId"), ((), False))
+            if event["resourceType"] == "Document" and event.get("frameId") == main_frame and initial_navigation:
+                explicit = True
+                initial_navigation = False
+            if not explicit and block_ad(url, previous):
+                media.failed.update(previous)
+                with suppress(browser_error):
+                    await network.send("Fetch.failRequest", {"requestId": event["requestId"], "errorReason": "BlockedByClient"})
+                return
+            redirect_chains[event["requestId"]] = ((*previous, url), explicit)
+        if event["resourceType"] not in {"Fetch", "XHR"}:
+            with suppress(browser_error):
+                await network.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+            return
         if url not in network_ids:
             network_ids[url] = request_id
         elif network_ids[url] != request_id:
@@ -974,9 +1023,57 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
     await client.send("Target.setDiscoverTargets", {"discover": True, "filter": [
         {"type": "worker"}, {"type": "service_worker"}, {"type": "iframe"},
     ]})
-    await network.send("Fetch.enable", {
-        "patterns": [{"resourceType": kind, "requestStage": "Request"} for kind in ("Fetch", "XHR")],
-    })
+    if block_ad:
+        # Chromium can satisfy a controlled request inside a service worker
+        # before it reaches Fetch interception. Install a capture listener at
+        # worker startup. Let every eligible event reach its original handler.
+        rules = [sorted(AD_PATH_COMPONENTS), sorted(AD_FILENAME_STEMS), sorted(AD_MEDIA_EXTENSIONS)]
+        worker_filter = """([paths, stems, extensions]) => {
+            self.addEventListener('fetch', event => {
+                const url = new URL(event.request.url);
+                if (!['http:', 'https:'].includes(url.protocol)) return;
+                const parts = url.pathname.split('/').map(part =>
+                    part.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))).toLowerCase());
+                const name = parts.at(-1), dot = name.lastIndexOf('.');
+                if (!parts.some(part => paths.includes(part)) &&
+                    !(dot >= 0 && stems.includes(name.slice(0, dot)) && extensions.includes(name.slice(dot + 1)))) return;
+                event.stopImmediatePropagation();
+                event.respondWith(Response.error());
+                self.__videoFetchBlocked(url.href);
+            }, true);
+        }"""
+        watch_workers = {"autoAttach": True, "flatten": False, "waitForDebuggerOnStart": True,
+                         "filter": [{"type": "service_worker"}, {"type": "iframe"}]}
+
+        async def install_worker_filter(session, target_type):
+            if target_type == "iframe":
+                # An out-of-process embed owns its service workers and any
+                # nested frames. Subscribe before Chromium starts that frame.
+                await asyncio.gather(send(session, "Target.setAutoAttach", watch_workers),
+                                     send(session, "Network.enable", network_options))
+                await send(session, "Runtime.runIfWaitingForDebugger", {})
+                return
+            # Evaluation runs as soon as the worker has a JS context. Queue it
+            # before resuming the worker; waiting for its reply first deadlocks.
+            await asyncio.gather(
+                send(session, "Runtime.evaluate", {"expression": f"({worker_filter})({json.dumps(rules)})"}),
+                send(session, "Runtime.enable", {}),
+                send(session, "Runtime.addBinding", {"name": "__videoFetchBlocked"}),
+                send(session, "Network.enable", network_options),
+                send(session, "Runtime.runIfWaitingForDebugger", {}),
+            )
+
+        def watch_target(event, parent=None):
+            if event["waitingForDebugger"]:
+                session = event["sessionId"]
+                parent_sessions[session] = parent
+                session_targets[session] = event["targetInfo"]["targetId"]
+                schedule(install_worker_filter(session, event["targetInfo"]["type"]))
+
+        client.on("Target.attachedToTarget", watch_target)
+        await client.send("Target.setAutoAttach", watch_workers)
+    patterns = [{}] if block_ad else [{"resourceType": kind} for kind in ("Fetch", "XHR")]
+    await network.send("Fetch.enable", {"patterns": patterns})
 
 
 CONTROL_STATE = r"""(control, [native, masters, nextId]) => {
@@ -1157,8 +1254,8 @@ async def playwright_driver(api):
             await asyncio.wait([startup], timeout=0.5)
 
 
-async def browser_session(url, rendered_path, timeout, playwright_api):
-    media = ObservedMedia()
+async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_filter=None):
+    media = ObservedMedia(ad_filter)
     driver = AsyncExitStack()
     browser = page = context = None
     pending = set()
@@ -1168,6 +1265,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     document_policies = {}
     request_deadlines = {}
     controls = PlayControls()
+    play_failures = set()
+    blocked_urls = set()
     sample_tokens = count(1)
     worker_owners = {}
     probe_slots = asyncio.Semaphore(2)
@@ -1176,6 +1275,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     native_targets = set()
     browser_error = playwright_api.Error
     observation_error = None
+    reported_blocked_request = False
     rendered_html = None
     stage = "starting the Playwright driver"
     deadline = monotonic() + timeout
@@ -1218,7 +1318,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
 
     def typed_media(source, url, activation, mime):
         url = resource_url(url)
-        if url not in media.segments and not urlsplit(url).path.lower().endswith((".m4s", ".cmfv", ".cmfa")):
+        if (url not in media.segments and not media.excludes(url)
+                and not urlsplit(url).path.lower().endswith((".m4s", ".cmfv", ".cmfa"))):
             controls.mark_media(source["frame"], url, MEDIA_TYPES.get(mime), activation)
 
     async def probe(request):
@@ -1264,6 +1365,17 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
 
     def forget_request(request):
         request_deadlines.pop(request, None)
+
+    def block_ad(url, aliases=()):
+        nonlocal reported_blocked_request
+        if not media.excludes(url):
+            return False
+        blocked_urls.update(aliases)
+        blocked_urls.add(resource_url(url))
+        if not reported_blocked_request:
+            reported_blocked_request = True
+            report("note", f"Blocked likely ad request: {urlsplit(url).path}")
+        return True
 
     def on_request(request):
         plausible = request.resource_type in {"fetch", "xhr", "media"} or urlsplit(request.url).path.lower().endswith(".m3u8")
@@ -1315,11 +1427,16 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         await context.expose_binding("__videoFetchBody", player_body)
         await context.expose_binding("__videoFetchWorker", worker_started)
         await context.expose_binding("__videoFetchTyped", typed_media)
+        if ad_filter is not None:
+            def failed_play_request(source, url, activation):
+                play_failures.add((activation[0], activation[1], resource_url(url)))
+            await context.expose_binding("__videoFetchFailed", failed_play_request)
         await context.add_init_script(script=f"({observer})({json.dumps(options)})")
         context.on("request", on_request)
         context.on("requestfailed", forget_request)
         context.on("response", lambda response: observe_once(response))
         page = await context.new_page()
+        blocker = block_ad if ad_filter is not None else None
         await observe_native(context, page, media, native_samples, pending, browser_error, native_targets)
         def frame_navigated(frame):
             if frame != page.main_frame:
@@ -1328,7 +1445,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 pending.add(task)
                 task.add_done_callback(pending.discard)
         page.on("framenavigated", frame_navigated)
-        await observe_workers(context, page, media, mark_worker, observe_once, request_deadlines, pending, browser_error)
+        await observe_workers(context, page, media, mark_worker, observe_once, request_deadlines, pending, browser_error,
+                              blocker)
         stage = "navigating to the video page"
         navigation = await page.goto(url, wait_until="commit", timeout=0)
         if navigation is not None:
@@ -1387,9 +1505,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                         if snapshot != last_html.get(key):
                             last_html[key] = snapshot
                             declarations = discover(markup, frame.url, document_base=base, playback=document,
-                                                    apply_meta_policy=False)
+                                                    apply_meta_policy=False, ad_filter=ad_filter)
                             if declarations:
                                 media.documents[key] = declarations
+                            else:
+                                media.documents.pop(key, None)
                 except browser_error:
                     # A navigation can replace the document during this poll.
                     documents_ready = False
@@ -1433,10 +1553,16 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 message = f"No HLS or MP4 source found within {timeout:g} seconds."
                 if observation_error:
                     message += f" Could not inspect a response: {observation_error}"
-                raise BrowserDiscoveryError(message) from None
+                raise NoBrowserMedia(message) from None
         candidates = media.candidates()
         if not candidates:
             return candidates
+        if ad_filter is not None:
+            ad_filter.interrupted_play = any(
+                control not in controls.settled_controls and player not in controls.settled_players
+                and url in blocked_urls
+                for control, player, url in play_failures
+            )
         playback.page = page.url
 
         options = {option.url for item in candidates for option in (item, *item.alternatives)}
@@ -1492,7 +1618,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     temporary.write_bytes(data)
                     temporary.replace(rendered_path)
                 except OSError as error:
-                    report("note", f"Could not save rendered.dump: {error}")
+                    report("note", f"Could not save {rendered_path.name}: {error}")
                 else:
                     report("rendered", f"Rendered HTML: {rendered_path}", path=str(rendered_path))
                 finally:
@@ -1507,7 +1633,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 await driver.aclose()
 
 
-def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT) -> list[Candidate]:
+def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT, *, ad_filter=None) -> list[Candidate]:
     try:
         import playwright.async_api as playwright_api
     except ImportError as error:
@@ -1516,7 +1642,7 @@ def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT) -
             f'Then run "{sys.executable}" -m playwright install chromium --only-shell'
         ) from error
     try:
-        return asyncio.run(browser_session(url, rendered_path, timeout, playwright_api))
+        return asyncio.run(browser_session(url, rendered_path, timeout, playwright_api, ad_filter=ad_filter))
     except BrowserDiscoveryError:
         raise
     except Exception as error:

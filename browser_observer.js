@@ -69,11 +69,44 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     const report = window.__videoFetchBody;
     const owners = window[Symbol.for("video-fetch.owners")] = new WeakMap();
     let active;
-    const owner = () => window.event?.composedPath().map(node => owners.get(node)).find(Boolean) || active;
+    const owner = () => window.event?.composedPath().map(node => owners.get(node)).find(Boolean)
+        || owners.get(document.currentScript) || active;
+
+    function watchScripts(records, activation) {
+        if (!activation) return;
+        function watch(script) {
+            if (owners.has(script) || !script.getAttribute("src")) return;
+            const url = script.src;
+            owners.set(script, activation);
+            script.addEventListener("error", () => window.__videoFetchFailed(url, activation).catch(() => {}), {once: true});
+        }
+        for (const record of records) {
+            if (record.type === "attributes") {
+                if (record.target instanceof HTMLScriptElement) watch(record.target);
+                continue;
+            }
+            for (const node of record.addedNodes) {
+                if (node instanceof HTMLScriptElement) watch(node);
+                else if (node instanceof Element) node.querySelectorAll("script[src]").forEach(watch);
+            }
+        }
+    }
+
+    const scriptObserver = window.__videoFetchFailed && new MutationObserver(records => watchScripts(records, owner()));
+    scriptObserver?.observe(document, {subtree: true, childList: true, attributes: true, attributeFilter: ["src"]});
+
+    function restoreActivation(activation, previous) {
+        try {
+            // A timer or promise callback can finish before mutation delivery.
+            if (scriptObserver && activation) watchScripts(scriptObserver.takeRecords(), activation);
+        } catch { /* Observation must not interfere with player code. */ }
+        active = previous;
+    }
+
     function runAs(activation, callback) {
         const previous = active;
         active = activation;
-        try { return callback(); } finally { active = previous; }
+        try { return callback(); } finally { restoreActivation(activation, previous); }
     }
     window[Symbol.for("video-fetch.play")] = video => runAs(owners.get(video), () => video.play().catch(() => {}));
 
@@ -95,7 +128,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                     let previous;
                     queueMicrotask(() => { previous = active; active = activation; });
                     try { return callback(value); }
-                    finally { queueMicrotask(() => { active = previous; }); }
+                    finally { queueMicrotask(() => restoreActivation(activation, previous)); }
                 };
                 return Promise.prototype.then.call(this, notify(fulfilled), notify(rejected));
             };
@@ -137,7 +170,14 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     const fetchPlayer = window.fetch;
     window.fetch = function (...args) {
         const activation = owner();
-        return deliver(fetchPlayer.apply(this, args).then(response => observeFetch(response, activation)), activation);
+        const failed = error => {
+            if (activation && window.__videoFetchFailed) {
+                const url = new URL(args[0] instanceof Request ? args[0].url : args[0], document.baseURI);
+                window.__videoFetchFailed(url.href, activation).catch(() => {});
+            }
+            throw error;
+        };
+        return deliver(fetchPlayer.apply(this, args).then(response => observeFetch(response, activation), failed), activation);
     };
     async function observeFetch(response, activation) {
         try {
@@ -173,6 +213,13 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         return {data: encode([bytes.subarray(0, written)]), complete: read === text.length};
     }
     const xhrOwners = new WeakMap();
+    const xhrURLs = new WeakMap();
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url, ...args) {
+        const result = open.call(this, method, url, ...args);
+        if (window.__videoFetchFailed) xhrURLs.set(this, new URL(url, document.baseURI).href);
+        return result;
+    };
     const observedText = new WeakSet();
     const send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (...args) {
@@ -256,6 +303,10 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         construct(target, args, newTarget) {
             const xhr = Reflect.construct(target, args, newTarget);
             EventTarget.prototype.addEventListener.call(xhr, "load", onXHRLoad);
+            if (window.__videoFetchFailed) xhr.addEventListener("error", () => {
+                const activation = xhrOwners.get(xhr);
+                if (activation) window.__videoFetchFailed(xhrURLs.get(xhr), activation).catch(() => {});
+            });
             return xhr;
         },
     });

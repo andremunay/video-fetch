@@ -41,7 +41,7 @@ class LauncherProgramTests(unittest.TestCase):
         with (
             patch("builtins.input", side_effect=(url, "1")),
             patch.object(video_fetch, "downloads_folder", return_value=self.downloads),
-            patch("download_video.group_static_candidates", side_effect=lambda candidates, playback: candidates),
+            patch("download_video.group_static_candidates", side_effect=lambda candidates, playback, **kwargs: candidates),
             patch("download_video.download", return_value=("test", self.downloads / "video.mp4")),
             contextlib.redirect_stdout(capture),
         ):
@@ -95,7 +95,8 @@ class LauncherProgramTests(unittest.TestCase):
             ) as browser:
                 status, output = self.run_program(self.origin + path)
                 self.assertEqual(status, 1)
-                browser.assert_called_once_with(self.origin + path, self.read_dump_path(output).with_name("rendered.dump"))
+                browser.assert_called_once_with(self.origin + path, self.read_dump_path(output).with_name("rendered.dump"),
+                                                ad_filter=unittest.mock.ANY)
                 self.assertIn("Browser discovery failed: No media", output)
                 self.assertIn("Static discovery found no HLS or MP4 sources", output)
                 self.assertEqual(self.read_dump_path(output).read_bytes(), EMPTY_HTML)
@@ -256,7 +257,7 @@ class LauncherProgramTests(unittest.TestCase):
             self.assertEqual(dump.read_bytes(), BASED_HTML)
             return []
 
-        def discovery_failure(html, final_url, *, playback):
+        def discovery_failure(html, final_url, *, playback, ad_filter):
             discover_after_save(html, final_url)
             self.assertEqual(playback.page, final_url)
             raise AssertionError("unknown status keyword in marked section")
