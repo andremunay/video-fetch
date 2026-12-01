@@ -1,3 +1,6 @@
+from email.message import Message
+import gzip
+from random import Random
 import unittest
 import zlib
 from io import BytesIO
@@ -9,11 +12,31 @@ from urllib.request import urlopen
 from browser_discovery import ObservedMedia
 from download_video import MediaRelay, hls_probe_options, relayed, stream_metadata
 from hls_body import BLOCK, ManifestTooLarge, manifest_body
-from playback import Playback
-from video_fetch import Candidate
+from playback import Playback, header_referrer_policy, referrer_for
+from video_fetch import Candidate, SNIFF_BYTES, discover
 
 
 class PlaybackTests(unittest.TestCase):
+    def test_legacy_meta_policies_override_headers_but_are_invalid_in_headers_and_elements(self):
+        page = "https://site.example/watch?token=42"
+        for keyword, cross_origin in (("never", ""), ("always", page), ("origin-when-crossorigin", "https://site.example/"),
+                                      ("default", "https://site.example/")):
+            self.assertEqual(header_referrer_policy(keyword), "")
+            context = Playback(page=page, referrer_policy="no-referrer")
+            html = f'<meta name=referrer content="{keyword}"><a href="https://cdn.example/a.mp4">Video</a>'
+            candidate, = discover(html, page, playback=context)
+            self.assertEqual(candidate.playback.request(candidate.url, candidate.url).get_header("Referer", ""), cross_origin)
+            html = f'<a referrerpolicy="{keyword}" href="/a.mp4">Video</a>'
+            candidate, = discover(html, page, playback=context)
+            self.assertEqual(candidate.playback.referrer_policy, "no-referrer")
+
+    def test_default_ports_in_full_and_origin_referrers(self):
+        for page, host in (("https://host:443", "https://host"), ("http://host:80", "http://host"),
+                           ("https://[::1]:443", "https://[::1]"), ("http://[::1]:8080", "http://[::1]:8080")):
+            url = page + "/watch?q=42#time"
+            self.assertEqual(referrer_for(url, "https://cdn.example", "origin"), host + "/")
+            self.assertEqual(referrer_for(url, page, "unsafe-url"), host + "/watch?q=42")
+
     def test_f4_f5_audio_observation_supplies_sibling_evidence_without_overriding_exact_requests(self):
         master = "https://site.test/master"
         cdn = "https://media.test/"
@@ -98,6 +121,32 @@ https://other.test/variant
 
 
 class RelayTests(unittest.TestCase):
+    def test_mislabeled_playlist_rejects_bounded_identity_or_compressed_prefix(self):
+        binary = Random(42).randbytes(3 * 1024 * 1024)
+        root = "http://origin.test/wrong.m3u8"
+        long_gzip = BytesIO()
+        with gzip.GzipFile(filename="x" * (SNIFF_BYTES * 2), fileobj=long_gzip, mode="wb") as encoded:
+            encoded.write(binary)
+        wrapped = zlib.compress(binary)
+        sparse = wrapped[:2] + b"\x00\x00\x00\xff\xff" * 4000 + wrapped[2:]
+        for encoding, wire, max_reads in (("identity", binary, 1), ("gzip", gzip.compress(binary), 1),
+                                          ("deflate", wrapped, 1), ("gzip", long_gzip.getvalue(), 3),
+                                          ("deflate", sparse, 3)):
+            with self.subTest(encoding=encoding):
+                response = BytesIO(wire)
+                response.status, response.url, response.headers = 200, root, Message()
+                response.headers["Content-Type"] = "application/octet-stream"
+                response.headers["Content-Length"] = str(len(wire))
+                response.headers["Content-Encoding"] = encoding
+                with patch.object(response, "read", wraps=response.read) as read, \
+                        patch("download_video.open_media", return_value=response), relayed(Candidate(root, "HLS")) as local:
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(local)
+                    self.assertEqual(error.exception.code, 502)
+                    error.exception.close()
+                    self.assertLessEqual(read.call_count, max_reads)
+                    self.assertTrue(all(call.args == (SNIFF_BYTES,) for call in read.call_args_list))
+
     def test_f7_older_hls_demuxers_keep_their_supported_probe_options(self):
         with patch("download_video.subprocess.run") as run:
             run.return_value.stdout = b"HLS demuxer AVOptions:\n  -allowed_extensions <string>\n"

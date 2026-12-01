@@ -16,7 +16,7 @@ from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from hls_body import MAX_MANIFEST_BYTES
-from playback import Playback, REFERRER_POLICIES, header_referrer_policy, origin
+from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
 from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
                          resolve_url, resource_url, sniff_media)
 
@@ -118,6 +118,7 @@ class ObservedMedia:
         self.complete_manifests = {}
         self.variants = {}
         self.documents = {}
+        self.request_sources = {}
 
     def add(self, candidate, *, observed=False):
         url = resource_url(candidate.url)
@@ -358,6 +359,7 @@ class ObservedMedia:
             playback = (previous.playback if previous else None) or source.playback
             roots[url] = Candidate(url, kind, label, playback=playback)
         groups = {}
+        equivalent = {}
         grouped = set()
         for document in documents:
             local = {resource_url(item.url): item for item in document}
@@ -371,10 +373,22 @@ class ObservedMedia:
                 options = [replace(roots[url], playback=source.playback) for url, source in sources.items()]
                 if not options:
                     continue
-                first = next((item for item in options if item.kind.startswith("HLS")), options[0])
+                first = next((item for item in options if item.kind == "HLS master"), None)
+                first = first or next((item for item in options if item.kind.startswith("HLS")), options[0])
                 title = replace(first, label=label or first.label,
                                 alternatives=tuple(item for item in options if item != first))
-                groups.setdefault(options[0].url, []).append(title)
+                signature = frozenset((item.url, item.playback.scope() if item.playback else None) for item in options)
+                matches = equivalent.setdefault(signature, [])
+                for titles, index in matches:
+                    previous = titles[index]
+                    if not previous.label or not title.label or previous.label == title.label:
+                        if not previous.label:
+                            titles[index] = replace(previous, label=title.label)
+                        break
+                else:
+                    titles = groups.setdefault(options[0].url, [])
+                    matches.append((titles, len(titles)))
+                    titles.append(title)
                 grouped.update(item.url for item in options)
         return [title for url, item in roots.items() for title in groups.get(url, [] if url in grouped else [item])]
 
@@ -868,6 +882,14 @@ async def observe_workers(context, page, media, mark_worker, observe_once, deadl
         key = (session, request_id)
         if method == "Network.requestWillBeSent":
             observed_requests.add(request_id)
+            request = event["request"]
+            if (event.get("type") != "Document" and
+                    urlsplit(request["url"]).scheme in {"https", "http"} and request.get("referrerPolicy")):
+                # Chromium supplies the effective policy at request time,
+                # including fetch overrides and the originating iframe. Worker
+                # requests may have a non-HTTP or ambiguous source document.
+                source = (event.get("documentURL", ""), request["referrerPolicy"])
+                media.request_sources.setdefault(resource_url(request["url"]), set()).add(source)
             if request_id in paused_requests:
                 paused_requests[request_id].set()
         elif method in {"Network.loadingFailed", "Network.loadingFinished"}:
@@ -1139,6 +1161,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     pending = set()
     observations = {}
     media_requests = {}
+    header_tasks = {}
     document_policies = {}
     request_deadlines = {}
     controls = PlayControls()
@@ -1152,6 +1175,17 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     observation_error = None
     rendered_html = None
     stage = "starting the Playwright driver"
+    deadline = monotonic() + timeout
+
+    def capture_headers(request):
+        if request not in header_tasks:
+            async def read():
+                try:
+                    return await request.all_headers()
+                except browser_error:
+                    return None
+            header_tasks[request] = asyncio.create_task(read())
+        return header_tasks[request]
 
     def player_body(source, url, activation, token=None, sample=None):
         url = resource_url(http_url(url))
@@ -1214,6 +1248,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         try:
             kind = await inspect_response(response, media, probe)
             if kind:
+                capture_headers(response.request)
                 controls.mark_media(response.request.frame, response.url, kind, None)
             return kind
         except browser_error:
@@ -1247,6 +1282,9 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             while current is not None:
                 media_requests[resource_url(current.url)] = current
                 current = current.redirected_from
+            mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if mime in MEDIA_TYPES or urlsplit(response.url).path.lower().endswith((".m3u8", ".mp4")):
+                capture_headers(request)
         task = observations[request] = asyncio.create_task(observe(response))
         pending.add(task)
         task.add_done_callback(pending.discard)
@@ -1286,7 +1324,6 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 pending.add(task)
                 task.add_done_callback(pending.discard)
         page.on("framenavigated", frame_navigated)
-        page.on("framedetached", lambda frame: media.documents.pop(frame, None))
         await observe_workers(context, page, media, mark_worker, observe_once, request_deadlines, pending, browser_error)
         stage = "navigating to the video page"
         navigation = await page.goto(url, wait_until="commit", timeout=0)
@@ -1309,12 +1346,21 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     # which inherit their parent's resolution base.
                     # readyState can be interactive while deferred player scripts
                     # are still loading. Keep scanning and activating Play meanwhile.
-                    html, base, document_url, meta_policies, ready = await frame.evaluate("""() => [
-                        document.documentElement.outerHTML, document.baseURI, document.URL,
+                    html, base, document_url, meta_policies, ready, generation, elements = await frame.evaluate("""() => {
+                        const nodes = window[Symbol.for('video-fetch.declarations')] ||= {ids: new WeakMap(), next: 0};
+                        const selector = 'video, source, a, link, iframe, embed, meta, script, [data-config], [data-setup]';
+                        const elements = Array.from(document.querySelectorAll(selector))
+                            .filter(node => !node.parentElement?.closest(selector))
+                            .map(node => {
+                                if (!nodes.ids.has(node)) nodes.ids.set(node, ++nodes.next);
+                                return [nodes.ids.get(node), node.outerHTML];
+                            });
+                        return [document.documentElement.outerHTML, document.baseURI, document.URL,
                         Array.from(document.querySelectorAll('meta[name="referrer" i]'), m => m.content),
                         document.readyState === 'complete' ||
-                            performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd > 0
-                    ]""")
+                            performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd > 0,
+                        performance.timeOrigin, elements];
+                    }""")
                     documents_ready &= ready
                     if frame == page.main_frame and frame.url != "about:blank":
                         rendered_html = html
@@ -1326,18 +1372,19 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                         ancestor = ancestor.parent_frame
                         document_url = ancestor.url
                     for value in meta_policies:
-                        if value.strip().lower() in REFERRER_POLICIES:
-                            policy = value.strip().lower()
+                        if meta := meta_referrer_policy(value):
+                            policy = meta
                     frame_policies[frame] = policy
-                    snapshot = (html, base, document_url, policy)
-                    if snapshot == last_html.get(frame):
-                        continue
-                    last_html[frame] = snapshot
-                    # Replace the frame's complete DOM evidence together. Each
-                    # player in this snapshot owns its current source list.
                     document = replace(playback, page=document_url, referrer_policy=policy)
-                    media.documents[frame] = discover(html, frame.url, document_base=base, playback=document,
-                                                      apply_meta_policy=False)
+                    for node, markup in elements:
+                        key = (frame, generation, node)
+                        snapshot = (markup, base, document_url, policy)
+                        if snapshot != last_html.get(key):
+                            last_html[key] = snapshot
+                            declarations = discover(markup, frame.url, document_base=base, playback=document,
+                                                    apply_meta_policy=False)
+                            if declarations:
+                                media.documents[key] = declarations
                 except browser_error:
                     # A navigation can replace the document during this poll.
                     documents_ready = False
@@ -1345,6 +1392,9 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 except (ValueError, AssertionError):
                     continue
             candidates = media.candidates()
+            for member in media.confirmed.keys() | media.members:
+                if member in media_requests:
+                    capture_headers(media_requests[member])
             now = monotonic()
             if now >= click_after:
                 clicked, waiting_for_play = await controls.activate(page, browser_error)
@@ -1383,23 +1433,46 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             return candidates
         playback.page = page.url
 
-        async def remember(url):
+        options = {option.url for item in candidates for option in (item, *item.alternatives)}
+        variants = set().union(*media.variants.values())
+        essential = media._redirected_urls(variants | options)
+        relevant = media.confirmed.keys() | media.members | media.redirects.keys() | essential
+        requests = {url: capture_headers(media_requests[url]) for url in relevant & media_requests.keys()}
+        cookies = asyncio.create_task(context.cookies())
+        pending.add(cookies)
+        # Most requests have been captured during observation. Allow pending
+        # roots/renditions to finish within the discovery budget; a stalled
+        # segment or unrelated page request cannot hold those results.
+        await asyncio.wait({cookies, *(requests[url] for url in essential & requests.keys())},
+                           timeout=max(0.25, min(REQUEST_GRACE, deadline - monotonic())))
+        if cookies.done():
             with suppress(browser_error):
-                playback.remember(url, await media_requests[url].all_headers())
-
-        async def collect_playback():
-            options = {option.url for item in candidates for option in (item, *item.alternatives)}
-            relevant = media.confirmed.keys() | media.members | media.redirects.keys() | options
-            with suppress(browser_error):
-                playback.browser_cookies(await context.cookies())
-            await asyncio.gather(*(remember(url) for url in relevant & media_requests.keys()))
-
-        with suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(collect_playback(), 2)
+                playback.browser_cookies(cookies.result())
+        else:
+            print("Chromium did not return playback cookies before the discovery deadline.")
+        for url, task in requests.items():
+            if task.done() and task.result() is not None:
+                playback.remember(url, task.result())
+            elif url in essential:
+                print(f"Chromium could not capture playback headers for {url}. Reopen the page if access fails.")
         media.playback_context(playback)
-        return [replace(candidate, playback=candidate.playback or playback) for candidate in candidates]
+
+        def with_context(item):
+            context = item.playback
+            if context is None:
+                sources = media.request_sources.get(item.url, set())
+                if len(sources) == 1:
+                    document, policy = next(iter(sources))
+                    context = replace(playback, page=document, referrer_policy=policy)
+                else:
+                    # An unassigned worker request has no proven frame policy.
+                    # Replay exact observations without inventing a referrer.
+                    context = replace(playback, page="", referrer_policy="no-referrer")
+            return replace(item, playback=context or playback,
+                           alternatives=tuple(with_context(option) for option in item.alternatives))
+        return [with_context(item) for item in candidates]
     finally:
-        for task in pending:
+        for task in pending | set(header_tasks.values()):
             task.cancel()
         try:
             if page and page.url != "about:blank":

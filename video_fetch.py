@@ -22,13 +22,12 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 from uuid import UUID
 import zlib
 
-from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy
-from hls_body import ManifestTooLarge, manifest_body
+from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy, meta_referrer_policy
+from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
 
 
 REQUEST_TIMEOUT = 10
 RETRIEVAL_TIMEOUT = 30
-SNIFF_BYTES = 8192
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 GENERIC_TYPES = {"", "application/octet-stream", "binary/octet-stream", "text/plain"}
 MEDIA_TYPES = {
@@ -401,8 +400,7 @@ class MediaMarkup(HTMLParser):
     def read_meta(self, attributes):
         content = attributes.get("content") or ""
         if (attributes.get("name") or "").lower() == "referrer":
-            policy = content.strip().lower()
-            if policy in REFERRER_POLICIES:
+            if policy := meta_referrer_policy(content):
                 self.document_policy = policy
         key = (attributes.get("property") or attributes.get("name") or "").lower()
         if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:

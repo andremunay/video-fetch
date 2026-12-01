@@ -1,11 +1,13 @@
 """Group media sources and run the installed yt-dlp downloader."""
 
 from contextlib import ExitStack, contextmanager, suppress
+import codecs
+from collections import deque
 from dataclasses import replace
 from functools import lru_cache
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO, TextIOWrapper
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -25,7 +27,7 @@ import zlib
 
 from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables, is_audio_rendition
 from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
-from playback import Playback, origin
+from playback import Playback, header_referrer_policy, origin, referrer_for
 from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT, RETRIEVAL_TIMEOUT, SNIFF_BYTES,
                          resolve_url, resource_url, sniff_media)
 
@@ -51,8 +53,26 @@ class ScopedRedirects(HTTPRedirectHandler):
         # Keep Range for byte-range playlists and downloads. Recalculate all
         # playback headers and cookies against the destination of each hop.
         keep = {name: value for name, value in req.header_items() if name.lower() == "range"}
-        return self.playback.request(self.root, resource_url(target), method=req.get_method(), headers=keep,
-                                     inherited=self.inherited)
+        target = resource_url(target)
+        redirected = self.playback.request(self.root, target, method=req.get_method(), headers=keep,
+                                           inherited=self.inherited)
+        policy = header_referrer_policy(",".join(headers.get_all("Referrer-Policy", [])))
+        policy = policy or getattr(req, "referrer_policy", self.playback.referrer_policy)
+        redirected.referrer_policy = policy
+        # Fetch applies the new policy to the referrer already sent on this
+        # chain. A later redirect cannot recover a discarded path or query.
+        referrer = referrer_for(req.get_header("Referer", ""), target, policy)
+        if target in self.playback.observed:
+            exact = redirected.get_header("Referer", "")
+            if exact != referrer:
+                # Respect an observed omission or origin-only header as well
+                # as the reduction already imposed on this redirect chain.
+                limited = referrer_for(referrer, target, "origin")
+                referrer = limited if limited and origin(exact) == origin(referrer) else ""
+        redirected.remove_header("Referer")
+        if referrer:
+            redirected.add_header("Referer", referrer)
+        return redirected
 
 
 def open_media(playback, root, url, *, method="GET", headers=None, inherited=None):
@@ -68,8 +88,7 @@ def group_static_candidates(candidates, playback):
         context = candidate.playback or playback
         # A linked child can be probed with a different referrer or cookie
         # scope than its master. Only reuse captures made with matching context.
-        key = (context.page, context.referrer_policy, context.user_agent, tuple(context.cookies),
-               id(context.observed) if context.observed else None)
+        key = context.scope()
         if key not in scopes:
             scopes[key] = replace(context, manifests=context.manifests.copy(),
                                   manifest_cookies=context.manifest_cookies.copy())
@@ -77,16 +96,13 @@ def group_static_candidates(candidates, playback):
 
     candidates = [scoped(candidate) for candidate in candidates]
     playlists = {candidate.url: candidate.playback for candidate in candidates if candidate.kind == "HLS"}
-    if len(candidates) < 2:
-        return candidates
     media = ObservedMedia()
     for candidate in candidates:
         media.add(candidate)
-    if not playlists:
+    if not playlists or len(candidates) < 2:
         return media.candidates()
 
-    def inspect(url):
-        session = playlists[url].snapshot(probe=True)
+    def inspect(url, session):
         try:
             with open_media(session, url, url) as response:
                 mime = response.headers.get_content_type()
@@ -95,7 +111,7 @@ def group_static_candidates(candidates, playback):
                 with manifest_body(response) as playlist:
                     body = playlist.read()
                 if sniff_media(body[:SNIFF_BYTES], "") == "HLS":
-                    return resource_url(response.url), body, session.cookies.changes
+                    return resource_url(response.url), body, session.cookies.hops
         except HTTPError as error:
             error.close()
         except (DownloadError, HTTPException, OSError, ValueError, zlib.error):
@@ -103,45 +119,52 @@ def group_static_candidates(candidates, playback):
         return None
 
     print("Checking HLS playlist links...", flush=True)
-    jobs = SimpleQueue()
     results = SimpleQueue()
-    for url in playlists:
-        jobs.put(url)
+    remaining = deque(playlists)
+    parents = {}
+    captured = {}
+    active = 0
     deadline = monotonic() + RETRIEVAL_TIMEOUT
 
-    def probe_playlists():
-        while monotonic() < deadline:
-            try:
-                url = jobs.get_nowait()
-            except Empty:
-                return
-            results.put((url, inspect(url)))
+    def probe(url, session):
+        results.put((url, inspect(url, session), session))
 
-    # Playlist metadata can be checked in parallel. If a server keeps a
-    # response open, finish discovery with the evidence available so far.
-    for _ in range(min(len(playlists), 8)):
-        Thread(target=probe_playlists, daemon=True).start()
-
-    captured = {}
-    for _ in playlists:
+    while (remaining or active) and monotonic() < deadline:
+        if remaining and active < 8:
+            url = remaining.popleft()
+            context = playlists[url]
+            parent = parents.get((id(context), url), context)
+            Thread(target=probe, args=(url, parent.snapshot(probe=True)), daemon=True).start()
+            active += 1
+        wait = max(0, deadline - monotonic())
+        if remaining and active < 8:
+            # Give earlier declarations a chance to identify children before
+            # consuming their GETs. Slow sources cannot starve later titles.
+            wait = min(wait, 0.5)
         try:
-            url, result = results.get(timeout=max(0, deadline - monotonic()))
+            url, result, session = results.get(timeout=wait)
         except Empty:
-            break
+            continue
+        active -= 1
         if result:
             captured[url] = result
+            final, body, _ = result
+            family = ObservedMedia()
+            family.manifest(final, body)
+            for member in family.members:
+                parents.setdefault((id(playlists[url]), member), session)
     for url, context in playlists.items():
         if url not in captured:
             continue
-        final, body, changes = captured[url]
+        final, body, hops = captured[url]
         context.manifests[url] = final, body
-        context.manifest_cookies[url] = url, changes
+        context.manifest_cookies[url] = url, hops
         if final != url:
             media.redirect(url, final)
             # Bind the same captured body and effects at a redirected root. A
             # direct probe of the final URL has its own exact capture.
             context.manifests.setdefault(final, (final, body))
-            context.manifest_cookies.setdefault(final, (url, changes))
+            context.manifest_cookies.setdefault(final, (url, hops))
         media.manifest(final, body)
     for context in scopes.values():
         media.rendition_context(context)
@@ -156,6 +179,7 @@ class MediaRelay(ThreadingHTTPServer):
         self.root = candidate.url
         self.playback = (candidate.playback or Playback()).snapshot()
         self.manifests = self.playback.manifests.copy()
+        self.probes = self.playback.manifest_cookies.copy()
         self.replayed_probes = set()
         self.prefix = "/" + token_urlsafe(24)
         self.paths = {}
@@ -167,15 +191,13 @@ class MediaRelay(ThreadingHTTPServer):
     def cached_playlist(self, url):
         with self.lock:
             cached = self.manifests.get(url)
-            effects = self.playback.manifest_cookies.get(url)
+            effects = self.probes.get(url)
             if cached and effects and effects[0] not in self.replayed_probes:
-                probe, changes = effects
-                for key, cookie in changes:
-                    if cookie is None:
-                        with suppress(KeyError):
-                            self.playback.cookies.clear(*key)
-                    else:
-                        self.playback.cookies.set_cookie(cookie)
+                probe, hops = effects
+                if not self.playback.replay_probe(hops):
+                    del self.manifests[url]
+                    del self.probes[url]
+                    return None
                 self.replayed_probes.add(probe)
             return cached
 
@@ -229,11 +251,13 @@ class MediaRelay(ThreadingHTTPServer):
             prefix, _, _ = match[0].partition('"')
             return f'{prefix}"{value}"'
 
-        for line in TextIOWrapper(body, encoding="utf-8-sig"):
+        for line in codecs.getreader("utf-8-sig")(body):
             # Bound each expansion while allowing every line of a selected VOD
             # to reuse its signed URL variables.
             variables.remaining = MAX_MANIFEST_BYTES
-            line = line.strip()
+            content = line.rstrip("\r\n")
+            ending = line[len(content):]
+            line = content.strip()
             if line.startswith("#EXT-X-DEFINE:"):
                 attributes = line.partition(":")[2]
                 quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(attributes) if match[2] is not None}
@@ -248,7 +272,7 @@ class MediaRelay(ThreadingHTTPServer):
                 if tag == "#EXT-X-STREAM-INF":
                     variant_follows = True
                 line = tag + ":" + HLS_ATTRIBUTE.sub(attribute, attributes)
-            output.write((line + "\n").encode("utf-8"))
+            output.write((line + ending).encode("utf-8"))
 
 
 class RelayHandler(BaseHTTPRequestHandler):
@@ -289,13 +313,14 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self.send_response(response.status)
                 self.send_header("Content-Type", MIME_HLS if is_playlist else "video/mp4" if kind == "MP4" else mime)
                 chunked = response.headers.get("Content-Length") is None or response.chunked
-                if chunked:
-                    self.send_header("Transfer-Encoding", "chunked")
-                else:
-                    self.send_header("Content-Length", response.headers["Content-Length"])
-                for name in ("Content-Range", "Accept-Ranges", "Content-Encoding"):
-                    if value := response.headers.get(name):
-                        self.send_header(name, value)
+                if not is_playlist:
+                    if chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
+                    else:
+                        self.send_header("Content-Length", response.headers["Content-Length"])
+                    for name in ("Content-Range", "Accept-Ranges", "Content-Encoding"):
+                        if value := response.headers.get(name):
+                            self.send_header(name, value)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 responded = True

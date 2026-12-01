@@ -87,6 +87,12 @@ To repeat the checks, run `py -3 -m unittest discover -s tests -v`. For an Explo
 
 - For the static referrer regression, the launcher downloaded `/movie.mp4` from four pages at `http://127.0.0.1:56146/watch/`, each with the query `?ticket=fixture`. The server observed two media requests per run. Both omitted `Referer` for `header` (HTTP no-referrer) and `link` (rel=noreferrer), sent only the origin for `meta` (origin policy), and sent the page URL with its query for `default`.
 
+**Review remediation verification, December 1, 2026**
+
+- On Windows Python 3.10.11, a master fetched live and a master read from the discovery cache each served a 2,280,048-byte uncached VOD playlist through its final marker. Both paths exercised disk spooling and BOM-prefixed UTF-8.
+- With fixture origin `http://127.0.0.1:56202`, `Video Fetch.cmd` selected `450` for the played-low, best-last HLS case (384×216 with audio), and `520+sound-English` for separate audio (320×180 with audio). Selecting title 2 after invalid input downloaded its 128×72 video. Invalid media, a short response, and Ctrl+C each exited 1 and retained the original HTML.
+- The live Mux index listed seven titles. yt-dlp evaluated five variants of the adaptive Big Buck Bunny master through the relay and selected 1920×1080 in a format-only check.
+
 ## Step 4 - Verify the Windows first-run experience
 
 **Depends on** Step 3 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.

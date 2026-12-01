@@ -1,5 +1,6 @@
 """Replay only the HTTP context that belongs to each media request."""
 
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from urllib.parse import urlsplit
@@ -9,6 +10,8 @@ from urllib.request import Request
 USER_AGENT = "Video Fetch/1"
 REFERRER_POLICIES = {"no-referrer", "same-origin", "strict-origin", "origin", "no-referrer-when-downgrade",
                      "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"}
+META_POLICIES = {"never": "no-referrer", "always": "unsafe-url", "origin-when-crossorigin": "origin-when-cross-origin",
+                 "default": "strict-origin-when-cross-origin"}
 UNREPLAYABLE_HEADERS = {
     "accept-encoding", "connection", "content-length", "cookie", "cookie2", "expect", "host", "keep-alive",
     "range", "te", "trailer", "transfer-encoding", "upgrade",
@@ -23,6 +26,11 @@ def header_referrer_policy(value):
     return ""
 
 
+def meta_referrer_policy(value):
+    policy = value.strip().lower()
+    return policy if policy in REFERRER_POLICIES else META_POLICIES.get(policy, "")
+
+
 def origin(url):
     parts = urlsplit(url)
     port = parts.port
@@ -35,7 +43,10 @@ def referrer_for(page, url, policy):
     source = urlsplit(page)
     if source.scheme not in {"http", "https"} or policy == "no-referrer":
         return ""
-    source = source._replace(netloc=source.netloc.rpartition("@")[2], fragment="")
+    host = source.netloc.rpartition("@")[2]
+    if source.port == (443 if source.scheme == "https" else 80):
+        host = host.rsplit(":", 1)[0]
+    source = source._replace(netloc=host, path=source.path or "/", fragment="")
     same = origin(page) == origin(url)
     if policy == "same-origin" and not same:
         return ""
@@ -65,27 +76,37 @@ class ProbeCookies(CookieJar):
 
     def __init__(self, policy):
         super().__init__(policy)
-        self.changes = []
-        self.recording = False
+        self.hops = []
+        self.changes = None
 
     def extract_cookies(self, response, request):
-        self.recording = True
+        self.changes = []
         try:
             super().extract_cookies(response, request)
         finally:
-            self.recording = False
+            self.hops.append((request.full_url, request.get_header("Cookie"), self.changes))
+            self.changes = None
 
     def set_cookie(self, cookie):
         super().set_cookie(cookie)
-        if self.recording:
+        if self.changes is not None:
             self.changes.append(((cookie.domain, cookie.path, cookie.name), cookie))
 
     def clear(self, domain=None, path=None, name=None):
         # Also record expiry of a cookie absent from this isolated probe. Its
         # parent playlist can set that very cookie during the selected replay.
-        if self.recording:
+        if self.changes is not None:
             self.changes.append(((domain, path, name), None))
         super().clear(domain, path, name)
+
+
+def apply_cookie_changes(jar, changes):
+    for key, cookie in changes:
+        if cookie is None:
+            with suppress(KeyError):
+                jar.clear(*key)
+        else:
+            jar.set_cookie(cookie)
 
 
 @dataclass
@@ -102,11 +123,27 @@ class Playback:
     def remember(self, url, headers):
         self.observed[url] = replay_headers(headers)
 
+    def scope(self):
+        return (self.page, self.referrer_policy, self.user_agent, tuple(self.cookies),
+                id(self.observed) if self.observed else None)
+
     def snapshot(self, *, probe=False):
         cookies = cookie_jar(ProbeCookies if probe else CookieJar)
         for cookie in self.cookies:
             cookies.set_cookie(cookie)
         return replace(self, cookies=cookies)
+
+    def replay_probe(self, hops):
+        trial = self.snapshot().cookies
+        for url, sent, changes in hops:
+            request = Request(url)
+            trial.add_cookie_header(request)
+            if request.get_header("Cookie") != sent:
+                return False
+            apply_cookie_changes(trial, changes)
+        for _, _, changes in hops:
+            apply_cookie_changes(self.cookies, changes)
+        return True
 
     def browser_cookies(self, cookies):
         for item in cookies:

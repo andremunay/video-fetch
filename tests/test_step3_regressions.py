@@ -1,5 +1,6 @@
 """Step 3 regressions using short, generated media and real HTTP responses."""
 
+import asyncio
 from collections import Counter
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,12 +11,12 @@ import shutil
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from browser_discovery import BrowserDiscoveryError, discover_browser
 from download_video import DownloadError, download, group_static_candidates, relayed, stream_metadata
@@ -180,6 +181,175 @@ class DownloadRegressions(unittest.TestCase):
     def master(self):
         return (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=128x72\nlow.m3u8\n"
                 b"#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180\n../combined/index.m3u8\n")
+
+    def test_probe_reuse_checks_selected_cookies_at_redirect_destination(self):
+        self.routes["/child.m3u8"] = lambda h: h.redirect("/guard/child")
+        def child(handler):
+            segment = "feature.ts" if "selected=feature" in handler.headers.get("Cookie", "") else "preview.ts"
+            handler.reply(f"#EXTM3U\n#EXTINF:2,\n/{segment}\n#EXT-X-ENDLIST\n".encode())
+        self.routes["/guard/child"] = child
+        self.routes["/feature.ts"] = (b"selected payload", "video/mp2t")
+        self.routes["/master.m3u8"] = lambda h: h.reply(
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n/child.m3u8\n",
+            headers={"Set-Cookie": "selected=feature; Path=/guard"})
+        # Probe the child independently before learning its parent. Its entry
+        # receives the same cookies both times; only the final hop differs.
+        choices = [self.candidate(path) for path in ("/child.m3u8", "/master.m3u8")]
+        selected, = group_static_candidates(choices, choices[0].playback)
+        with relayed(selected) as local:
+            with urlopen(local) as master:
+                member = master.read().decode().splitlines()[-1]
+            with urlopen(member) as child_response:
+                segment = child_response.read().decode().splitlines()[-2]
+            with urlopen(segment) as payload:
+                self.assertEqual(payload.read(), b"selected payload")
+        self.assertEqual([h.get("Cookie") for _, p, h in self.server.requests if p == "/guard/child"],
+                         [None, "selected=feature"])
+        self.assertNotIn("/preview.ts", self.counts())
+
+    def test_redirect_response_policy_reduces_referrer_across_the_remaining_chain(self):
+        cdn = self.origin.replace("127.0.0.1", "localhost")
+        page = self.origin + "/watch?private=42"
+        def redirect(handler, destination, policy):
+            handler.send_response(302)
+            handler.send_header("Location", destination)
+            handler.send_header("Referrer-Policy", policy)
+            handler.end_headers()
+        for policy, expected in (("unsafe-url, no-referrer, invalid", None), ("origin", self.origin + "/")):
+            self.server.requests.clear()
+            self.routes["/start.mp4"] = lambda h: redirect(h, cdn + "/hop", policy)
+            self.routes["/hop"] = lambda h: redirect(h, self.origin + "/final.mp4", "unsafe-url")
+            self.routes["/final.mp4"] = (b"mp4", "video/mp4")
+            candidate = Candidate(self.origin + "/start.mp4", "MP4", playback=Playback(page=page, referrer_policy="unsafe-url"))
+            with relayed(candidate) as local, urlopen(Request(local, headers={"Range": "bytes=0-2"})) as media:
+                self.assertEqual(media.read(), b"mp4")
+            self.assertEqual([h.get("Referer") for _, _, h in self.server.requests], [page, expected, expected])
+            self.assertEqual([h.get("Range") for _, _, h in self.server.requests], ["bytes=0-2"] * 3)
+
+    def test_slow_probe_does_not_starve_later_same_scope_playlists(self):
+        available = Event()
+        def slow(handler):
+            if available.wait(3):
+                handler.reply(b"#EXTM3U\n#EXT-X-ENDLIST\n")
+            else:
+                handler.send_error(504)
+        def fast(handler):
+            available.set()
+            handler.reply(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n/child.m3u8\n")
+        self.routes["/slow.m3u8"] = slow
+        self.routes["/fast.m3u8"] = fast
+        self.routes["/child.m3u8"] = (b"#EXTM3U\n#EXT-X-ENDLIST\n",)
+        choices = [self.candidate(path) for path in ("/slow.m3u8", "/fast.m3u8", "/child.m3u8")]
+        with patch("download_video.RETRIEVAL_TIMEOUT", 2):
+            slow_title, fast_title = group_static_candidates(choices, choices[0].playback)
+        self.assertIn(slow_title.url, slow_title.playback.manifests)
+        self.assertEqual(fast_title.kind, "HLS master")
+
+    def test_cold_and_cached_head_describe_rewritten_get(self):
+        # Mixed endings and a UTF-8 BOM must work on memory and disk spools.
+        playlist = b"\xef\xbb\xbf#EXTM3U\r\n#EXTINF:1,\rasset.ts\n#EXT-X-ENDLIST"
+        for encoding in ("identity", "gzip"):
+            self.server.requests.clear()
+            wire = gzip.compress(playlist) if encoding == "gzip" else playlist
+            def one_use(handler):
+                if self.counts()[handler.path] > 1:
+                    handler.send_error(403)
+                else:
+                    handler.reply(wire, headers={"Content-Encoding": encoding, "Accept-Ranges": "bytes"})
+            self.routes["/cold.m3u8"] = one_use
+            with relayed(self.candidate("/cold.m3u8")) as local:
+                with urlopen(Request(local, method="HEAD")) as cold:
+                    for field in ("Content-Length", "Content-Encoding", "Accept-Ranges", "Transfer-Encoding"):
+                        self.assertIsNone(cold.headers.get(field))
+                self.assertEqual(self.counts()["/cold.m3u8"], 0)
+                with urlopen(local) as response:
+                    body = response.read()
+                    self.assertEqual(int(response.headers["Content-Length"]), len(body))
+                    self.assertTrue(body.startswith(b"#EXTM3U\r\n#EXTINF:1,\rhttp"))
+                    self.assertTrue(body.endswith(b"\n#EXT-X-ENDLIST"))
+                with urlopen(Request(local, method="HEAD")) as cached:
+                    self.assertEqual(cached.read(), b"")
+                    self.assertEqual(int(cached.headers["Content-Length"]), len(body))
+                    self.assertIsNone(cached.headers.get("Content-Encoding"))
+            self.assertEqual(self.counts()["/cold.m3u8"], 1)
+
+    def test_fetch_only_sources_retain_the_effective_frame_referrer_policy(self):
+        cdn = self.origin.replace("127.0.0.1", "localhost")
+        cases = {"watch": "no-referrer-when-downgrade", "private": "same-origin", "full": "unsafe-url",
+                 "legacy-full": "always", "legacy-origin": "origin-when-crossorigin", "legacy-never": "never",
+                 "legacy-default": "default"}
+        for name, policy in cases.items():
+            frames = "".join(f'<iframe src="/{other}?ticket=42"></iframe>' for other in cases if other != "watch")
+            meta = f'<meta name="referrer" content="{policy}">' if name.startswith("legacy-") else ""
+            dom = f'<a href="{cdn}/{name}-dom.mp4">{name}</a>'
+            html = f'{meta}{dom}<script>fetch("/root-{name}")</script>' + (frames if name == "watch" else "")
+            header = "no-referrer" if meta else policy
+            self.routes["/" + name + ("" if name == "watch" else "?ticket=42")] = (
+                lambda h, body=html.encode(), p=header: h.reply(body, "text/html", headers={"Referrer-Policy": p}))
+            self.routes[f"/root-{name}"] = (f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n{cdn}/child-{name}\n".encode(),)
+            self.routes[f"/child-{name}"] = (b"#EXTM3U\n#EXT-X-ENDLIST\n",)
+        choices = {urlsplit(c.url).path: c for c in self.scan()}
+        for name, policy in cases.items():
+            document = self.origin + "/" + name + ("" if name == "watch" else "?ticket=42")
+            expected = (None if policy in {"never", "same-origin"} else self.origin + "/"
+                        if policy in {"origin-when-crossorigin", "default"} else document)
+            with self.subTest(name=name):
+                candidate = choices["/root-" + name]
+                with relayed(candidate) as local, urlopen(local) as root:
+                    child = root.read().decode().splitlines()[-1]
+                    with urlopen(child) as member:
+                        member.read()
+                self.assertEqual([h.get("Referer") for _, path, h in self.server.requests if path == "/child-" + name],
+                                 [expected])
+                dom = choices[f"/{name}-dom.mp4"]
+                self.assertEqual(dom.playback.request(dom.url, dom.url).get_header("Referer"), expected)
+
+    def test_equivalent_declarations_and_transient_frame_or_link(self):
+        static = ('<video title="Feature"><source src="/lo.mp4"><source src="/hi.mp4"></video>'
+                  '<script>p.setup({sources:["/hi.mp4","/lo.mp4"],title:"Feature"})</script>')
+        candidates = discover(static, self.origin)
+        selected, = group_static_candidates(candidates, Playback(page=self.origin))
+        self.assertEqual({o.url for o in (selected, *selected.alternatives)}, {self.origin + "/lo.mp4", self.origin + "/hi.mp4"})
+        single = '<video src="/same.mp4" title="A"></video><video src="/same.mp4" title="B"></video>'
+        self.assertEqual([c.label for c in group_static_candidates(discover(single, self.origin), Playback())], ["A", "B"])
+        self.routes["/watch"] = (b"""<body><a id="link" href="/temporary.mp4">Temporary</a>
+            <iframe id="gone" src="/old-frame"></iframe><iframe id="next" src="/first-frame"></iframe>
+            <video title="Main" preload="none"><source src="/shared.mp4"><source id="old" src="/old.mp4"></video>
+            <video id="copy" title="Main" preload="none"><source src="/new.mp4"><source src="/shared.mp4"></video>
+            <iframe src="/other-frame"></iframe>
+            <script>setTimeout(() => { link.remove(); gone.remove(); next.src='/second-frame';
+              old.src=['/new', 'mp4'].join('.'); }, 1500)</script>""", "text/html")
+        for name in ("old-frame", "first-frame", "second-frame"):
+            self.routes["/" + name] = (f'<a href="/{name}.mp4">{name}</a>'.encode(), "text/html")
+        self.routes["/other-frame"] = (b'<video title="Main" preload="none"><source src="/shared.mp4"><source src="/new.mp4"></video>', "text/html")
+        choices = self.scan()
+        self.assertCountEqual([item.label for item in choices],
+                              ["Temporary", "old-frame", "first-frame", "second-frame", "Main", "Main"])
+        for item in (c for c in choices if c.label == "Main"):
+            self.assertEqual({urlsplit(o.url).path for o in (item, *item.alternatives)}, {"/shared.mp4", "/new.mp4"})
+
+    def test_delayed_essential_headers_survive_while_incidental_context_is_pending(self):
+        from playwright.async_api import Request as BrowserRequest
+        self.routes["/watch"] = (b'<script>fetch("/root", {headers:{"X-Playback":"feature"}}); fetch("/poster");</script>', "text/html")
+        self.routes["/root"] = (b'#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI="/poster"\n#EXT-X-STREAM-INF:BANDWIDTH=100\n/child\n',)
+        self.routes["/poster"] = (b"ancillary", "application/octet-stream")
+        self.routes["/child"] = lambda h: h.reply(b"#EXTM3U\n#EXT-X-ENDLIST\n") if h.headers.get("X-Playback") == "feature" else h.send_error(403)
+        original = BrowserRequest.all_headers
+        waiting = []
+        async def delayed(request):
+            if request.url.endswith("/poster"):
+                waiting.append(request.url)
+                await asyncio.sleep(60)
+            if request.url.endswith("/root"):
+                await asyncio.sleep(2.3)
+            return await original(request)
+        with patch.object(BrowserRequest, "all_headers", delayed):
+            selected, = self.scan()
+        self.assertTrue(waiting)
+        with relayed(selected) as local, urlopen(local) as root:
+            child = root.read().decode().splitlines()[-1]
+            with urlopen(child) as response:
+                self.assertIn(b"#EXTM3U", response.read())
 
     def test_f1_config_playlist_titles_and_standalone_setup_alternatives(self):
         config = {"playlist": [{"title": "Feature", "sources": [{"file": "/high/clip.mp4"}]},
