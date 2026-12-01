@@ -126,6 +126,31 @@ class GroupingTests(unittest.TestCase):
                     Candidate(origin + path + "&v=2", "MP4", "Other edition"),
                 ])
 
+    def test_query_apostrophes_group_labels_and_variants_in_either_order(self):
+        base = "https://example.test/"
+        path = "that's.mp4?k=a'b+%2f&k=second"
+        requested = path.replace("a'b", "a%27b")
+        distinct = [requested.replace("%2f", "/"), requested.replace("+", "%20"),
+                    requested.replace("k=a%27b+%2f&k=second", "k=second&k=a%27b+%2f")]
+        for rendered_first in (False, True):
+            with self.subTest(rendered_first=rendered_first):
+                media = ObservedMedia()
+                labeled = Candidate(base + path, "MP4", "Trailer")
+                def observe():
+                    media.add(Candidate(base + requested, "MP4"), observed=True)
+                if rendered_first:
+                    media.add(labeled)
+                    observe()
+                else:
+                    observe()
+                    media.add(labeled)
+                self.assertEqual(media.candidates(), [Candidate(base + requested, "MP4", "Trailer")])
+                for other in distinct:
+                    media.add(Candidate(base + other, "MP4"))
+                media.manifest(base + "master", f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{path}\n".encode())
+                self.assertCountEqual(media.candidates(), [Candidate(base + "master", "HLS master"),
+                                                           *(Candidate(base + other, "MP4") for other in distinct)])
+
     def test_local_playlist_variables_in_member_uris(self):
         media = ObservedMedia()
         origin = "https://media.example/"
@@ -299,6 +324,89 @@ class GroupingTests(unittest.TestCase):
                 self.assertEqual(bool(media.candidates()), expected)
                 response.body.assert_not_awaited()
 
+    def test_only_successful_rotating_destinations_compete_for_rendered_label(self):
+        entry = "https://media.test/clip.mp4"
+        missing = entry + "?missing"
+        for valid, failures_first in ((entry, True), (entry, False), (entry + "?ok", True), (entry + "?ok", False)):
+            media = ObservedMedia()
+            def terminal(url, ok):
+                response = Mock(url=url, ok=ok, status=200 if ok else 404, headers={"content-type": "video/mp4"})
+                response.request.redirected_from = None if url == entry else Mock(url=entry, redirected_from=None)
+                asyncio.run(inspect_response(response, media))
+            if failures_first:
+                terminal(missing, False)
+            media.add(Candidate(entry, "MP4", "Full movie"))
+            terminal(valid, True)
+            if not failures_first:
+                terminal(missing, False)
+            self.assertEqual(media.candidates(), [Candidate(valid, "MP4", "Full movie")])
+
+    def test_generic_redirect_fallback_requires_uninspected_success(self):
+        entry, final = "https://media.test/clip.mp4", "https://media.test/ticket"
+        for method, opaque, body, expected in (("GET", True, b"", False), ("GET", False, b'{"error":1}', False),
+                                               ("HEAD", True, b"", True), ("GET", True, b"opaque", True)):
+            for rendered_first in (True, False):
+                with self.subTest(method=method, opaque=opaque, body=body, rendered_first=rendered_first):
+                    media = ObservedMedia()
+                    link = Candidate(entry, "MP4", "Full movie")
+                    if rendered_first:
+                        media.add(link)
+                    response = Mock(url=final, ok=True, status=200, from_service_worker=opaque,
+                                    headers={"content-type": "application/octet-stream", "content-length": str(len(body))})
+                    response.request.method = method
+                    response.request.redirected_from = Mock(url=entry, redirected_from=None)
+                    response.finished = AsyncMock()
+                    response.request.sizes = AsyncMock(return_value={"responseBodySize": len(body)})
+                    response.body = AsyncMock(return_value=body)
+                    asyncio.run(inspect_response(response, media))
+                    if not rendered_first:
+                        media.add(link)
+                    self.assertEqual(media.candidates(), [link] if expected else [])
+
+    def test_worker_raw_body_requires_exact_size_and_decoded_text_is_bounded(self):
+        decode = browser_discovery.decode_worker_body
+        raw = {"body": b64encode(b"abc").decode(), "base64Encoded": True}
+        self.assertEqual(decode(raw, 3), b"abc")
+        self.assertIsNone(decode(raw, 2))
+        self.assertIsNone(decode(raw, 4))
+        text = {"body": "café", "base64Encoded": False}
+        self.assertEqual(decode(text, 4), b"caf\xc3\xa9")
+        self.assertIsNone(decode(text, MAX_MANIFEST_BYTES + 1))
+        with patch.object(browser_discovery, "MAX_MANIFEST_BYTES", 4):
+            self.assertIsNone(decode(text, 4))
+
+    def test_small_identity_ranges_only_inspect_prefix_and_preserve_typed_media(self):
+        prefix = b"\x00\x00\x00\x18ftypisom".ljust(100, b"\0")
+        tail = b"<?xpacket".ljust(100, b"\0")
+        url = "https://media.test/feature"
+        def receive(media, body, span, mime="application/octet-stream"):
+            response = Mock(url=url, ok=True, status=206, from_service_worker=False,
+                            headers={"content-type": mime, "content-length": str(len(body)), "content-range": span})
+            response.request.redirected_from = None
+            response.finished = AsyncMock()
+            response.request.sizes = AsyncMock(return_value={"responseBodySize": len(body)})
+            response.body = AsyncMock(return_value=body)
+            asyncio.run(inspect_response(response, media))
+            return response.body.await_count
+        for prefix_first in (True, False):
+            media = ObservedMedia()
+            ranges = [(prefix, "bytes 0-99/5000", 1), (tail, "bytes 4900-4999/5000", 0)]
+            for body, span, reads in ranges if prefix_first else reversed(ranges):
+                self.assertEqual(receive(media, body, span), reads)
+            self.assertEqual(media.candidates(), [Candidate(url, "MP4")])
+        for span in ("", "bytes */5000", "bytes 0-100/20"):
+            media = ObservedMedia()
+            self.assertEqual(receive(media, prefix, span), 0)
+            self.assertEqual(media.candidates(), [])
+            self.assertEqual(receive(media, tail, span, "video/mp4"), 0)
+            self.assertEqual(media.candidates(), [Candidate(url, "MP4")])
+        body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/independent"
+        for total, child_hidden in ((str(len(body)), True), ("*", False), ("5000", False)):
+            media = ObservedMedia()
+            media.add(Candidate("https://media.test/independent", "HLS"))
+            receive(media, body, f"bytes 0-{len(body)-1}/{total}")
+            self.assertEqual("https://media.test/independent" in media.members, child_hidden)
+
     def test_known_segments_skip_body_but_child_playlist_is_parsed(self):
         media = ObservedMedia()
         master = "https://media.example/master"
@@ -323,6 +431,104 @@ class GroupingTests(unittest.TestCase):
         trailer = response("trailer", b"\0\0\0\x18ftypisom")
         asyncio.run(inspect_response(trailer, media))
         self.assertEqual(media.candidates(), [Candidate(master, "HLS master"), Candidate(trailer.url, "MP4")])
+
+
+class NativeHandoffTests(unittest.IsolatedAsyncioTestCase):
+    async def test_abandoned_readers_detach_while_claimed_handoff_finishes(self):
+        from collections import defaultdict
+        sessions = []
+        active, resume = asyncio.Event(), asyncio.Event()
+        media, samples, pending = ObservedMedia(), {}, set()
+        url = "https://media.test/clip"
+        prefix = b"\0\0\0\x18ftypisom"
+
+        class Session:
+            def __init__(self):
+                self.listeners = defaultdict(list)
+                self.detached = asyncio.Event()
+                self.detach_count = 0
+                sessions.append(self)
+
+            def on(self, name, handler):
+                self.listeners[name].append(handler)
+
+            def remove_listener(self, name, handler):
+                self.listeners[name].remove(handler)
+
+            def emit(self, name, event):
+                for handler in list(self.listeners[name]):
+                    handler(event)
+
+            async def detach(self):
+                self.detach_count += 1
+                self.detached.set()
+
+            async def send(self, method, params=None):
+                if method == "Target.getTargetInfo":
+                    return {"targetInfo": {"targetId": "page"}}
+                if method == "Fetch.fulfillRequest" and params["requestId"] == "rejected":
+                    raise RuntimeError("interception already cancelled")
+                if method == "Network.emulateNetworkConditionsByRule":
+                    active.set()
+                    await resume.wait()
+                    self.emit("Network.requestWillBeSentExtraInfo",
+                              {"requestId": "net-successor", "appliedNetworkConditionsId": "pace"})
+                    return {"ruleIds": ["pace"]}
+                if method == "Fetch.continueRequest" and params.get("interceptResponse"):
+                    pause(params["requestId"], responseStatusCode=200, responseHeaders=[
+                        {"name": "Content-Length", "value": str(MAX_MANIFEST_BYTES + 1)}])
+                if method == "Network.streamResourceContent":
+                    return {"bufferedData": b64encode(prefix).decode()}
+
+        def pause(name, *, headers=None, **event):
+            before = set(pending)
+            sessions[0].emit("Fetch.requestPaused", {"requestId": name, "networkId": "net-" + name,
+                             "request": {"method": "GET", "url": url, "headers": headers or {}}, **event})
+            task, = pending - before
+            return task
+
+        async def handoff(name):
+            # A claimed reader has the extra listener for its synthetic redirect.
+            before = {s for s in sessions if len(s.listeners["Network.loadingFailed"]) == 2}
+            await pause(name)
+            after = {s for s in sessions if len(s.listeners["Network.loadingFailed"]) == 2}
+            reader, = after - before
+            return reader
+
+        context = Mock(new_cdp_session=AsyncMock(side_effect=lambda frame: Session()))
+        loop = asyncio.get_running_loop()
+        call_later = loop.call_later
+        expiries = {}
+        def capture_expiry(delay, callback, *args, **kwargs):
+            if len(args) == 1 and isinstance(args[0], str):
+                self.assertEqual(delay, browser_discovery.REQUEST_GRACE)
+                expiries[args[0]] = callback
+                return asyncio.Handle(callback, args, loop)
+            return call_later(delay, callback, *args, **kwargs)
+        with patch.object(loop, "call_later", capture_expiry):
+            await browser_discovery.observe_native(context, object(), media, samples, pending, RuntimeError, set())
+            kept = await handoff("keep")
+            successor = pause("successor", redirectedRequestId="keep")
+            await asyncio.wait_for(active.wait(), 5)
+            expired = [await handoff("abandoned-" + str(i)) for i in range(3)]
+            ineligible = await handoff("skip")
+            await pause("tail", redirectedRequestId="skip", headers={"Range": "bytes=100-"})
+            failed = await handoff("fail")
+            failed.emit("Network.loadingFailed", {"requestId": "net-fail"})
+            await pause("rejected")
+            # Deliver outstanding expiries, including a stale notification for
+            # the reader now held by the active successor.
+            for interception, callback in expiries.items():
+                callback(interception)
+            await asyncio.wait_for(asyncio.gather(*(s.detached.wait() for s in [*expired, ineligible, failed])), 5)
+            self.assertFalse(kept.detached.is_set())
+            resume.set()
+            await successor
+            self.assertEqual(await samples[(url, "")].popleft(), {"data": b64encode(prefix).decode(), "complete": False})
+            # Six abandoned readers and one successful handoff detached once.
+            # The two prepared readers stay available.
+            self.assertEqual(sum(s.detach_count for s in sessions), 7)
+            self.assertEqual(sum(not s.detached.is_set() for s in sessions[1:]), 2)
 
 
 class RegressionHandler(PlayerHandler):
@@ -405,7 +611,21 @@ class DriverOwnershipTests(unittest.TestCase):
         async def check(cancel):
             spawn = asyncio.create_subprocess_exec
             started = asyncio.Event()
+            expire = asyncio.Event()
+            budget = 60
+            wait_for = asyncio.wait_for
             handle = None
+            async def controlled_deadline(awaitable, timeout):
+                if cancel or timeout != budget:
+                    return await wait_for(awaitable, timeout)
+                scan = asyncio.create_task(awaitable)
+                try:
+                    await expire.wait()
+                    return await wait_for(scan, 0)
+                finally:
+                    if not scan.done():
+                        scan.cancel()
+                        await asyncio.gather(scan, return_exceptions=True)
             async def withhold_handshake(*args, **kwargs):
                 nonlocal handle
                 proc = await spawn(*args, **kwargs)
@@ -416,11 +636,12 @@ class DriverOwnershipTests(unittest.TestCase):
                     handle = windows.OpenProcess(0x00100000, False, proc.pid)
                     started.set()
                 return proc
-            with patch.object(asyncio, "create_subprocess_exec", withhold_handshake):
+            with patch.object(asyncio, "create_subprocess_exec", withhold_handshake), \
+                 patch.object(asyncio, "wait_for", controlled_deadline):
                 task = asyncio.create_task(browser_discovery.browser_session(
-                    "http://127.0.0.1/", Path("unused.dump"), 3, async_api))
+                    "http://127.0.0.1/", Path("unused.dump"), budget, async_api))
                 try:
-                    await asyncio.wait_for(started.wait(), 2)
+                    await wait_for(started.wait(), 30)
                     self.assertTrue(handle)
                     self.assertEqual(windows.WaitForSingleObject(handle, 0), 258)
                     if cancel:
@@ -428,10 +649,14 @@ class DriverOwnershipTests(unittest.TestCase):
                         with self.assertRaises(asyncio.CancelledError):
                             await task
                     else:
-                        with self.assertRaisesRegex(BrowserDiscoveryError, "within 3 seconds"):
+                        expire.set()
+                        with self.assertRaisesRegex(BrowserDiscoveryError, "starting the Playwright driver"):
                             await task
                     self.assertEqual(windows.WaitForSingleObject(handle, 0), 0)
                 finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
                     if handle:
                         windows.CloseHandle(handle)
         for cancel in (True, False):
@@ -497,13 +722,13 @@ class BrowserPlayerTests(unittest.TestCase):
 
     def test_rendered_redirect_candidates_require_media_at_destination(self):
         self.page("""<body><script>
-            for (const name of ['blocked', 'empty', 'valid', 'unrequested']) {
+            for (const name of ['blocked', 'empty', 'direct-404', 'redirect-404', 'valid', 'unrequested']) {
                 const a = document.createElement('a');
                 a.href = '/' + name + '.m3u8'; a.textContent = name; document.body.append(a);
                 if (name !== 'unrequested') fetch(a.href);
             }
             </script></body>""")
-        for name in ("blocked", "empty", "valid"):
+        for name in ("blocked", "empty", "valid", "redirect-404"):
             def redirect(handler, target="/" + name):
                 handler.send_response(302)
                 handler.send_header("Location", target)
@@ -511,9 +736,31 @@ class BrowserPlayerTests(unittest.TestCase):
             self.server.routes[f"/{name}.m3u8"] = redirect
         self.server.routes["/blocked"] = ("text/html", b"<h1>Denied</h1>")
         self.server.routes["/empty"] = ("application/octet-stream", b"")
+        self.server.routes["/direct-404.m3u8"] = self.server.routes["/redirect-404"] = lambda h: h.send_error(404)
         self.server.routes["/valid"] = ("application/octet-stream", MASTER)
         self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/valid", "HLS master", "valid"),
                                                    Candidate(self.origin + "/unrequested.m3u8", "HLS", "unrequested")])
+
+    def test_service_worker_prefetch_keeps_opaque_redirect_entry_and_label(self):
+        self.page("""<body><script>
+            navigator.serviceWorker.onmessage = () => {
+                const a = document.createElement('a');
+                a.href = '/dl/clip.mp4'; a.textContent = 'Full feature'; document.body.append(a);
+            };
+            navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
+                .then(registration => registration.active.postMessage('prefetch'));
+            </script></body>""")
+        self.server.routes["/sw.js"] = ("text/javascript", b"""
+            onmessage = e => e.waitUntil(fetch('/dl/clip.mp4').then(r => r.blob()).then(() => e.source.postMessage('ready')));
+            """)
+        def redirect(handler):
+            handler.send_response(302)
+            handler.send_header("Location", "/signed?ticket=once")
+            handler.end_headers()
+        self.server.routes["/dl/clip.mp4"] = redirect
+        self.server.routes["/signed?ticket=once"] = ("application/octet-stream", self.movie)
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/dl/clip.mp4", "MP4", "Full feature")])
+        self.assertEqual(self.server.requests.count("/signed?ticket=once"), 1)
 
     def test_load_time_network_response_and_independent_rendered_frame_link(self):
         self.assertCountEqual(self.scan("/auto"), [
@@ -668,6 +915,57 @@ class BrowserPlayerTests(unittest.TestCase):
                                                    Candidate(self.origin + "/independent", "HLS")])
         self.assertIn(f'data-bytes="{len(master)}"', self.rendered.read_text(encoding="utf-8"))
 
+    def test_partial_manifest_uri_across_page_worker_and_native_body_readers(self):
+        partial = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/independent"
+        def serve(handler):
+            body = partial
+            start = 0
+            if handler.path == "/large-tail":
+                start, body = 100, partial + b"\n#" + bytes(MAX_MANIFEST_BYTES)
+            payload = gzip.compress(body)
+            headers = {"Content-Type": "text/plain", "Content-Encoding": "gzip"}
+            if handler.path == "/native":
+                # The native player asks for identity coding. Its bounded probe
+                # receives only the initial range when streaming is unavailable.
+                headers = {"Content-Type": "application/octet-stream"}
+                if handler.headers.get("Range") == "bytes=0-":
+                    with contextlib.suppress(ConnectionError):
+                        handler.reply(headers["Content-Type"], partial + b"-full\n#" + bytes(MAX_MANIFEST_BYTES))
+                    return
+                payload = body
+            handler.send_response(206)
+            for name, value in {**headers, "Content-Length": str(len(payload)), "Access-Control-Allow-Origin": "*",
+                                "Content-Range": f"bytes {start}-{start+len(body)-1}/*"}.items():
+                handler.send_header(name, value)
+            handler.end_headers()
+            with contextlib.suppress(ConnectionError):
+                handler.wfile.write(payload)
+        paths = ("/fetch", "/arraybuffer", "/blob", "/text", "/worker", "/native")
+        for path in (*paths, "/large-tail", "/cors-hidden"):
+            self.server.routes[path] = serve
+        self.server.routes["/independent"] = ("application/vnd.apple.mpegurl", b"#EXTM3U\n")
+        self.server.routes["/worker.js"] = ("text/javascript", b"fetch('/worker').then(r => r.text());")
+        self.page("""<video muted autoplay></video><script>
+            fetch('/fetch'); fetch('/independent'); fetch(OTHER + '/cors-hidden');
+            new Worker('/worker.js'); document.querySelector('video').src='/native';
+            for (const type of ['arraybuffer','blob','text','large-tail']) {
+                const x = new XMLHttpRequest(); x.open('GET','/' + type);
+                x.responseType = type === 'large-tail' ? 'text' : type;
+                x.onload = () => { if (type === 'large-tail') document.body.dataset.size = x.responseText.length; };
+                x.send();
+            }</script>""".replace("OTHER", json.dumps(self.origin.replace("127.0.0.1", "localhost"))))
+        from playwright.async_api import CDPSession, Error
+        send = CDPSession.send
+        async def without_native_stream(session, method, params=None, **options):
+            if method == "Network.streamResourceContent":
+                raise Error("Native response stream unavailable")
+            return await send(session, method, params, **options)
+        with patch.object(CDPSession, "send", without_native_stream):
+            candidates = self.scan("/case")
+        self.assertCountEqual(candidates, [*(Candidate(self.origin + path, "HLS master") for path in paths),
+                                           Candidate(self.origin + "/independent", "HLS")])
+        self.assertIn(f'data-size="{len(partial) + 2 + MAX_MANIFEST_BYTES}"', self.rendered.read_text(encoding="utf-8"))
+
     def test_worker_start_does_not_hold_concurrent_page_request(self):
         self.page("""<body><script>
             new Worker('/busy.js').onmessage = async () => {
@@ -693,6 +991,22 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertEqual(self.server.requests.count("/worker-master"), 1)
         self.assertNotIn("/trailer", self.server.requests)
         self.assertIn('data-feature="low/index.m3u8"', self.rendered.read_text(encoding="utf-8"))
+
+    def test_worker_compressed_text_masters_preserve_bom_and_transcoded_member_uri(self):
+        self.page("""<script>new Worker('/worker.js');</script>""")
+        self.server.routes["/worker.js"] = ("text/javascript", b"""
+            Promise.all(['/bom', '/latin', '/child', '/caf%C3%A9'].map(url => fetch(url).then(r => r.arrayBuffer())));
+            """)
+        def master(handler):
+            if handler.path == "/bom":
+                charset, body = "utf-8", b"\xef\xbb\xbf#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n"
+            else:
+                charset, body = "windows-1252", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2\ncaf\xe9\n"
+            handler.reply(f"text/plain; charset={charset}", gzip.compress(body), **{"Content-Encoding": "gzip"})
+        self.server.routes["/bom"] = self.server.routes["/latin"] = master
+        self.server.routes["/child"] = self.server.routes["/caf%C3%A9"] = ("application/vnd.apple.mpegurl", b"#EXTM3U\n")
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + path, "HLS master") for path in ("/bom", "/latin")])
+        self.assertIn("/caf%C3%A9", self.server.requests)
 
     def test_service_worker_original_compressed_and_synthetic_native_masters(self):
         for single_use in (False, True):
@@ -760,9 +1074,9 @@ class BrowserPlayerTests(unittest.TestCase):
             })();""")
         copies = []
         inspect = browser_discovery.inspect_body
-        def measure(media, url, body):
+        def measure(media, url, body, **options):
             copies.append((url, len(body)))
-            return inspect(media, url, body)
+            return inspect(media, url, body, **options)
         with patch.object(browser_discovery, "inspect_body", measure):
             self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/master", "HLS master"),
                                                        Candidate(self.origin + "/movie", "MP4")])
@@ -809,19 +1123,20 @@ class BrowserPlayerTests(unittest.TestCase):
     def test_rendered_media_fragment_and_network_request_report_one_labeled_resource(self):
         self.page("""<body><script>
             const link = document.createElement('a');
-            link.href = '/movie.mp4#t=0.1';
+            link.setAttribute("href", "/movie.mp4?sig=a'b+%2F#t=0.1");
             link.textContent = 'Main feature';
             document.body.append(link);
             fetch(link.href);
             fetch('/movie.mp4?edition=extended');
         </script></body>""")
-        for path in ("/movie.mp4", "/movie.mp4?edition=extended"):
+        signed = "/movie.mp4?sig=a%27b+%2F"
+        for path in (signed, "/movie.mp4?edition=extended"):
             self.server.routes[path] = ("video/mp4", self.movie)
         self.assertCountEqual(self.scan("/case"), [
-            Candidate(self.origin + "/movie.mp4", "MP4", "Main feature"),
+            Candidate(self.origin + signed, "MP4", "Main feature"),
             Candidate(self.origin + "/movie.mp4?edition=extended", "MP4"),
         ])
-        self.assertIn("/movie.mp4", self.server.requests)
+        self.assertIn(signed, self.server.requests)
 
     def test_late_master_groups_imported_initialization_mp4_from_redirected_child(self):
         self.page("""<button onclick="playMovie()">Play</button><script>
@@ -1087,9 +1402,9 @@ class BrowserPlayerTests(unittest.TestCase):
             "application/octet-stream", gzip.compress(self.movie), **{"Content-Encoding": "gzip"})
         copied = {}
         inspect = browser_discovery.inspect_body
-        def measure(media, url, body):
+        def measure(media, url, body, **options):
             copied[url] = len(body)
-            return inspect(media, url, body)
+            return inspect(media, url, body, **options)
         from playwright.async_api import CDPSession, Response
         worker_urls = {}
         body_requests = []
@@ -1231,10 +1546,10 @@ class BrowserPlayerTests(unittest.TestCase):
         </script>""")
         lengths = []
         original = browser_discovery.inspect_body
-        def measure(media, url, body):
+        def measure(media, url, body, **options):
             if url.endswith("/play?id=42"):
                 lengths.append(len(body))
-            return original(media, url, body)
+            return original(media, url, body, **options)
         with patch.object(browser_discovery, "inspect_body", measure):
             self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/play?id=42", "MP4")])
         self.assertEqual(seen, [("ticket=issued", "yes", None)])
@@ -1363,9 +1678,9 @@ class BrowserPlayerTests(unittest.TestCase):
         </script>""")
         lengths = []
         inspect = browser_discovery.inspect_body
-        def measure(media, url, body):
+        def measure(media, url, body, **options):
             lengths.append(len(body))
-            return inspect(media, url, body)
+            return inspect(media, url, body, **options)
         from playwright.async_api import CDPSession
         packets = []
         send = CDPSession.send
@@ -1583,3 +1898,20 @@ class BrowserPlayerTests(unittest.TestCase):
         with self.assertRaisesRegex(BrowserDiscoveryError, "No HLS or MP4 source found within 8 seconds"):
             self.scan("/no-media", timeout=8)
         self.assertIn("Empty player", self.rendered.read_text(encoding="utf-8"))
+
+    def test_pre_navigation_deadlines_report_stage_and_original_dump_at_entry_point(self):
+        from playwright.async_api import Browser, BrowserType, Page
+        self.page("<p>Waiting for the player</p>")
+        for target, method, stage in ((BrowserType, "launch", "launching Chromium"),
+                                      (Browser, "new_context", "setting up browser observation"),
+                                      (Page, "goto", "navigating to the video page")):
+            with self.subTest(stage=stage):
+                output = StringIO()
+                with patch("builtins.input", return_value=self.origin + "/case"), contextlib.redirect_stdout(output), \
+                     patch.object(video_fetch, "downloads_folder", return_value=self.rendered.parent), \
+                     patch.object(target, method, AsyncMock(side_effect=asyncio.TimeoutError)):
+                    self.assertEqual(video_fetch.main(), 1)
+                self.assertIn(stage, output.getvalue())
+                self.assertNotIn("No HLS or MP4", output.getvalue())
+                dump = Path(output.getvalue().split("Original HTML: ")[1].strip())
+                self.assertEqual(dump.read_bytes(), self.server.routes["/case"][1])

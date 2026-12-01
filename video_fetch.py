@@ -440,7 +440,10 @@ def resource_url(url: str) -> str:
         host = parts.netloc.rsplit(":", 1)[0]  # Retain brackets around IPv6 literals.
     if parts.scheme in {"http", "https"} and host:
         authority = "//" + host + ("" if parts.path else "/")
-        return url.replace("//" + parts.netloc, authority, 1)
+        path, query_mark, query = url.replace("//" + parts.netloc, authority, 1).partition("?")
+        # Special-scheme URLs escape apostrophes in the query when Chromium
+        # sends them. Preserve the other bytes and parameter order of signed URLs.
+        return path + query_mark + query.replace("'", "%27")
     return url
 
 

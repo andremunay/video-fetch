@@ -11,6 +11,15 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
 
     const playlistPrefix = data => /^(?:\xEF\xBB\xBF)?\s*#EXTM3U(?:\r|\n|$)/.test(atob(data));
 
+    function bodyExtent(status, header) {
+        if (status !== 206) return true;
+        const match = /^bytes 0+-(\d{1,20})\/(\d{1,20}|\*)$/i.exec((header("Content-Range") || "").trim());
+        if (!match) return null;
+        if (match[2] === "*") return false;
+        const end = BigInt(match[1]), total = BigInt(match[2]);
+        return end < total ? end + 1n === total : null;
+    }
+
     // All sizes here measure decoded bytes. Read at most a signature unless
     // those bytes identify a playlist, even when the server ignores Range.
     async function sample(read) {
@@ -35,13 +44,15 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         return {data: prefix, complete: false};
     }
 
-    async function sampleStream(stream) {
+    async function sampleStream(stream, complete) {
         const reader = stream.getReader({mode: "byob"});
         try {
-            return await sample(async size => {
+            const result = await sample(async size => {
                 const {value} = await reader.read(new Uint8Array(size));
                 return value || new Uint8Array();
             });
+            result.complete &&= complete;
+            return result;
         } finally {
             // A tee's cancel promise can wait for the player's branch to finish.
             reader.cancel().catch(() => {});
@@ -51,8 +62,8 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     if (probeUrl) {
         const response = await fetch(probeUrl, {redirect: "error"});
         if (!response.ok || !response.body) return null;
-        if (response.status === 206 && !/^bytes 0-/i.test(response.headers.get("Content-Range") || "")) return null;
-        return sampleStream(response.body);
+        const complete = bodyExtent(response.status, name => response.headers.get(name));
+        return complete === null ? null : sampleStream(response.body, complete);
     }
 
     const report = window.__videoFetchBody;
@@ -141,11 +152,13 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                 window.__videoFetchTyped(response.url, activation, mime).catch(() => {});
             } else if (response.ok && response.body && (activation && mediaTypes.includes(mime)
                     || needsSample(response.url, name => response.headers.get(name)))) {
+                const complete = bodyExtent(response.status, name => response.headers.get(name));
+                if (complete === null) return response;
                 const token = await report(response.url, activation || null);
                 if (token) {
                     // Clone before returning the original, then release our branch
                     // as soon as its bounded read completes. Never replay a fetch.
-                    const sample = sampleStream(response.clone().body);
+                    const sample = sampleStream(response.clone().body, complete);
                     sample.catch(() => null).then(result => report(response.url, activation || null, token, result)).catch(() => {});
                 }
             }
@@ -178,9 +191,13 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                 observedText.add(this);
                 const url = this.responseURL;
                 const activation = xhrOwners.get(this) || null;
+                const complete = bodyExtent(this.status, name => this.getResponseHeader(name));
+                if (complete === null) return value;
                 const result = sampleText(value);
-                if (result) report(url, activation).then(token =>
-                    token && report(url, activation, token, result)).catch(() => {});
+                if (result) {
+                    result.complete &&= complete;
+                    report(url, activation).then(token => token && report(url, activation, token, result)).catch(() => {});
+                }
             }
             return value;
         }});
@@ -190,6 +207,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         const activation = xhrOwners.get(this) || null;
         let token;
         let result;
+        let complete;
         try {
             if (!url || this.status < 200 || this.status >= 300) return;
             const mime = (this.getResponseHeader("Content-Type") || "").split(";")[0].trim().toLowerCase();
@@ -198,6 +216,8 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                 return;
             }
             if (!(activation && mediaTypes.includes(mime)) && !needsSample(url, name => this.getResponseHeader(name))) return;
+            complete = bodyExtent(this.status, name => this.getResponseHeader(name));
+            if (complete === null) return;
             // The player's onload can reopen the XHR and transfer its ArrayBuffer.
             // Keep an immutable Blob or a bounded sample before yielding to it.
             const blob = this.responseType === "blob" ? this.response : null;
@@ -224,7 +244,10 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                 });
             }
         } catch { /* Observation must not interfere with the player's response. */ }
-        finally { if (token) report(url, activation, token, result || null).catch(() => {}); }
+        finally {
+            if (result) result.complete &&= complete;
+            if (token) report(url, activation, token, result || null).catch(() => {});
+        }
     }
 
     // Chromium dispatches XHR load listeners in registration order. Install
