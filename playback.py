@@ -15,6 +15,14 @@ UNREPLAYABLE_HEADERS = {
 }
 
 
+def header_referrer_policy(value):
+    for field in reversed(value.split(",")):
+        policy = field.strip().lower()
+        if policy in REFERRER_POLICIES:
+            return policy
+    return ""
+
+
 def origin(url):
     parts = urlsplit(url)
     port = parts.port

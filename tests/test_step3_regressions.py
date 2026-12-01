@@ -22,7 +22,7 @@ from download_video import DownloadError, download, group_static_candidates, rel
 from hls_body import MAX_MANIFEST_BYTES
 from playback import Playback
 from step3_fixture import SEPARATE, generate
-from video_fetch import Candidate, discover, fetch, select_candidate
+from video_fetch import Candidate, discover, discover_page, fetch, select_candidate
 
 
 HLS = "application/vnd.apple.mpegurl"
@@ -292,6 +292,90 @@ class DownloadRegressions(unittest.TestCase):
         exact = choices["Private"]
         exact.playback.remember(exact.url, {"Referer": self.origin + "/exact"})
         self.assertEqual(exact.playback.request(exact.url, exact.url).get_header("Referer"), self.origin + "/exact")
+
+    def test_s1_static_response_and_element_policies_scope_playlist_redirects(self):
+        page = "/watch?private=page-token"
+        final = "/embed?private=final-token"
+        self.routes[page] = lambda h: h.redirect(final)
+        self.routes[final] = lambda h: h.reply(b"""
+            <a href="/private.m3u8">Private</a>
+            <a href="/allowed.m3u8" referrerpolicy="unsafe-url">Allowed</a>
+            """, "text/html", headers={"Referrer-Policy": "origin, No-Referrer, future-policy"})
+        cdn = self.origin.replace("127.0.0.1", "localhost")
+        self.routes["/private.m3u8"] = lambda h: h.redirect(cdn + "/combined/index.m3u8")
+        self.routes["/allowed.m3u8"] = (b"#EXTM3U\n#EXT-X-ENDLIST\n",)
+
+        url = self.origin + page + "#position"
+        with patch("video_fetch.downloads_folder", return_value=self.folder):
+            choices, folder = discover_page(url, fetch(url))
+        self.assertIn(b"/private.m3u8", (folder / "page.dump").read_bytes())
+        private = next(candidate for candidate in choices if candidate.label == "Private")
+        self.assertEqual(self.output(private, "private")[1:], ((320, 180), True))
+        for path, expected in (("/private.m3u8", None), ("/combined/index.m3u8", None),
+                               ("/combined/init.mp4", None), ("/combined/index0.m4s", None),
+                               ("/allowed.m3u8", self.origin + final)):
+            referrers = [headers.get("Referer") for _, req, headers in self.server.requests if req == path]
+            self.assertGreater(len(referrers), 0, path)
+            self.assertEqual(set(referrers), {expected}, path)
+
+    def test_s1_static_meta_and_link_policies_preserve_redirected_player_alternatives(self):
+        page = "/watch?private=token"
+        self.routes[page] = lambda h: h.reply(b"""
+            <meta name="referrer" content=" origin ">
+            <meta name="referrer" content="unrecognized-policy">
+            <video title="Feature"><source src="/feature.m3u8"><source src="/low/clip.mp4"></video>
+            <a href="/combined/index.m3u8" referrerpolicy="unsafe-url" rel="noopener NoReferrer">Alias</a>
+            <link href="/full.mp4" title="Full referrer" referrerpolicy="unsafe-url">
+            """, "text/html", headers={"Referrer-Policy": "no-referrer"})
+        self.routes["/feature.m3u8"] = lambda h: h.redirect("/combined/index.m3u8")
+        self.routes["/full.mp4"] = self.routes["/low/clip.mp4"]
+
+        url = self.origin + page
+        with patch("video_fetch.downloads_folder", return_value=self.folder):
+            choices, _ = discover_page(url, fetch(url))
+        choices = {candidate.label: candidate for candidate in choices}
+        self.assertEqual(self.output(choices["Feature"], "feature")[1:], ((320, 180), True))
+        self.assertEqual(self.output(choices["Full referrer"], "full")[1:], ((128, 72), True))
+        origin = self.origin + "/"
+        for path, expected in (("/feature.m3u8", {origin}), ("/combined/index.m3u8", {origin, None}),
+                               ("/low/clip.mp4", {origin}), ("/combined/index0.m4s", {origin}),
+                               ("/full.mp4", {url})):
+            referrers = {headers.get("Referer") for _, req, headers in self.server.requests if req == path}
+            self.assertEqual(referrers, expected, path)
+
+    def test_s1_static_child_link_capture_requires_the_selected_masters_policy(self):
+        page = "/watch?private=token"
+        self.routes[page] = (b"""
+            <a href="/master.m3u8" referrerpolicy="unsafe-url" rel="noreferrer">Private</a>
+            <a href="/child.m3u8" referrerpolicy="unsafe-url">Child</a>
+            """, "text/html")
+        self.routes["/master.m3u8"] = (
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180\n/child.m3u8\n",)
+        private = self.routes["/combined/index.m3u8"][0]
+        public = private.replace(b"init.mp4", b"wrong-init.mp4")
+        self.routes["/child.m3u8"] = lambda h: h.redirect("/combined/index.m3u8")
+
+        def child(handler):
+            if handler.headers.get("Referer"):
+                handler.reply(public, headers={"Set-Cookie": "visibility=public; Path=/combined"})
+            else:
+                handler.reply(private, headers={"Set-Cookie": "visibility=private; Path=/combined"})
+
+        self.routes["/combined/index.m3u8"] = child
+
+        url = self.origin + page
+        with patch("video_fetch.downloads_folder", return_value=self.folder):
+            (selected,), _ = discover_page(url, fetch(url))
+        self.assertEqual(self.output(selected, "master")[1:], ((320, 180), True))
+        for path in ("/child.m3u8", "/combined/index.m3u8"):
+            self.assertEqual([headers.get("Referer") for method, req, headers in self.server.requests
+                              if req == path and method == "GET"], [url, None], path)
+        for path in ("/master.m3u8", "/combined/init.mp4", "/combined/index0.m4s"):
+            self.assertEqual({headers.get("Referer") for _, req, headers in self.server.requests if req == path},
+                             {None}, path)
+        self.assertNotIn("/combined/wrong-init.mp4", self.counts())
+        self.assertEqual({headers.get("Cookie") for _, req, headers in self.server.requests
+                          if req == "/combined/index0.m4s"}, {"visibility=private"})
 
     def test_f4_f5_public_master_scopes_sibling_context_to_video_and_audio_on_each_destination(self):
         for case, destination in (("same", self.origin), ("cdn", self.origin.replace("127.0.0.1", "localhost"))):

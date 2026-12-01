@@ -16,7 +16,7 @@ from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from hls_body import MAX_MANIFEST_BYTES
-from playback import Playback, REFERRER_POLICIES, origin
+from playback import Playback, REFERRER_POLICIES, header_referrer_policy, origin
 from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
                          resolve_url, resource_url, sniff_media)
 
@@ -360,10 +360,15 @@ class ObservedMedia:
         groups = {}
         grouped = set()
         for document in documents:
-            local = {resolved.get(item.url): item for item in document}
+            local = {resource_url(item.url): item for item in document}
             for label, player in (group for item in document for group in item.players):
-                urls = dict.fromkeys(resolved.get(url) for url in player)
-                options = [replace(roots[url], playback=local[url].playback) for url in urls if url in roots]
+                sources = {}
+                for source in player:
+                    source = resource_url(source)
+                    url = resolved.get(source)
+                    if url in roots:
+                        sources.setdefault(url, local.get(source, roots[url]))
+                options = [replace(roots[url], playback=source.playback) for url, source in sources.items()]
                 if not options:
                     continue
                 first = next((item for item in options if item.kind.startswith("HLS")), options[0])
@@ -1232,9 +1237,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         if request in observations:
             return observations[request]
         if request.resource_type == "document" and response.ok:
-            policies = response.headers.get("referrer-policy", "").lower().split(",")
-            document_policies[request.frame] = next((p.strip() for p in reversed(policies)
-                                                     if p.strip() in REFERRER_POLICIES), "")
+            document_policies[request.frame] = header_referrer_policy(response.headers.get("referrer-policy", ""))
         if request in request_deadlines or resource_url(response.url) in media.nonmedia:
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if mime in GENERIC_TYPES or mime in MEDIA_TYPES:
@@ -1333,7 +1336,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     # Replace the frame's complete DOM evidence together. Each
                     # player in this snapshot owns its current source list.
                     document = replace(playback, page=document_url, referrer_policy=policy)
-                    media.documents[frame] = discover(html, frame.url, document_base=base, playback=document)
+                    media.documents[frame] = discover(html, frame.url, document_base=base, playback=document,
+                                                      apply_meta_policy=False)
                 except browser_error:
                     # A navigation can replace the document during this poll.
                     documents_ready = False

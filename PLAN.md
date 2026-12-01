@@ -85,6 +85,8 @@ To repeat the checks, run `py -3 -m unittest discover -s tests -v`. For an Explo
 - The one-use child playlist fixture downloaded 320×180 video with audio both when the HTML linked the master alone and when it also linked the child. The segment received the cookies from the selected redirect chain. The iframe fixture downloaded the protected 384×216 source using the embed document's referrer.
 - At fixture origin `http://127.0.0.1:51611`, the Windows launcher selected format `450` for `/watch` (384×216, 2.188 s) and `520+sound-English` for `/separate` (320×180, 2.021 s). Both contained audio. Invalid media, a short transfer, and Ctrl+C each exited 1 with the HTML retained. The live Mux adaptive master still yielded five formats with `1080` selected in the format-only check.
 
+- For the static referrer regression, the launcher downloaded `/movie.mp4` from four pages at `http://127.0.0.1:56146/watch/`, each with the query `?ticket=fixture`. The server observed two media requests per run. Both omitted `Referer` for `header` (HTTP no-referrer) and `link` (rel=noreferrer), sent only the origin for `meta` (origin policy), and sent the page URL with its query for `default`.
+
 ## Step 4 - Verify the Windows first-run experience
 
 **Depends on** Step 3 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.

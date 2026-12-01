@@ -241,8 +241,9 @@ class LauncherProgramTests(unittest.TestCase):
             self.assertEqual(dump.read_bytes(), BASED_HTML)
             return []
 
-        def discovery_failure(html, final_url):
+        def discovery_failure(html, final_url, *, playback):
             discover_after_save(html, final_url)
+            self.assertEqual(playback.page, final_url)
             raise AssertionError("unknown status keyword in marked section")
 
         with patch.object(video_fetch, "discover", side_effect=discovery_failure):

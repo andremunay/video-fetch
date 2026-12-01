@@ -22,7 +22,7 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 from uuid import UUID
 import zlib
 
-from playback import Playback, REFERRER_POLICIES, USER_AGENT
+from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy
 from hls_body import ManifestTooLarge, manifest_body
 
 
@@ -361,18 +361,20 @@ class MediaMarkup(HTMLParser):
         self.script_type = None
         self.source_policies = {}
         self.anchor_policy = ""
+        self.document_policy = ""
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
         label = attributes.get("aria-label") or attributes.get("title") or ""
+        policy = (attributes.get("referrerpolicy") or "").strip().lower()
+        if tag in {"a", "link"} and "noreferrer" in (attributes.get("rel") or "").lower().split():
+            policy = "no-referrer"
         if tag == "base" and "href" in attributes:
             self.bases.append(attributes["href"] or "")
         if tag == "a":
             self.finish_anchor()
             self.anchor = (attributes.get("href"), attributes.get("type") or "", label)
-            self.anchor_policy = (attributes.get("referrerpolicy") or "").lower()
-            if "noreferrer" in (attributes.get("rel") or "").lower().split():
-                self.anchor_policy = "no-referrer"
+            self.anchor_policy = policy
         if tag == "video":
             self.video_label = label
             self.player = []
@@ -383,10 +385,10 @@ class MediaMarkup(HTMLParser):
             if tag in {"video", "source"} and self.player is not None:
                 self.player.append(len(self.sources))
             if tag == "iframe":
-                self.source_policies[len(self.sources)] = (attributes.get("referrerpolicy") or "").lower()
+                self.source_policies[len(self.sources)] = policy
             self.sources.append((attributes.get("src"), attributes.get("type") or "", label))
         if tag == "link":
-            self.source_policies[len(self.sources)] = (attributes.get("referrerpolicy") or "").lower()
+            self.source_policies[len(self.sources)] = policy
             self.sources.append((attributes.get("href"), attributes.get("type") or "", label))
         if tag == "meta":
             self.read_meta(attributes)
@@ -398,6 +400,10 @@ class MediaMarkup(HTMLParser):
 
     def read_meta(self, attributes):
         content = attributes.get("content") or ""
+        if (attributes.get("name") or "").lower() == "referrer":
+            policy = content.strip().lower()
+            if policy in REFERRER_POLICIES:
+                self.document_policy = policy
         key = (attributes.get("property") or attributes.get("name") or "").lower()
         if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
             self.sources.append((content, "", ""))
@@ -519,11 +525,14 @@ def display_label(label: str) -> str:
     return "".join(character for character in " ".join(label.split()) if character.isprintable())
 
 
-def discover(html: str, final_url: str, *, document_base: str | None = None, playback=None) -> list[Candidate]:
+def discover(html: str, final_url: str, *, document_base: str | None = None, playback=None,
+             apply_meta_policy: bool = True) -> list[Candidate]:
     markup = MediaMarkup()
     markup.feed(html)
     markup.close()
     markup.finish_anchor()
+    if playback and apply_meta_policy and markup.document_policy:
+        playback = replace(playback, referrer_policy=markup.document_policy)
     base_url = final_url
     for reference in markup.bases:
         base = resolve_url(final_url, reference)
@@ -571,12 +580,14 @@ def discover_page(url, result):
     print(f"Saved HTML: {dump}", flush=True)
     try:
         html = decode_html(body, result.headers.get_content_charset())
-        candidates = discover(html, result.url)
+        playback = result.playback or Playback()
+        policy = header_referrer_policy(",".join(result.headers.get_all("Referrer-Policy", [])))
+        playback = replace(playback, page=result.url, referrer_policy=policy or playback.referrer_policy)
+        candidates = discover(html, result.url, playback=playback)
     except (AssertionError, ValueError) as error:
         print(f"Static discovery failed while reading the page: {display_label(str(error))}")
         return None
     if candidates:
-        playback = result.playback or Playback(page=result.url)
         candidates = group_static_candidates(candidates, playback)
         print("Static candidates:")
     else:

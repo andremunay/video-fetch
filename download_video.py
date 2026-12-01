@@ -62,17 +62,31 @@ def open_media(playback, root, url, *, method="GET", headers=None, inherited=Non
 
 
 def group_static_candidates(candidates, playback):
-    playlists = [candidate.url for candidate in candidates if candidate.kind == "HLS"]
+    scopes = {}
+
+    def scoped(candidate):
+        context = candidate.playback or playback
+        # A linked child can be probed with a different referrer or cookie
+        # scope than its master. Only reuse captures made with matching context.
+        key = (context.page, context.referrer_policy, context.user_agent, tuple(context.cookies),
+               id(context.observed) if context.observed else None)
+        if key not in scopes:
+            scopes[key] = replace(context, manifests=context.manifests.copy(),
+                                  manifest_cookies=context.manifest_cookies.copy())
+        return replace(candidate, playback=scopes[key])
+
+    candidates = [scoped(candidate) for candidate in candidates]
+    playlists = {candidate.url: candidate.playback for candidate in candidates if candidate.kind == "HLS"}
     if len(candidates) < 2:
-        return [replace(candidate, playback=playback) for candidate in candidates]
+        return candidates
     media = ObservedMedia()
     for candidate in candidates:
         media.add(candidate)
     if not playlists:
-        return [replace(candidate, playback=playback) for candidate in media.candidates()]
+        return media.candidates()
 
     def inspect(url):
-        session = playback.snapshot(probe=True)
+        session = playlists[url].snapshot(probe=True)
         try:
             with open_media(session, url, url) as response:
                 mime = response.headers.get_content_type()
@@ -116,21 +130,22 @@ def group_static_candidates(candidates, playback):
             break
         if result:
             captured[url] = result
-    for url in playlists:
+    for url, context in playlists.items():
         if url not in captured:
             continue
         final, body, changes = captured[url]
-        playback.manifests[url] = final, body
-        playback.manifest_cookies[url] = url, changes
+        context.manifests[url] = final, body
+        context.manifest_cookies[url] = url, changes
         if final != url:
             media.redirect(url, final)
             # Bind the same captured body and effects at a redirected root. A
             # direct probe of the final URL has its own exact capture.
-            playback.manifests.setdefault(final, (final, body))
-            playback.manifest_cookies.setdefault(final, (url, changes))
+            context.manifests.setdefault(final, (final, body))
+            context.manifest_cookies.setdefault(final, (url, changes))
         media.manifest(final, body)
-    media.rendition_context(playback)
-    return [replace(candidate, playback=playback) for candidate in media.candidates()]
+    for context in scopes.values():
+        media.rendition_context(context)
+    return media.candidates()
 
 
 class MediaRelay(ThreadingHTTPServer):
