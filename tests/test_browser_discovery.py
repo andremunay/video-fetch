@@ -1860,9 +1860,13 @@ class BrowserPlayerTests(unittest.TestCase):
         expected = self.server.routes["/case"][1]
         with patch("builtins.input", return_value=self.origin + "/case"), patch.object(
             video_fetch, "downloads_folder", return_value=self.rendered.parent
-        ), contextlib.redirect_stdout(StringIO()):
+        ), patch("download_video.download", return_value=("test", self.rendered.parent / "video.mp4")) as downloader, \
+                contextlib.redirect_stdout(StringIO()):
             self.assertEqual(video_fetch.main(), 0)
         dump, = self.rendered.parent.glob("Video Fetch/*/page.dump")
+        selected, folder = downloader.call_args.args
+        self.assertEqual(selected, Candidate(self.origin + self.server.master, "HLS master"))
+        self.assertEqual(folder, dump.parent)
         self.assertEqual(dump.read_bytes(), expected)
         self.assertIn("雪🎬�", dump.with_name("rendered.dump").read_text(encoding="utf-8"))
 

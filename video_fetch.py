@@ -22,7 +22,7 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 from uuid import UUID
 import zlib
 
-from playback import Playback, USER_AGENT
+from playback import Playback, REFERRER_POLICIES, USER_AGENT
 from hls_body import ManifestTooLarge, manifest_body
 
 
@@ -55,7 +55,7 @@ class Candidate:
     kind: str
     label: str = ""
     playback: Playback | None = field(default=None, compare=False, repr=False)
-    player_urls: tuple = field(default=(), compare=False, repr=False)
+    players: tuple = field(default=(), compare=False, repr=False)
     alternatives: tuple = field(default=(), repr=False)
 
 
@@ -247,6 +247,16 @@ def save_dump(body: bytes) -> Path:
     return dump
 
 
+@dataclass(eq=False)
+class ScriptContainer:
+    opener: str
+    key: str
+    owner: "ScriptContainer | None"
+    playlist_item: bool
+    source_array: bool
+    fields: dict = field(default_factory=dict)
+
+
 def script_sources(script: str):
     escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 
@@ -258,25 +268,31 @@ def script_sources(script: str):
 
     # Keep quoted strings intact so comment delimiters inside URLs are literal.
     tokens = [match for match in SCRIPT_TOKEN.finditer(script) if not match[0].startswith(("//", "/*"))]
-    records = []
-    source_arrays = []
+    # A source list describes alternatives for its owning object. Each object
+    # directly inside a playlist starts a new title, even on one video element.
+    stack = []
+    found = []
     for index, match in enumerate(tokens):
         token = match[0]
-        if token == "{":
-            records.append({})
-        elif token == "[":
-            if index >= 2 and tokens[index - 1][0] == ":":
-                key = tokens[index - 2][0].strip("\"'")
-                source_arrays.append(key in {"sources", "src", "file", "url"})
-            else:
-                source_arrays.append(not source_arrays or source_arrays[-1])
-        elif token == "]" and source_arrays:
-            source_arrays.pop()
-        elif token == "}" and records:
-            record = records.pop()
+        parent = stack[-1] if stack else None
+        if token in {"{", "["}:
+            key = tokens[index - 2][0].strip("\"'") if index >= 2 and tokens[index - 1][0] == ":" else ""
+            playlist_item = bool(token == "{" and parent and parent.opener == "[" and parent.key == "playlist")
+            owner = parent
+            if parent and not parent.playlist_item:
+                owner = parent.owner
+            source_array = parent.source_array if parent else True
+            if token == "[" and key:
+                source_array = key in {"sources", "src", "file", "url"}
+                if source_array and owner is None:
+                    owner = parent
+            stack.append(ScriptContainer(token, key, None if playlist_item else owner, playlist_item, source_array))
+        elif token in {"}", "]"} and parent and (parent.opener, token) in {("{", "}"), ("[", "]")}:
+            stack.pop()
+            record = parent.fields
             for key in ("src", "file", "url"):
                 if key in record:
-                    yield record[key], record.get("type", "")
+                    found.append((record[key], record.get("type", ""), parent.owner or parent))
         elif index >= 2 and match["quote"]:
             if token[0] == "`" and "${" in token:
                 continue
@@ -287,24 +303,26 @@ def script_sources(script: str):
             value = SCRIPT_ESCAPE.sub(decode_escape, token[1:-1])
             if value.strip().lower() in {".mp4", ".m3u8"}:
                 continue
-            if operator == ":" and records and following in {",", "}"}:
+            if operator == ":" and parent and parent.opener == "{" and following in {",", "}"}:
                 key = name.strip("\"'")
-                if key in {"src", "file", "url", "type"}:
-                    records[-1][key] = value
+                if key in {"src", "file", "url", "type", "title"}:
+                    parent.fields[key] = value
             elif operator == "=" and (name.isidentifier() or name == "]"):
                 if following in {"", ";", ",", "}", ")"} or (
                     following.isidentifier() and re.search(r"[\r\n]", script[match.end():next_match.start()])
                 ):
-                    yield value, ""
-            elif source_arrays and source_arrays[-1] and operator in {"[", ","} and following in {",", "]"}:
-                yield value, ""
+                    found.append((value, "", None))
+            elif (parent and parent.opener == "[" and parent.source_array
+                  and operator in {"[", ","} and following in {",", "]"}):
+                found.append((value, "", parent.owner))
             elif operator == "(" and name in {"loadSource", "setSrc", "src"} and following == ")":
-                yield value, ""
+                found.append((value, "", None))
             elif operator == "," and following == ")" and index >= 5:
                 call = [part[0] for part in tokens[index - 5:index - 2]]
                 attribute = tokens[index - 2]
                 if call == [".", "setAttribute", "("] and attribute["quote"] and name[1:-1].lower() == "src":
-                    yield value, ""
+                    found.append((value, "", None))
+    return found
 
 
 def json_ld_sources(script: str):
@@ -341,6 +359,8 @@ class MediaMarkup(HTMLParser):
         self.player = None
         self.players = []
         self.script_type = None
+        self.source_policies = {}
+        self.anchor_policy = ""
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -350,17 +370,23 @@ class MediaMarkup(HTMLParser):
         if tag == "a":
             self.finish_anchor()
             self.anchor = (attributes.get("href"), attributes.get("type") or "", label)
+            self.anchor_policy = (attributes.get("referrerpolicy") or "").lower()
+            if "noreferrer" in (attributes.get("rel") or "").lower().split():
+                self.anchor_policy = "no-referrer"
         if tag == "video":
             self.video_label = label
             self.player = []
-            self.players.append(self.player)
+            self.players.append((label, self.player))
         if tag in {"video", "source", "iframe", "embed"}:
             if tag == "source" and not label:
                 label = self.video_label
             if tag in {"video", "source"} and self.player is not None:
                 self.player.append(len(self.sources))
+            if tag == "iframe":
+                self.source_policies[len(self.sources)] = (attributes.get("referrerpolicy") or "").lower()
             self.sources.append((attributes.get("src"), attributes.get("type") or "", label))
         if tag == "link":
+            self.source_policies[len(self.sources)] = (attributes.get("referrerpolicy") or "").lower()
             self.sources.append((attributes.get("href"), attributes.get("type") or "", label))
         if tag == "meta":
             self.read_meta(attributes)
@@ -403,15 +429,25 @@ class MediaMarkup(HTMLParser):
     def finish_anchor(self):
         if self.anchor:
             url, mime, label = self.anchor
+            if self.anchor_policy in REFERRER_POLICIES:
+                self.source_policies[len(self.sources)] = self.anchor_policy
             self.sources.append((url, mime, label or "".join(self.anchor_text)))
             self.anchor = None
             self.anchor_text.clear()
 
     def add_script_urls(self, script, label, player=None):
-        for url, mime in script_sources(script):
-            if player is not None:
-                player.append(len(self.sources))
-            self.sources.append((url, mime, label))
+        entries = {}
+        for url, mime, entry in script_sources(script):
+            title = (entry.fields.get("title") if entry else "") or label
+            group = player
+            if entry is not None and (player is None or entry.playlist_item):
+                if entry not in entries:
+                    entries[entry] = []
+                    self.players.append((title, entries[entry]))
+                group = entries[entry]
+            if group is not None:
+                group.append(len(self.sources))
+            self.sources.append((url, mime, title))
 
 
 def decode_html(body: bytes, charset: str | None) -> str:
@@ -483,7 +519,7 @@ def display_label(label: str) -> str:
     return "".join(character for character in " ".join(label.split()) if character.isprintable())
 
 
-def discover(html: str, final_url: str, *, document_base: str | None = None) -> list[Candidate]:
+def discover(html: str, final_url: str, *, document_base: str | None = None, playback=None) -> list[Candidate]:
     markup = MediaMarkup()
     markup.feed(html)
     markup.close()
@@ -506,12 +542,15 @@ def discover(html: str, final_url: str, *, document_base: str | None = None) -> 
             previous = candidates.get(url)
             label = display_label(label)
             if previous is None or (not previous.label and label):
-                candidates[url] = Candidate(url, kind, label)
-    for player in markup.players:
+                context = playback
+                if playback and markup.source_policies.get(index) in REFERRER_POLICIES:
+                    context = replace(playback, referrer_policy=markup.source_policies[index])
+                candidates[url] = Candidate(url, kind, label, playback=context)
+    for label, player in markup.players:
         group = tuple(dict.fromkeys(urls[index] for index in player if index in urls))
-        if len(group) > 1:
-            for url in group:
-                candidates[url] = replace(candidates[url], player_urls=group)
+        if group:
+            first = candidates[group[0]]
+            candidates[group[0]] = replace(first, players=(*first.players, (display_label(label), group)))
     return list(candidates.values())
 
 

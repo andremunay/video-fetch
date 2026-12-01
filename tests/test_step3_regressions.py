@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 from browser_discovery import BrowserDiscoveryError, discover_browser
-from download_video import DownloadError, download, group_static_candidates, relayed
+from download_video import DownloadError, download, group_static_candidates, relayed, stream_metadata
 from hls_body import MAX_MANIFEST_BYTES
 from playback import Playback
 from step3_fixture import SEPARATE, generate
@@ -180,6 +180,167 @@ class DownloadRegressions(unittest.TestCase):
     def master(self):
         return (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=128x72\nlow.m3u8\n"
                 b"#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180\n../combined/index.m3u8\n")
+
+    def test_f1_config_playlist_titles_and_standalone_setup_alternatives(self):
+        config = {"playlist": [{"title": "Feature", "sources": [{"file": "/high/clip.mp4"}]},
+                               {"sources": [{"file": "/low/clip.mp4"}], "title": "Trailer"}]}
+        page = f"<video data-setup='{json.dumps(config)}'></video>"
+        choices = group_static_candidates(discover(page, self.origin), Playback(page=self.origin))
+        self.assertEqual([c.label for c in choices], ["Feature", "Trailer"])
+        with patch("builtins.input", return_value="2") as prompt:
+            selected = select_candidate(choices)
+        prompt.assert_called_once()
+        self.assertEqual(self.output(selected, "trailer")[1:], ((128, 72), True))
+        self.assertNotIn("/high/clip.mp4", self.counts())
+
+        setup = """<script>player.setup({sources: ['/low/clip.mp4', /* best last */
+            {src: `/high/clip.mp4`, type: 'video/mp4'}], title: 'Feature'})</script>"""
+        choices = group_static_candidates(discover(setup, self.origin), Playback(page=self.origin))
+        with patch("builtins.input", side_effect=AssertionError("Unexpected title prompt")):
+            feature = select_candidate(choices)
+        self.assertEqual(feature.label, "Feature")
+        self.assertEqual(self.output(feature, "feature")[1:], ((384, 216), True))
+
+    def test_f6_rendered_player_reorder_and_expansion_keep_distinct_overlapping_elements(self):
+        self.routes["/watch"] = (b"""<body><script>
+            function player(name, paths) {
+                const video = document.createElement('video');
+                video.title = name;
+                video.preload = 'none';
+                for (const path of paths) video.append(source(path));
+                document.body.append(video);
+                return video;
+            }
+            function source(path) {
+                const s = document.createElement('source');
+                s.src = '/' + path + '.mp4';
+                return s;
+            }
+            const feature = player('Feature', ['low/clip','high/clip']);
+            player('Trailer', ['low/clip','trailer']);
+            setTimeout(() => {
+                feature.prepend(feature.lastElementChild);
+                feature.append(source('feature-extra'));
+            }, 1200);
+        </script>""", "text/html")
+        choices = self.scan()
+        options = {c.label: [urlsplit(x.url).path for x in (c, *c.alternatives)] for c in choices}
+        self.assertEqual(len(choices), 2)
+        self.assertEqual(options, {"Feature": ["/high/clip.mp4", "/low/clip.mp4", "/feature-extra.mp4"],
+                                   "Trailer": ["/low/clip.mp4", "/trailer.mp4"]})
+
+    def test_f2_only_selected_cached_manifest_chain_replays_cookie_sets_and_deletions(self):
+        def response(handler, cookies, body=None, redirect=None):
+            handler.send_response(302 if redirect else 200)
+            if redirect:
+                handler.send_header("Location", redirect)
+            handler.send_header("Content-Type", HLS)
+            for cookie in cookies:
+                handler.send_header("Set-Cookie", cookie + "; Path=/combined")
+            handler.end_headers()
+            if body:
+                handler.wfile.write(body)
+
+        master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180\n/child.m3u8\n"
+        child = self.routes["/combined/index.m3u8"][0]
+        self.routes["/entry.m3u8"] = lambda h: response(h, ["retired=master"], redirect="/master")
+        self.routes["/master"] = lambda h: response(h, ["feature=master"], master)
+        self.routes["/child.m3u8"] = lambda h: response(h, ["part=hop"], redirect="/combined/index.m3u8")
+        self.routes["/combined/index.m3u8"] = lambda h: (
+            response(h, ["retired=; Max-Age=0", "stage=child"], child) if self.counts()[h.path] == 1 else h.send_error(403))
+        self.routes["/unrelated.m3u8"] = lambda h: response(h, ["feature=other", "unrelated=yes"], b"#EXTM3U\n#EXT-X-ENDLIST\n")
+        def guarded(handler, asset):
+            cookies = set((handler.headers.get("Cookie") or "").split("; "))
+            if cookies == {"feature=master", "part=hop", "stage=child"}:
+                handler.reply(*asset)
+            else:
+                handler.send_error(403)
+        for path in ("/combined/init.mp4", "/combined/index0.m4s"):
+            asset = self.routes[path]
+            self.routes[path] = lambda h, a=asset: guarded(h, a)
+        for name, links in (("only", ["/entry.m3u8"]), ("linked", ["/entry.m3u8", "/child.m3u8", "/unrelated.m3u8"])):
+            self.server.requests.clear()
+            choices = group_static_candidates([self.candidate(path) for path in links], Playback(page=self.origin))
+            self.assertEqual(self.output(choices[0], name)[1:], ((320, 180), True))
+            self.assertEqual(self.counts()["/combined/index.m3u8"], 1)
+            self.assertTrue(all(not h.get("Cookie") for _, path, h in self.server.requests
+                                if path in {"/entry.m3u8", "/master", "/child.m3u8", "/unrelated.m3u8"}))
+
+    def test_f3_rendered_frame_document_policy_and_exact_request_context(self):
+        cdn = self.origin.replace("127.0.0.1", "localhost")
+        self.routes["/watch"] = (b'<iframe src="/embed"></iframe><iframe src="/private"></iframe><iframe src="/meta"></iframe>',
+                                 "text/html")
+        self.routes["/embed"] = (f"""<video title="Feature" preload="none"><source src="/lo.mp4"><source src="/hi.mp4"></video>
+            <a href="{cdn}/origin.mp4">CDN</a>""".encode(), "text/html")
+        self.routes["/private"] = lambda h: h.reply(f'<a href="{cdn}/private.mp4">Private</a>'.encode(),
+                                                    "text/html", headers={"Referrer-Policy": "no-referrer"})
+        self.routes["/meta"] = (b"""<meta name="referrer" content="origin">
+            <iframe srcdoc="<a href='/nested.mp4'>Nested</a>"></iframe>""", "text/html")
+        def guard(path, referrer, asset):
+            self.routes[path] = lambda h: h.reply(*asset) if h.headers.get("Referer") == referrer else h.send_error(403)
+        guard("/lo.mp4", self.origin + "/embed", self.routes["/low/clip.mp4"])
+        guard("/hi.mp4", self.origin + "/embed", self.routes["/high/clip.mp4"])
+        guard("/origin.mp4", self.origin + "/", self.routes["/low/clip.mp4"])
+        guard("/private.mp4", None, self.routes["/low/clip.mp4"])
+        guard("/nested.mp4", self.origin + "/", self.routes["/low/clip.mp4"])
+        choices = {c.label: c for c in self.scan()}
+        self.assertFalse({"/lo.mp4", "/hi.mp4", "/origin.mp4", "/private.mp4"} & self.counts().keys())
+        self.assertEqual(self.output(choices["Feature"], "embed")[1:], ((384, 216), True))
+        for name in ("CDN", "Private", "Nested"):
+            with relayed(choices[name]) as local, urlopen(local) as response:
+                self.assertEqual(response.read(), self.routes["/low/clip.mp4"][0])
+        exact = choices["Private"]
+        exact.playback.remember(exact.url, {"Referer": self.origin + "/exact"})
+        self.assertEqual(exact.playback.request(exact.url, exact.url).get_header("Referer"), self.origin + "/exact")
+
+    def test_f4_f5_public_master_scopes_sibling_context_to_video_and_audio_on_each_destination(self):
+        for case, destination in (("same", self.origin), ("cdn", self.origin.replace("127.0.0.1", "localhost"))):
+            with self.subTest(case=case):
+                master = SEPARATE.replace(b'URI="audio/', f'URI="{destination}/audio/'.encode())
+                master = master.replace(b"picture/index", f"{destination}/picture/index".encode())
+                low = f"#EXT-X-STREAM-INF:BANDWIDTH=90000,RESOLUTION=128x72\n{destination}/observed\n".encode()
+                self.routes["/master"] = (master.replace(b"#EXTM3U\n", b"#EXTM3U\n" + low),)
+                self.routes["/observed"] = (b"#EXTM3U\n#EXT-X-ENDLIST\n",)
+                self.routes["/watch"] = (f"""<script>(async () => {{
+                    await (await fetch('/master', {{headers: {{'X-Master': 'main'}}}})).text();
+                    await (await fetch('{destination}/observed', {{headers: {{'X-CDN': 'ticket'}}}})).text();
+                }})()</script>""".encode(), "text/html")
+                for path in ("/picture/index.m3u8", "/audio/index.m3u8"):
+                    asset = (self.assets / path[1:]).read_bytes()
+                    self.routes[path] = lambda h, body=asset: h.reply(body) if (
+                        h.headers.get("X-CDN") == "ticket"
+                        and h.headers.get("X-Master") == ("main" if case == "same" else None)
+                    ) else h.send_error(403)
+                selected, = self.scan()
+                self.assertEqual(self.output(selected, case)[1:], ((320, 180), True))
+
+    def test_f7_opaque_fragment_suffixes_do_not_hide_the_best_hls_format(self):
+        master = self.routes["/combined/index.m3u8"][0]
+        for suffix in ("", ".bin"):
+            with self.subTest(suffix=suffix):
+                for original, name in (("init.mp4", "init"), ("index0.m4s", "payload")):
+                    self.routes["/opaque/" + name + suffix] = self.routes["/combined/" + original]
+                self.routes["/opaque/index.m3u8"] = (
+                    master.replace(b"init.mp4", ("init" + suffix).encode()).replace(b"index0.m4s", ("payload" + suffix).encode()),)
+                html = '<video><source src="/low/clip.mp4"><source src="/opaque/index.m3u8"></video>'
+                selected, = group_static_candidates(discover(html, self.origin), Playback(page=self.origin))
+                self.assertEqual(self.output(selected, "opaque" + suffix)[1:], ((320, 180), True))
+
+    def test_f8_equal_dimensions_and_frame_rate_use_media_stream_bitrate(self):
+        low = self.folder / "small.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=320x180:rate=12",
+                        "-i", str(self.assets / "low/clip.mp4"), "-map", "0:v", "-map", "1:a", "-c:v", "libx264",
+                        "-c:a", "copy", "-t", "2", "-movflags", "+faststart", str(low)], check=True)
+        self.routes["/small.mp4"] = (low.read_bytes(), "video/mp4")
+        html = '<video><source src="/combined/index.m3u8"><source src="/small.mp4"></video>'
+        selected, = group_static_candidates(discover(html, self.origin), Playback(page=self.origin))
+        hls, mp4 = (stream_metadata(shutil.which("ffprobe"), item.url, item.kind) for item in (selected, *selected.alternatives))
+        for field in ("width", "height", "fps"):
+            self.assertEqual(hls[field], mp4[field])
+        self.assertGreater(hls["tbr"], mp4["tbr"])
+        format_id, dimensions, audio = self.output(selected, "higher-rate")
+        self.assertEqual((dimensions, audio), ((320, 180), True))
+        self.assertTrue(format_id.startswith("1-"), format_id)
 
     def test_r3_one_use_redirected_static_and_direct_master_select_best_last(self):
         self.routes["/entry.m3u8"] = lambda h: h.redirect("/final/master")

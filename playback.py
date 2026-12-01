@@ -7,6 +7,8 @@ from urllib.request import Request
 
 
 USER_AGENT = "Video Fetch/1"
+REFERRER_POLICIES = {"no-referrer", "same-origin", "strict-origin", "origin", "no-referrer-when-downgrade",
+                     "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"}
 UNREPLAYABLE_HEADERS = {
     "accept-encoding", "connection", "content-length", "cookie", "cookie2", "expect", "host", "keep-alive",
     "range", "te", "trailer", "transfer-encoding", "upgrade",
@@ -21,9 +23,22 @@ def origin(url):
     return parts.scheme, parts.hostname, port
 
 
-def origin_url(url):
-    parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}"
+def referrer_for(page, url, policy):
+    source = urlsplit(page)
+    if source.scheme not in {"http", "https"} or policy == "no-referrer":
+        return ""
+    source = source._replace(netloc=source.netloc.rpartition("@")[2], fragment="")
+    same = origin(page) == origin(url)
+    if policy == "same-origin" and not same:
+        return ""
+    downgrade = source.scheme == "https" and urlsplit(url).scheme == "http"
+    if downgrade and policy in {"no-referrer-when-downgrade", "strict-origin", "strict-origin-when-cross-origin"}:
+        return ""
+    origin_only = policy in {"strict-origin", "origin"} or (
+        not same and policy in {"origin-when-cross-origin", "strict-origin-when-cross-origin"})
+    if origin_only:
+        return f"{source.scheme}://{source.netloc}/"
+    return source.geturl()
 
 
 def replay_headers(headers):
@@ -32,9 +47,37 @@ def replay_headers(headers):
             and "\r" not in value and "\n" not in value}
 
 
-def cookie_jar():
+def cookie_jar(jar_type=CookieJar):
     policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
-    return CookieJar(policy)
+    return jar_type(policy)
+
+
+class ProbeCookies(CookieJar):
+    """Record the cookie changes made by a single playlist GET and its redirects."""
+
+    def __init__(self, policy):
+        super().__init__(policy)
+        self.changes = []
+        self.recording = False
+
+    def extract_cookies(self, response, request):
+        self.recording = True
+        try:
+            super().extract_cookies(response, request)
+        finally:
+            self.recording = False
+
+    def set_cookie(self, cookie):
+        super().set_cookie(cookie)
+        if self.recording:
+            self.changes.append(((cookie.domain, cookie.path, cookie.name), cookie))
+
+    def clear(self, domain=None, path=None, name=None):
+        # Also record expiry of a cookie absent from this isolated probe. Its
+        # parent playlist can set that very cookie during the selected replay.
+        if self.recording:
+            self.changes.append(((domain, path, name), None))
+        super().clear(domain, path, name)
 
 
 @dataclass
@@ -45,12 +88,14 @@ class Playback:
     user_agent: str = USER_AGENT
     manifests: dict = field(default_factory=dict)
     rendition_headers: dict = field(default_factory=dict)
+    manifest_cookies: dict = field(default_factory=dict)
+    referrer_policy: str = "strict-origin-when-cross-origin"
 
     def remember(self, url, headers):
         self.observed[url] = replay_headers(headers)
 
-    def snapshot(self):
-        cookies = cookie_jar()
+    def snapshot(self, *, probe=False):
+        cookies = cookie_jar(ProbeCookies if probe else CookieJar)
         for cookie in self.cookies:
             cookies.set_cookie(cookie)
         return replace(self, cookies=cookies)
@@ -80,9 +125,8 @@ class Playback:
         if context is None:
             context = {}
             referrer = self.page if root_context is None else root_context.get("referer", "")
-            if referrer and (urlsplit(referrer).scheme != "https" or urlsplit(url).scheme == "https"):
-                context["referer"] = (referrer.partition("#")[0] if origin(referrer) == origin(url)
-                                      else origin_url(referrer) + "/")
+            if value := referrer_for(referrer, url, self.referrer_policy):
+                context["referer"] = value
         return context
 
     def request(self, root, url, *, method="GET", headers=None, inherited=None):

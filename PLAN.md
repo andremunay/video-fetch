@@ -79,6 +79,12 @@ To repeat the checks, run `py -3 -m unittest discover -s tests -v`. For an Explo
 - At `http://[::1]:64690/watch`, Chromium discovered a dynamically inserted MP4 link. The media endpoint required an HttpOnly cookie scoped to `/stream`. The launcher saved both dumps and the finished video.
 - The live Mux index yielded seven titles. Through the adaptive Big Buck Bunny master, yt-dlp reported five formats and selected `1080` at 1920×1080 in a format-only check.
 
+**Follow-up review checks, December 1, 2026**
+
+- On the configured Feature/Trailer fixture, selecting Trailer downloaded its 128×72 file without requesting the feature's MP4. The single-title setup fixture chose 384×216 automatically. A Chromium fixture with two players sharing a source still showed two titles after one player reordered and expanded its source list.
+- The one-use child playlist fixture downloaded 320×180 video with audio both when the HTML linked the master alone and when it also linked the child. The segment received the cookies from the selected redirect chain. The iframe fixture downloaded the protected 384×216 source using the embed document's referrer.
+- At fixture origin `http://127.0.0.1:51611`, the Windows launcher selected format `450` for `/watch` (384×216, 2.188 s) and `520+sound-English` for `/separate` (320×180, 2.021 s). Both contained audio. Invalid media, a short transfer, and Ctrl+C each exited 1 with the HTML retained. The live Mux adaptive master still yielded five formats with `1080` selected in the format-only check.
+
 ## Step 4 - Verify the Windows first-run experience
 
 **Depends on** Step 3 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.

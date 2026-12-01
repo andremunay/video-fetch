@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from hashlib import sha256
 import json
-from itertools import count
+from itertools import chain, count
 from pathlib import Path
 import re
 import sys
@@ -16,7 +16,7 @@ from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from hls_body import MAX_MANIFEST_BYTES
-from playback import Playback, origin
+from playback import Playback, REFERRER_POLICIES, origin
 from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
                          resolve_url, resource_url, sniff_media)
 
@@ -30,6 +30,11 @@ PLAY_NAME = re.compile(r"^play(?:\s+(?:video|movie|clip)(?:\s*:\s*\S.*)?|\s+now)
                        r"(?:\s+\((?:[a-z0-9]|space|enter)\))?$", re.I)
 HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=(?:"([^"]*)"|[^,"]*)')
 VARIABLE_REFERENCE = re.compile(r'\{\$([a-zA-Z0-9_-]+)\}')
+
+
+def is_audio_rendition(tag, attributes):
+    return tag == "#EXT-X-MEDIA" and any(match[1] == "TYPE" and match[0].partition("=")[2] == "AUDIO"
+                                         for match in HLS_ATTRIBUTE.finditer(attributes))
 
 
 class BrowserDiscoveryError(Exception):
@@ -112,12 +117,10 @@ class ObservedMedia:
         self.importing_playlists = {}
         self.complete_manifests = {}
         self.variants = {}
-        self.players = {}
+        self.documents = {}
 
     def add(self, candidate, *, observed=False):
         url = resource_url(candidate.url)
-        if candidate.player_urls:
-            self.players[candidate.player_urls] = None
         if observed:
             self.confirmed[url] = candidate.kind
             self.nonmedia.discard(url)
@@ -239,7 +242,7 @@ class ObservedMedia:
                 members.add(member)
                 if segment:
                     segments.add(member)
-                elif not line.startswith("#"):
+                elif not line.startswith("#") or is_audio_rendition(tag, attributes):
                     variants.add(member)
         if master:
             self.masters.add(url)
@@ -262,6 +265,9 @@ class ObservedMedia:
                 final = max(destinations, key=destinations.get)
                 if final in playback.manifests:
                     playback.manifests[entry] = playback.manifests[final]
+        self.rendition_context(playback)
+
+    def rendition_context(self, playback):
         observed_variants = {master: self._redirected_urls(variants) & playback.observed.keys()
                              for master, variants in self.variants.items()}
         owners = {}
@@ -269,8 +275,8 @@ class ObservedMedia:
             for url in variants:
                 owners.setdefault(url, set()).add(master)
         for master, variants in observed_variants.items():
-            # Only sibling video renditions of this very master are evidence
-            # for an unobserved variant's CDN headers. Drop conflicting fields.
+            # Only renditions owned by this master supply sibling evidence.
+            # Drop conflicting fields and keep each destination separate.
             by_origin = {}
             for url in variants:
                 if len(owners[url]) == 1:
@@ -324,7 +330,9 @@ class ObservedMedia:
                 aliases.update(dict.fromkeys(group, current))
         roots = {}
         resolved = {}
-        for url, source in self.sources.items():
+        documents = [self.sources.values(), *self.documents.values()]
+        for source in chain.from_iterable(documents):
+            url = resource_url(source.url)
             if url in self.redirect_finals:
                 destinations = self.redirect_finals[url]
                 confirmed = [target for target in destinations if target in self.confirmed and target not in self.nonmedia]
@@ -343,20 +351,26 @@ class ObservedMedia:
             resolved[resource_url(source.url)] = url
             if url in self.nonmedia or url in hidden:
                 continue
-            if url not in roots or (source.label and not roots[url].label):
-                kind = "HLS master" if url in self.masters else self.confirmed.get(url, source.kind)
-                roots[url] = Candidate(url, kind, source.label)
+            previous = roots.get(url)
+            declared = previous.kind if previous else source.kind
+            kind = "HLS master" if url in self.masters else self.confirmed.get(url, declared)
+            label = (previous.label if previous else "") or source.label
+            playback = (previous.playback if previous else None) or source.playback
+            roots[url] = Candidate(url, kind, label, playback=playback)
         groups = {}
         grouped = set()
-        for player in self.players:
-            urls = dict.fromkeys(resolved.get(url) for url in player)
-            options = [roots[url] for url in urls if url in roots]
-            if len(options) < 2:
-                continue
-            first = next((item for item in options if item.kind.startswith("HLS")), options[0])
-            title = replace(first, alternatives=tuple(item for item in options if item != first))
-            groups.setdefault(options[0].url, []).append(title)
-            grouped.update(item.url for item in options)
+        for document in documents:
+            local = {resolved.get(item.url): item for item in document}
+            for label, player in (group for item in document for group in item.players):
+                urls = dict.fromkeys(resolved.get(url) for url in player)
+                options = [replace(roots[url], playback=local[url].playback) for url in urls if url in roots]
+                if not options:
+                    continue
+                first = next((item for item in options if item.kind.startswith("HLS")), options[0])
+                title = replace(first, label=label or first.label,
+                                alternatives=tuple(item for item in options if item != first))
+                groups.setdefault(options[0].url, []).append(title)
+                grouped.update(item.url for item in options)
         return [title for url, item in roots.items() for title in groups.get(url, [] if url in grouped else [item])]
 
 
@@ -1120,6 +1134,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     pending = set()
     observations = {}
     media_requests = {}
+    document_policies = {}
     request_deadlines = {}
     controls = PlayControls()
     sample_tokens = count(1)
@@ -1216,6 +1231,10 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         request = response.request
         if request in observations:
             return observations[request]
+        if request.resource_type == "document" and response.ok:
+            policies = response.headers.get("referrer-policy", "").lower().split(",")
+            document_policies[request.frame] = next((p.strip() for p in reversed(policies)
+                                                     if p.strip() in REFERRER_POLICIES), "")
         if request in request_deadlines or resource_url(response.url) in media.nonmedia:
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if mime in GENERIC_TYPES or mime in MEDIA_TYPES:
@@ -1264,6 +1283,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 pending.add(task)
                 task.add_done_callback(pending.discard)
         page.on("framenavigated", frame_navigated)
+        page.on("framedetached", lambda frame: media.documents.pop(frame, None))
         await observe_workers(context, page, media, mark_worker, observe_once, request_deadlines, pending, browser_error)
         stage = "navigating to the video page"
         navigation = await page.goto(url, wait_until="commit", timeout=0)
@@ -1277,6 +1297,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         settled_since = monotonic()
         last_candidates = []
         last_html = {}
+        frame_policies = {}
         while True:
             documents_ready = True
             for frame in page.frames:
@@ -1285,19 +1306,34 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     # which inherit their parent's resolution base.
                     # readyState can be interactive while deferred player scripts
                     # are still loading. Keep scanning and activating Play meanwhile.
-                    html, base, ready = await frame.evaluate("""() => [
-                        document.documentElement.outerHTML, document.baseURI,
+                    html, base, document_url, meta_policies, ready = await frame.evaluate("""() => [
+                        document.documentElement.outerHTML, document.baseURI, document.URL,
+                        Array.from(document.querySelectorAll('meta[name="referrer" i]'), m => m.content),
                         document.readyState === 'complete' ||
                             performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd > 0
                     ]""")
                     documents_ready &= ready
                     if frame == page.main_frame and frame.url != "about:blank":
                         rendered_html = html
-                    if (html, base) == last_html.get(frame):
+                    ancestor = frame
+                    policy = document_policies.get(frame) or playback.referrer_policy
+                    if document_url.startswith("about:") and frame.parent_frame:
+                        policy = frame_policies.get(frame.parent_frame, playback.referrer_policy)
+                    while document_url.startswith("about:") and ancestor.parent_frame:
+                        ancestor = ancestor.parent_frame
+                        document_url = ancestor.url
+                    for value in meta_policies:
+                        if value.strip().lower() in REFERRER_POLICIES:
+                            policy = value.strip().lower()
+                    frame_policies[frame] = policy
+                    snapshot = (html, base, document_url, policy)
+                    if snapshot == last_html.get(frame):
                         continue
-                    last_html[frame] = (html, base)
-                    for candidate in discover(html, frame.url, document_base=base):
-                        media.add(candidate)
+                    last_html[frame] = snapshot
+                    # Replace the frame's complete DOM evidence together. Each
+                    # player in this snapshot owns its current source list.
+                    document = replace(playback, page=document_url, referrer_policy=policy)
+                    media.documents[frame] = discover(html, frame.url, document_base=base, playback=document)
                 except browser_error:
                     # A navigation can replace the document during this poll.
                     documents_ready = False
@@ -1348,7 +1384,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 playback.remember(url, await media_requests[url].all_headers())
 
         async def collect_playback():
-            relevant = media.confirmed.keys() | media.members | media.redirects.keys() | {item.url for item in candidates}
+            options = {option.url for item in candidates for option in (item, *item.alternatives)}
+            relevant = media.confirmed.keys() | media.members | media.redirects.keys() | options
             with suppress(browser_error):
                 playback.browser_cookies(await context.cookies())
             await asyncio.gather(*(remember(url) for url in relevant & media_requests.keys()))
@@ -1356,7 +1393,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(collect_playback(), 2)
         media.playback_context(playback)
-        return [replace(candidate, playback=playback) for candidate in candidates]
+        return [replace(candidate, playback=candidate.playback or playback) for candidate in candidates]
     finally:
         for task in pending:
             task.cancel()

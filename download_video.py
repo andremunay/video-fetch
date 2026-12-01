@@ -1,7 +1,8 @@
 """Group media sources and run the installed yt-dlp downloader."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
+from functools import lru_cache
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, TextIOWrapper
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, build_opener
 import zlib
 
-from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables
+from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables, is_audio_rendition
 from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
 from playback import Playback, origin
 from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT, RETRIEVAL_TIMEOUT, SNIFF_BYTES,
@@ -71,7 +72,7 @@ def group_static_candidates(candidates, playback):
         return [replace(candidate, playback=playback) for candidate in media.candidates()]
 
     def inspect(url):
-        session = playback.snapshot()
+        session = playback.snapshot(probe=True)
         try:
             with open_media(session, url, url) as response:
                 mime = response.headers.get_content_type()
@@ -80,7 +81,7 @@ def group_static_candidates(candidates, playback):
                 with manifest_body(response) as playlist:
                     body = playlist.read()
                 if sniff_media(body[:SNIFF_BYTES], "") == "HLS":
-                    return resource_url(response.url), body, session
+                    return resource_url(response.url), body, session.cookies.changes
         except HTTPError as error:
             error.close()
         except (DownloadError, HTTPException, OSError, ValueError, zlib.error):
@@ -107,22 +108,29 @@ def group_static_candidates(candidates, playback):
     for _ in range(min(len(playlists), 8)):
         Thread(target=probe_playlists, daemon=True).start()
 
-    sessions = {}
+    captured = {}
     for _ in playlists:
         try:
             url, result = results.get(timeout=max(0, deadline - monotonic()))
         except Empty:
             break
         if result:
-            final, body, session = result
-            sessions[final] = session
-            if final != url:
-                media.redirect(url, final)
-            media.manifest(final, body)
-    media.playback_context(playback)
-    return [replace(candidate, playback=sessions.get(candidate.url, playback),
-                    alternatives=tuple(replace(item, playback=sessions.get(item.url, playback))
-                                       for item in candidate.alternatives)) for candidate in media.candidates()]
+            captured[url] = result
+    for url in playlists:
+        if url not in captured:
+            continue
+        final, body, changes = captured[url]
+        playback.manifests[url] = final, body
+        playback.manifest_cookies[url] = url, changes
+        if final != url:
+            media.redirect(url, final)
+            # Bind the same captured body and effects at a redirected root. A
+            # direct probe of the final URL has its own exact capture.
+            playback.manifests.setdefault(final, (final, body))
+            playback.manifest_cookies.setdefault(final, (url, changes))
+        media.manifest(final, body)
+    media.rendition_context(playback)
+    return [replace(candidate, playback=playback) for candidate in media.candidates()]
 
 
 class MediaRelay(ThreadingHTTPServer):
@@ -131,14 +139,30 @@ class MediaRelay(ThreadingHTTPServer):
     def __init__(self, candidate):
         super().__init__(("127.0.0.1", 0), RelayHandler)
         self.root = candidate.url
-        self.playback = candidate.playback or Playback()
+        self.playback = (candidate.playback or Playback()).snapshot()
         self.manifests = self.playback.manifests.copy()
+        self.replayed_probes = set()
         self.prefix = "/" + token_urlsafe(24)
         self.paths = {}
         self.resources = {}
         self.lock = Lock()
         kind = "HLS" if candidate.kind.startswith("HLS") else candidate.kind
         self.source = self.register(self.root, kind)
+
+    def cached_playlist(self, url):
+        with self.lock:
+            cached = self.manifests.get(url)
+            effects = self.playback.manifest_cookies.get(url)
+            if cached and effects and effects[0] not in self.replayed_probes:
+                probe, changes = effects
+                for key, cookie in changes:
+                    if cookie is None:
+                        with suppress(KeyError):
+                            self.playback.cookies.clear(*key)
+                    else:
+                        self.playback.cookies.set_cookie(cookie)
+                self.replayed_probes.add(probe)
+            return cached
 
     def register(self, url, kind=None, variables=None, inherited=None):
         suffix = {"HLS": ".m3u8", "MP4": ".mp4"}.get(kind)
@@ -170,10 +194,10 @@ class MediaRelay(ThreadingHTTPServer):
                 raise DownloadError("The HLS playlist contains an unsupported or undefined media URL.")
             destination = origin(url)
             scope = (site, context) if site == destination else None
-            if variant and destination != site:
+            if variant:
                 sibling = self.playback.rendition_headers.get((final, destination))
                 if sibling is not None:
-                    scope = (destination, sibling)
+                    scope = (destination, {**context, **sibling} if destination == site else sibling)
             return self.register(resource_url(url), kind, variables.values.copy() if kind == "HLS" else None, scope)
 
         def attribute(match):
@@ -185,7 +209,8 @@ class MediaRelay(ThreadingHTTPServer):
             if not quoted:
                 return value
             if match[1] == "URI":
-                value = member(value, "HLS" if tag in PLAYLIST_ATTRIBUTES else None)
+                value = member(value, "HLS" if tag in PLAYLIST_ATTRIBUTES else None,
+                               variant=is_audio_rendition(tag, attributes))
             prefix, _, _ = match[0].partition('"')
             return f'{prefix}"{value}"'
 
@@ -230,7 +255,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         responded = False
         self.close_connection = True
         try:
-            cached = self.server.manifests.get(url) if kind == "HLS" else None
+            cached = self.server.cached_playlist(url) if kind == "HLS" else None
             if cached is not None:
                 final, body = cached
                 with BytesIO(body) as playlist:
@@ -335,8 +360,21 @@ def run_downloader(args):
             raise
 
 
+@lru_cache
+def hls_probe_options(ffprobe):
+    help_text = subprocess.run([ffprobe, "-hide_banner", "-h", "demuxer=hls"], stdin=subprocess.DEVNULL,
+                               capture_output=True).stdout
+    options = ["-f", "hls", "-allowed_extensions", "ALL"]
+    # Newer HLS demuxers check both the suffix and its match with the actual
+    # format. The relay already restricts requests to registered HTTP URLs.
+    for option, value in (("-allowed_segment_extensions", "ALL"), ("-extension_picky", "0")):
+        if option.encode() in help_text.split():
+            options.extend((option, value))
+    return options
+
+
 def stream_metadata(ffprobe, url, kind):
-    demuxer = ["-f", "mov"] if kind == "MP4" else ["-f", "hls", "-allowed_extensions", "ALL"]
+    demuxer = ["-f", "mov"] if kind == "MP4" else hls_probe_options(ffprobe)
     probe = subprocess.run([ffprobe, "-v", "error", "-rw_timeout", str(REQUEST_TIMEOUT * 1_000_000),
                             "-protocol_whitelist", "http,tcp,crypto", *demuxer, "-show_streams", "-show_format",
                             "-of", "json", url], stdin=subprocess.DEVNULL, capture_output=True)
@@ -350,8 +388,14 @@ def stream_metadata(ffprobe, url, kind):
     audio = next((s for s in info["streams"] if s["codec_type"] == "audio"), {})
     metadata = {"width": video.get("width"), "height": video.get("height"), "vcodec": video.get("codec_name"),
                 "acodec": audio.get("codec_name", "none"), "audio_channels": audio.get("channels")}
-    if rate := info["format"].get("bit_rate"):
-        metadata["tbr"] = int(rate) / 1000
+    if kind == "MP4":
+        if rate := info["format"].get("bit_rate"):
+            metadata["tbr"] = int(rate) / 1000
+    else:
+        # For HLS, format.bit_rate can measure the playlist text alone.
+        rates = [stream.get("bit_rate") for stream in (video, audio) if stream]
+        if all(rate and str(rate).isdecimal() and int(rate) > 0 for rate in rates):
+            metadata["tbr"] = sum(map(int, rates)) / 1000
     fps = video.get("avg_frame_rate", "").split("/")
     if len(fps) == 2 and int(fps[1]):
         metadata["fps"] = int(fps[0]) / int(fps[1])

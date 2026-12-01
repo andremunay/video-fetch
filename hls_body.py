@@ -51,7 +51,11 @@ def manifest_body(response, *, prefix=b"", limit=MAX_MANIFEST_BYTES):
                         while block := wire.read(BLOCK):
                             while block:
                                 write_block(decoded, decoder.decompress(block, BLOCK), limit)
+                                if decoder.unused_data:
+                                    raise ValueError("The deflate playlist contains trailing data.")
                                 block = decoder.unconsumed_tail
+                        while block := decoder.decompress(b"", BLOCK):
+                            write_block(decoded, block, limit)
                         if not decoder.eof or decoder.unused_data:
                             raise ValueError("The deflate playlist is incomplete or malformed.")
                         break
