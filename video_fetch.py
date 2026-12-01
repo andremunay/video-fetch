@@ -1,8 +1,8 @@
-"""Save the original page and discover static or browser-requested video URLs."""
+"""Save the original page, discover its video and download the selected title."""
 
 import codecs
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from email.message import Message
 import gzip
@@ -18,14 +18,16 @@ from tempfile import mkdtemp
 from threading import Thread
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 import zlib
+
+from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy, meta_referrer_policy
+from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
 
 
 REQUEST_TIMEOUT = 10
 RETRIEVAL_TIMEOUT = 30
-SNIFF_BYTES = 8192
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 GENERIC_TYPES = {"", "application/octet-stream", "binary/octet-stream", "text/plain"}
 MEDIA_TYPES = {
@@ -51,6 +53,9 @@ class Candidate:
     url: str
     kind: str
     label: str = ""
+    playback: Playback | None = field(default=None, compare=False, repr=False)
+    players: tuple = field(default=(), compare=False, repr=False)
+    alternatives: tuple = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,7 @@ class FetchedPage:
     url: str
     headers: Message
     body: bytes
+    playback: Playback | None = None
 
 
 def http_url(value: str) -> str:
@@ -109,8 +115,9 @@ class HTTPRedirects(HTTPRedirectHandler):
 
 
 def fetch(url: str) -> Candidate | FetchedPage:
-    request = Request(url, headers={"Accept-Encoding": "gzip, deflate", "User-Agent": "Video Fetch/1"})
-    with build_opener(HTTPRedirects()).open(request, timeout=REQUEST_TIMEOUT) as response:
+    playback = Playback()
+    request = Request(url, headers={"Accept-Encoding": "gzip, deflate", "User-Agent": USER_AGENT})
+    with build_opener(HTTPRedirects(), HTTPCookieProcessor(playback.cookies)).open(request, timeout=REQUEST_TIMEOUT) as response:
         final_url = response.url
         # An explicit HTML response takes precedence over a media-looking URL.
         mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
@@ -122,13 +129,24 @@ def fetch(url: str) -> Candidate | FetchedPage:
             decoded = decode_content(prefix, encoding, prefix_only=True)
             kind = sniff_media(decoded, final_url)
         if kind:
-            return Candidate(final_url, kind)
+            if kind == "HLS":
+                try:
+                    with manifest_body(response, prefix=prefix) as playlist:
+                        body = playlist.read()
+                    if sniff_media(body[:SNIFF_BYTES], "") != "HLS":
+                        raise ValueError("The response did not contain an HLS playlist.")
+                    final_url = resource_url(final_url)
+                    playback.manifests[final_url] = (final_url, body)
+                except ManifestTooLarge:
+                    pass  # Stream the selected playlist through the relay after discovery.
+            return Candidate(final_url, kind, playback=playback)
         if mime not in HTML_TYPES and mime not in GENERIC_TYPES:
             raise ValueError(f"Unsupported response type: {mime}.")
         body = prefix + response.read()
         if response.status == 206:
             raise ValueError("The server returned only part of the page.")
-        return FetchedPage(final_url, response.headers, body)
+        playback.page = final_url
+        return FetchedPage(final_url, response.headers, body, playback)
 
 
 def fetch_with_deadline(url: str) -> Candidate | FetchedPage:
@@ -215,13 +233,27 @@ def downloads_folder() -> Path:
             ole.CoUninitialize()
 
 
-def save_dump(body: bytes) -> Path:
+def create_run_folder() -> Path:
     output = downloads_folder() / "Video Fetch"
     output.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_")
-    dump = Path(mkdtemp(prefix=stamp, dir=output)) / "page.dump"
+    return Path(mkdtemp(prefix=stamp, dir=output))
+
+
+def save_dump(body: bytes) -> Path:
+    dump = create_run_folder() / "page.dump"
     dump.write_bytes(body)
     return dump
+
+
+@dataclass(eq=False)
+class ScriptContainer:
+    opener: str
+    key: str
+    owner: "ScriptContainer | None"
+    playlist_item: bool
+    source_array: bool
+    fields: dict = field(default_factory=dict)
 
 
 def script_sources(script: str):
@@ -235,25 +267,31 @@ def script_sources(script: str):
 
     # Keep quoted strings intact so comment delimiters inside URLs are literal.
     tokens = [match for match in SCRIPT_TOKEN.finditer(script) if not match[0].startswith(("//", "/*"))]
-    records = []
-    source_arrays = []
+    # A source list describes alternatives for its owning object. Each object
+    # directly inside a playlist starts a new title, even on one video element.
+    stack = []
+    found = []
     for index, match in enumerate(tokens):
         token = match[0]
-        if token == "{":
-            records.append({})
-        elif token == "[":
-            if index >= 2 and tokens[index - 1][0] == ":":
-                key = tokens[index - 2][0].strip("\"'")
-                source_arrays.append(key in {"sources", "src", "file", "url"})
-            else:
-                source_arrays.append(not source_arrays or source_arrays[-1])
-        elif token == "]" and source_arrays:
-            source_arrays.pop()
-        elif token == "}" and records:
-            record = records.pop()
+        parent = stack[-1] if stack else None
+        if token in {"{", "["}:
+            key = tokens[index - 2][0].strip("\"'") if index >= 2 and tokens[index - 1][0] == ":" else ""
+            playlist_item = bool(token == "{" and parent and parent.opener == "[" and parent.key == "playlist")
+            owner = parent
+            if parent and not parent.playlist_item:
+                owner = parent.owner
+            source_array = parent.source_array if parent else True
+            if token == "[" and key:
+                source_array = key in {"sources", "src", "file", "url"}
+                if source_array and owner is None:
+                    owner = parent
+            stack.append(ScriptContainer(token, key, None if playlist_item else owner, playlist_item, source_array))
+        elif token in {"}", "]"} and parent and (parent.opener, token) in {("{", "}"), ("[", "]")}:
+            stack.pop()
+            record = parent.fields
             for key in ("src", "file", "url"):
                 if key in record:
-                    yield record[key], record.get("type", "")
+                    found.append((record[key], record.get("type", ""), parent.owner or parent))
         elif index >= 2 and match["quote"]:
             if token[0] == "`" and "${" in token:
                 continue
@@ -264,24 +302,26 @@ def script_sources(script: str):
             value = SCRIPT_ESCAPE.sub(decode_escape, token[1:-1])
             if value.strip().lower() in {".mp4", ".m3u8"}:
                 continue
-            if operator == ":" and records and following in {",", "}"}:
+            if operator == ":" and parent and parent.opener == "{" and following in {",", "}"}:
                 key = name.strip("\"'")
-                if key in {"src", "file", "url", "type"}:
-                    records[-1][key] = value
+                if key in {"src", "file", "url", "type", "title"}:
+                    parent.fields[key] = value
             elif operator == "=" and (name.isidentifier() or name == "]"):
                 if following in {"", ";", ",", "}", ")"} or (
                     following.isidentifier() and re.search(r"[\r\n]", script[match.end():next_match.start()])
                 ):
-                    yield value, ""
-            elif source_arrays and source_arrays[-1] and operator in {"[", ","} and following in {",", "]"}:
-                yield value, ""
+                    found.append((value, "", None))
+            elif (parent and parent.opener == "[" and parent.source_array
+                  and operator in {"[", ","} and following in {",", "]"}):
+                found.append((value, "", parent.owner))
             elif operator == "(" and name in {"loadSource", "setSrc", "src"} and following == ")":
-                yield value, ""
+                found.append((value, "", None))
             elif operator == "," and following == ")" and index >= 5:
                 call = [part[0] for part in tokens[index - 5:index - 2]]
                 attribute = tokens[index - 2]
                 if call == [".", "setAttribute", "("] and attribute["quote"] and name[1:-1].lower() == "src":
-                    yield value, ""
+                    found.append((value, "", None))
+    return found
 
 
 def json_ld_sources(script: str):
@@ -315,23 +355,39 @@ class MediaMarkup(HTMLParser):
         self.anchor = None
         self.anchor_text = []
         self.video_label = ""
+        self.player = None
+        self.players = []
         self.script_type = None
+        self.source_policies = {}
+        self.anchor_policy = ""
+        self.document_policy = ""
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
         label = attributes.get("aria-label") or attributes.get("title") or ""
+        policy = (attributes.get("referrerpolicy") or "").strip().lower()
+        if tag in {"a", "link"} and "noreferrer" in (attributes.get("rel") or "").lower().split():
+            policy = "no-referrer"
         if tag == "base" and "href" in attributes:
             self.bases.append(attributes["href"] or "")
         if tag == "a":
             self.finish_anchor()
             self.anchor = (attributes.get("href"), attributes.get("type") or "", label)
+            self.anchor_policy = policy
         if tag == "video":
             self.video_label = label
+            self.player = []
+            self.players.append((label, self.player))
         if tag in {"video", "source", "iframe", "embed"}:
             if tag == "source" and not label:
                 label = self.video_label
+            if tag in {"video", "source"} and self.player is not None:
+                self.player.append(len(self.sources))
+            if tag == "iframe":
+                self.source_policies[len(self.sources)] = policy
             self.sources.append((attributes.get("src"), attributes.get("type") or "", label))
         if tag == "link":
+            self.source_policies[len(self.sources)] = policy
             self.sources.append((attributes.get("href"), attributes.get("type") or "", label))
         if tag == "meta":
             self.read_meta(attributes)
@@ -339,10 +395,13 @@ class MediaMarkup(HTMLParser):
             self.script_type = (attributes.get("type") or "").partition(";")[0].strip().lower()
         for name in ("data-setup", "data-config"):
             if attributes.get(name):
-                self.add_script_urls(attributes[name], label)
+                self.add_script_urls(attributes[name], label, player=self.player if tag == "video" else None)
 
     def read_meta(self, attributes):
         content = attributes.get("content") or ""
+        if (attributes.get("name") or "").lower() == "referrer":
+            if policy := meta_referrer_policy(content):
+                self.document_policy = policy
         key = (attributes.get("property") or attributes.get("name") or "").lower()
         if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}:
             self.sources.append((content, "", ""))
@@ -369,17 +428,30 @@ class MediaMarkup(HTMLParser):
             self.script_type = None
         if tag == "video":
             self.video_label = ""
+            self.player = None
 
     def finish_anchor(self):
         if self.anchor:
             url, mime, label = self.anchor
+            if self.anchor_policy in REFERRER_POLICIES:
+                self.source_policies[len(self.sources)] = self.anchor_policy
             self.sources.append((url, mime, label or "".join(self.anchor_text)))
             self.anchor = None
             self.anchor_text.clear()
 
-    def add_script_urls(self, script, label):
-        for url, mime in script_sources(script):
-            self.sources.append((url, mime, label))
+    def add_script_urls(self, script, label, player=None):
+        entries = {}
+        for url, mime, entry in script_sources(script):
+            title = (entry.fields.get("title") if entry else "") or label
+            group = player
+            if entry is not None and (player is None or entry.playlist_item):
+                if entry not in entries:
+                    entries[entry] = []
+                    self.players.append((title, entries[entry]))
+                group = entries[entry]
+            if group is not None:
+                group.append(len(self.sources))
+            self.sources.append((url, mime, title))
 
 
 def decode_html(body: bytes, charset: str | None) -> str:
@@ -451,11 +523,14 @@ def display_label(label: str) -> str:
     return "".join(character for character in " ".join(label.split()) if character.isprintable())
 
 
-def discover(html: str, final_url: str, *, document_base: str | None = None) -> list[Candidate]:
+def discover(html: str, final_url: str, *, document_base: str | None = None, playback=None,
+             apply_meta_policy: bool = True) -> list[Candidate]:
     markup = MediaMarkup()
     markup.feed(html)
     markup.close()
     markup.finish_anchor()
+    if playback and apply_meta_policy and markup.document_policy:
+        playback = replace(playback, referrer_policy=markup.document_policy)
     base_url = final_url
     for reference in markup.bases:
         base = resolve_url(final_url, reference)
@@ -464,19 +539,96 @@ def discover(html: str, final_url: str, *, document_base: str | None = None) -> 
             break
 
     candidates = {}
-    for reference, mime, label in markup.sources:
+    urls = {}
+    for index, (reference, mime, label) in enumerate(markup.sources):
         if not reference or not (url := resolve_url(document_base or base_url, reference)):
             continue
         if kind := media_kind(url, mime):
             url = resource_url(url)
+            urls[index] = url
             previous = candidates.get(url)
             label = display_label(label)
             if previous is None or (not previous.label and label):
-                candidates[url] = Candidate(url, kind, label)
+                context = playback
+                if playback and markup.source_policies.get(index) in REFERRER_POLICIES:
+                    context = replace(playback, referrer_policy=markup.source_policies[index])
+                candidates[url] = Candidate(url, kind, label, playback=context)
+    for label, player in markup.players:
+        group = tuple(dict.fromkeys(urls[index] for index in player if index in urls))
+        if group:
+            first = candidates[group[0]]
+            candidates[group[0]] = replace(first, players=(*first.players, (display_label(label), group)))
     return list(candidates.values())
 
 
+def discover_page(url, result):
+    from download_video import group_static_candidates
+
+    try:
+        body = decode_content(result.body, ",".join(result.headers.get_all("Content-Encoding", [])))
+    except (OSError, EOFError, ValueError, zlib.error) as error:
+        print(f"HTTP content decoding failed: {error}")
+        return None
+    try:
+        dump = save_dump(body)
+    except OSError as error:
+        print(f"Could not save page.dump: {error}")
+        return None
+
+    print(f"Saved HTML: {dump}", flush=True)
+    try:
+        html = decode_html(body, result.headers.get_content_charset())
+        playback = result.playback or Playback()
+        policy = header_referrer_policy(",".join(result.headers.get_all("Referrer-Policy", [])))
+        playback = replace(playback, page=result.url, referrer_policy=policy or playback.referrer_policy)
+        candidates = discover(html, result.url, playback=playback)
+    except (AssertionError, ValueError) as error:
+        print(f"Static discovery failed while reading the page: {display_label(str(error))}")
+        return None
+    if candidates:
+        candidates = group_static_candidates(candidates, playback)
+        print("Static candidates:")
+    else:
+        from browser_discovery import BrowserDiscoveryError, discover_browser
+
+        print("Static discovery found no HLS or MP4 sources. Checking the player in Chromium...", flush=True)
+        rendered = dump.with_name("rendered.dump")
+        try:
+            candidates = discover_browser(url, rendered)
+        except (BrowserDiscoveryError, OSError) as error:
+            print(f"Browser discovery failed: {error}")
+            print(f"Original HTML: {dump}")
+            return None
+        print("Browser candidates:")
+    return candidates, dump.parent
+
+
+def select_candidate(candidates):
+    numbered = len(candidates) > 1
+    for index, candidate in enumerate(candidates, 1):
+        filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
+        label = candidate.label or display_label(filename) or "Media source"
+        number = f"{index}. " if numbered else ""
+        print(f"  {number}[{candidate.kind}] {label}: {candidate.url}")
+    if not numbered:
+        return candidates[0] if candidates else None
+    while True:
+        try:
+            choice = input(f"Choose a title (1-{len(candidates)}, or Q to cancel): ").strip().lower()
+        except EOFError:
+            return None
+        if choice == "q":
+            return None
+        if choice.isascii() and choice.isdecimal() and len(choice) <= len(str(len(candidates))):
+            index = int(choice) - 1
+            if 0 <= index < len(candidates):
+                return candidates[index]
+        print("Enter one of the listed numbers, or Q to cancel.")
+
+
 def main() -> int:
+    from download_video import DownloadError, download
+
     print("Video Fetch")
     try:
         url = http_url(input("Paste a video page or direct media URL and press Enter: ").strip())
@@ -501,44 +653,36 @@ def main() -> int:
     print(f"Final URL: {result.url}")
     if isinstance(result, Candidate):
         print(f"Direct media ({result.kind}): {result.url}")
-        return 0
-
-    try:
-        body = decode_content(result.body, ",".join(result.headers.get_all("Content-Encoding", [])))
-    except (OSError, EOFError, ValueError, zlib.error) as error:
-        print(f"HTTP content decoding failed: {error}")
-        return 1
-    try:
-        dump = save_dump(body)
-    except OSError as error:
-        print(f"Could not save page.dump: {error}")
-        return 1
-
-    print(f"Saved HTML: {dump}", flush=True)
-    try:
-        html = decode_html(body, result.headers.get_content_charset())
-        candidates = discover(html, result.url)
-    except (AssertionError, ValueError) as error:
-        print(f"Static discovery failed while reading the page: {display_label(str(error))}")
-        return 1
-    if candidates:
-        print("Static candidates:")
-    else:
-        from browser_discovery import BrowserDiscoveryError, discover_browser
-
-        print("Static discovery found no HLS or MP4 sources. Checking the player in Chromium...", flush=True)
-        rendered = dump.with_name("rendered.dump")
+        selected = result
         try:
-            candidates = discover_browser(url, rendered)
-        except (BrowserDiscoveryError, OSError) as error:
-            print(f"Browser discovery failed: {error}")
-            print(f"Original HTML: {dump}")
+            folder = create_run_folder()
+        except OSError as error:
+            print(f"Could not create the download folder: {error}")
             return 1
-        print("Browser candidates:")
-    for candidate in candidates:
-        filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
-        label = candidate.label or display_label(filename) or "Media source"
-        print(f"  [{candidate.kind}] {label}: {candidate.url}")
+    else:
+        discovery = discover_page(url, result)
+        if discovery is None:
+            return 1
+        candidates, folder = discovery
+        if not candidates:
+            print(f"No downloadable title found. Run folder: {folder}")
+            return 1
+        selected = select_candidate(candidates)
+        if selected is None:
+            print(f"Download cancelled. Run folder: {folder}")
+            return 1
+
+    print(f"Downloading from {selected.url}", flush=True)
+    try:
+        formats, video = download(selected, folder)
+    except KeyboardInterrupt:
+        print(f"\nDownload interrupted. Run incomplete. Run folder: {folder}", flush=True)
+        return 1
+    except (DownloadError, OSError) as error:
+        print(f"Download failed: {error}\nRun incomplete. Run folder: {folder}")
+        return 1
+    print(f"Selected formats: {display_label(formats)}")
+    print(f"Saved video: {video}")
     return 0
 
 

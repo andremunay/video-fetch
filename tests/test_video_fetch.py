@@ -4,6 +4,7 @@ from hashlib import sha256
 from http.server import ThreadingHTTPServer
 from io import BytesIO, StringIO
 from pathlib import Path
+import re
 import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -38,12 +39,18 @@ class LauncherProgramTests(unittest.TestCase):
     def run_program(self, url):
         capture = StringIO()
         with (
-            patch("builtins.input", return_value=url),
+            patch("builtins.input", side_effect=(url, "1")),
             patch.object(video_fetch, "downloads_folder", return_value=self.downloads),
+            patch("download_video.group_static_candidates", side_effect=lambda candidates, playback: candidates),
+            patch("download_video.download", return_value=("test", self.downloads / "video.mp4")),
             contextlib.redirect_stdout(capture),
         ):
             status = video_fetch.main()
         return status, capture.getvalue()
+
+    def listed_sources(self, output):
+        return [re.sub(r"^\d+\. ", "", line.strip()) for line in output.splitlines()
+                if re.match(r"^  (?:\d+\. )?\[", line)]
 
     def read_dump_path(self, output):
         path = Path(next(line.removeprefix("Saved HTML: ") for line in output.splitlines() if line.startswith("Saved HTML: ")))
@@ -59,7 +66,7 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertEqual(first_dump.read_bytes(), BASED_HTML)
         self.assertIn(f"Final URL: {self.origin}/pages/watch/index.html", output)
         self.assertEqual(
-            [line.strip() for line in output.splitlines() if line.startswith("  [")],
+            self.listed_sources(output),
             [
                 f"[HLS] Fixture adaptive playlist: {self.origin}/pages/media/streams/master.m3u8?token=a%2Fb&v=1",
                 f"[MP4] Café clip: {self.origin}/pages/media/clip.mp4?download=1&mode=inline",
@@ -124,7 +131,9 @@ class LauncherProgramTests(unittest.TestCase):
                 status, output = self.run_program(self.origin + path)
                 self.assertEqual(status, 0)
                 self.assertIn(f"Direct media ({kind}): {self.origin}{path}", output)
-                self.assertEqual(list(self.downloads.iterdir()), [])
+                run, = (self.downloads / "Video Fetch").iterdir()
+                self.assertEqual(list(run.iterdir()), [])
+                run.rmdir()
 
     def test_generic_html_at_media_url_preserves_full_decoded_body(self):
         for path in ("/generic.mp4", "/compressed.mp4"):
@@ -158,7 +167,7 @@ class LauncherProgramTests(unittest.TestCase):
         status, output = self.run_program(self.origin + "/configured")
         self.assertEqual(status, 0)
         self.assertEqual(
-            [line.strip() for line in output.splitlines() if line.startswith("  [")],
+            self.listed_sources(output),
             [
                 f"[HLS] Configured: {self.origin}/manifest?id=12",
                 f"[MP4] Configured: {self.origin}/asset?id=4",
@@ -178,7 +187,7 @@ class LauncherProgramTests(unittest.TestCase):
         status, output = self.run_program(self.origin + "/structured")
         self.assertEqual(status, 0)
         self.assertEqual(
-            [line.strip() for line in output.splitlines() if line.startswith("  [")],
+            self.listed_sources(output),
             [f"[MP4] film.mp4: {self.origin}/catalog/film.mp4", f"[HLS] playlist: {self.origin}/playlist?id=2"],
         )
 
@@ -232,8 +241,9 @@ class LauncherProgramTests(unittest.TestCase):
             self.assertEqual(dump.read_bytes(), BASED_HTML)
             return []
 
-        def discovery_failure(html, final_url):
+        def discovery_failure(html, final_url, *, playback):
             discover_after_save(html, final_url)
+            self.assertEqual(playback.page, final_url)
             raise AssertionError("unknown status keyword in marked section")
 
         with patch.object(video_fetch, "discover", side_effect=discovery_failure):
