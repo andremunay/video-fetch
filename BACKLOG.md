@@ -43,3 +43,27 @@ Step 3 review at `7a763b4`, `video_fetch.py:377`. A cross-origin video marked cr
 ## VF-009 · P2 · Detect media corruption after the first frame
 
 Step 3 review at `7a763b4`, `download_video.py:519`. A fragmented MP4 shortened from 43,291 to 21,645 bytes passed the first-frame check and failed decoding later. Verify the launcher reports an incomplete run when the server advertises the shortened object's actual length and the media contains a later decoding error.
+
+## VF-010 · P2 · Report eligible-source transfer failures after filtering a player alternative
+
+Step 5 follow-up review at `3f5a26c580c4cb137a5569e75c69edbe608458ef`, `video_fetch.py:789`. After an ad redirect rejects one player alternative, a later download or FFmpeg verification error from an eligible source reopens title selection. The reviewer simulated a verification failure and observed that the launcher hid the error and accepted a different title. A truncated transfer could also leave a partial file available for reuse across titles. Cross-title byte reuse has not been verified.
+
+Restrict reselection to a failure caused by filtering the selected source. Verify that an eligible source failing verification reports its error and ends the run without a second chooser. Exercise a truncated transfer and check that its partial file cannot be resumed for another title. Retain the existing recovery for an actual ad redirect.
+
+## VF-011 · P2 · Recover original HTML sources on an unfiltered retry
+
+Step 5 follow-up review at `789fe61`, `video_fetch.py:653`. The original HTML linked Archive footage at `/ad.mp4`. The player removed the link on startup, so retrying with Chromium found no media even though unfiltered static discovery identified the title.
+
+On explicit retry, combine candidates from the saved original HTML with fresh browser results. Verify that the removed link can be selected and that duplicate sources still group under the same title.
+
+## VF-012 · P2 · Offer recovery when Play imports a blocked module
+
+Step 5 follow-up review at `789fe61`, `browser_discovery.py:1564`. A Play handler awaited `import('/preroll/bootstrap.js')`. Filtering blocked the module, but the player reported no interruption and Trailer became the sole candidate. Unfiltered Chromium discovered Feature.
+
+Associate the blocked module load with its unresolved Play action. Verify the user can retry before Trailer downloads, and that the unfiltered retry reveals Feature.
+
+## VF-013 · P2 · Recognize successful native playback before offering recovery
+
+Step 5 follow-up review at `789fe61`, `browser_discovery.py:1562`. A Play button started its associated native video while an incidental `/ads/ping` request was blocked. The fixture received `/film.mp4` and the video's playing callback, yet the launcher required input to continue with Film.
+
+Account for successful playback of the associated video when evaluating the Play interruption. Verify Film downloads automatically after the playing event and that an actually stalled player still offers recovery.
