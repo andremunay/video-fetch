@@ -65,6 +65,15 @@ def likely_ad_url(url):
 class AdFilter:
     def __init__(self):
         self.matched = False
+        self.browser_attempted = False
+        self.interrupted_play = False
+        self.rejected = set()
+
+    def reject_root(self, url, playback):
+        self.rejected.add((resource_url(url), playback.page, playback.referrer_policy))
+
+    def rejected_root(self, url, playback):
+        return playback is not None and (resource_url(url), playback.page, playback.referrer_policy) in self.rejected
 
     def __call__(self, url):
         if likely_ad_url(url):
@@ -81,6 +90,7 @@ class Candidate:
     playback: Playback | None = field(default=None, compare=False, repr=False)
     players: tuple = field(default=(), compare=False, repr=False)
     alternatives: tuple = field(default=(), repr=False)
+    ad_filter: AdFilter | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -577,16 +587,16 @@ def discover(html: str, final_url: str, *, document_base: str | None = None, pla
             continue
         if kind := media_kind(url, mime):
             url = resource_url(url)
-            if ad_filter is not None and ad_filter(url):
+            context = playback
+            if playback and markup.source_policies.get(index) in REFERRER_POLICIES:
+                context = replace(playback, referrer_policy=markup.source_policies[index])
+            if ad_filter is not None and (ad_filter(url) or ad_filter.rejected_root(url, context)):
                 continue
             urls[index] = url
             previous = candidates.get(url)
             label = display_label(label)
             if previous is None or (not previous.label and label):
-                context = playback
-                if playback and markup.source_policies.get(index) in REFERRER_POLICIES:
-                    context = replace(playback, referrer_policy=markup.source_policies[index])
-                candidates[url] = Candidate(url, kind, label, playback=context)
+                candidates[url] = Candidate(url, kind, label, playback=context, ad_filter=ad_filter)
     for label, player in markup.players:
         group = tuple(dict.fromkeys(urls[index] for index in player if index in urls))
         if group:
@@ -595,15 +605,56 @@ def discover(html: str, final_url: str, *, document_base: str | None = None, pla
     return list(candidates.values())
 
 
-def prompt_retry_unfiltered():
+def prompt_retry_unfiltered(allow_continue=False):
+    choices = {"r": True, "q": False}
+    prompt = "Retry without filtering (R), or cancel (Q): "
+    if allow_continue:
+        choices["c"] = "continue"
+        prompt = "Retry without filtering (R), continue with the available titles (C), or cancel (Q): "
     while True:
         try:
-            choice = input("Retry without filtering (R), or cancel (Q): ").strip().lower()
+            choice = input(prompt).strip().lower()
         except EOFError:
             return False
-        if choice in {"r", "q"}:
-            return choice == "r"
-        print("Enter R to retry or Q to cancel.")
+        if choice in choices:
+            return choices[choice]
+        print(prompt.rstrip(": "))
+
+
+def browser_candidates(url, dump, ad_filter, retry_unfiltered):
+    from browser_discovery import BrowserDiscoveryError, NoBrowserMedia, discover_browser
+
+    candidates = []
+    try:
+        if not ad_filter.browser_attempted:
+            ad_filter.browser_attempted = True
+            try:
+                candidates = discover_browser(url, dump.with_name("rendered.dump"), ad_filter=ad_filter)
+            except NoBrowserMedia as error:
+                if not ad_filter.matched:
+                    raise
+                report("note", str(error))
+            else:
+                if not ad_filter.interrupted_play:
+                    return candidates
+        if candidates:
+            report("retry", "A Play request was filtered. Retry without filtering or continue with the available titles.",
+                   allow_continue=True)
+            decision = retry_unfiltered(allow_continue=True)
+            if decision == "continue":
+                return candidates
+        else:
+            report("retry", "No video was found after filtering likely ads. Retrying will allow those requests.")
+            decision = retry_unfiltered()
+        if not decision:
+            report("cancelled", f"Download cancelled. Original HTML: {dump}")
+            return None
+        report("stage", "Checking the player in Chromium with filtering disabled...", stage="Browser discovery")
+        return discover_browser(url, dump.with_name("rendered-retry.dump"))
+    except (BrowserDiscoveryError, OSError) as error:
+        report("error", f"Browser discovery failed: {error}")
+        report("note", f"Original HTML: {dump}")
+        return None
 
 
 def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
@@ -639,28 +690,11 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
             report("note", "Filtered likely ads from the static sources")
         report("note", "Static candidates:")
     else:
-        from browser_discovery import BrowserDiscoveryError, NoBrowserMedia, discover_browser
-
-        reason = "only likely ads" if ad_filter.matched else "no HLS or MP4 sources"
+        reason = "no eligible sources after filtering likely ads" if ad_filter.matched else "no HLS or MP4 sources"
         report("stage", f"Static discovery found {reason}. Checking the player in Chromium...",
                stage="Browser discovery")
-        rendered = dump.with_name("rendered.dump")
-        try:
-            try:
-                candidates = discover_browser(url, rendered, ad_filter=ad_filter)
-            except NoBrowserMedia as error:
-                if not ad_filter.matched:
-                    raise
-                report("note", str(error))
-                report("retry", "No video was found after filtering likely ads. Retrying will allow those requests.")
-                if not retry_unfiltered():
-                    report("cancelled", f"Download cancelled. Original HTML: {dump}")
-                    return None
-                report("stage", "Checking the player in Chromium with filtering disabled...", stage="Browser discovery")
-                candidates = discover_browser(url, dump.with_name("rendered-retry.dump"))
-        except (BrowserDiscoveryError, OSError) as error:
-            report("error", f"Browser discovery failed: {error}")
-            report("note", f"Original HTML: {dump}")
+        candidates = browser_candidates(url, dump, ad_filter, retry_unfiltered)
+        if candidates is None:
             return None
         report("note", "Browser candidates:")
     return candidates, dump.parent
@@ -671,8 +705,8 @@ def candidate_label(candidate):
     return candidate.label or display_label(filename) or "Media source"
 
 
-def select_candidate(candidates):
-    numbered = len(candidates) > 1
+def select_candidate(candidates, *, confirm_single=False):
+    numbered = confirm_single or len(candidates) > 1
     for index, candidate in enumerate(candidates, 1):
         label = candidate_label(candidate)
         number = f"{index}. " if numbered else ""
@@ -730,29 +764,47 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
         if discovery is None:
             return 1
         candidates, folder = discovery
+    confirm_single = False
+    while True:
+        if not isinstance(result, Candidate):
+            if not candidates:
+                report("error", f"No downloadable title found. Run folder: {folder}")
+                return 1
+            report("stage", f"Stream found ({len(candidates)} title{'s' if len(candidates) != 1 else ''})",
+                   stage="Title selection")
+            selected = choose(candidates, confirm_single=True) if confirm_single else choose(candidates)
+            if selected is None:
+                report("cancelled", f"Download cancelled. Run folder: {folder}")
+                return 1
+            selection = "Automatically selected" if len(candidates) == 1 and not confirm_single else "Selected title"
+            report("note", f"{selection}: {candidate_label(selected)}")
+        report("stage", f"Downloading from {selected.url}", stage="Preparing download")
+        try:
+            formats, video = download(selected, folder)
+            break
+        except KeyboardInterrupt:
+            report("cancelled", f"\nDownload interrupted. Run incomplete. Run folder: {folder}")
+            return 1
+        except (DownloadError, OSError) as error:
+            ad_filter = selected.ad_filter
+            if not ad_filter or not any(ad_filter.rejected_root(option.url, option.playback)
+                                        for option in (selected, *selected.alternatives)):
+                report("error", f"Download failed: {error}\nRun incomplete. Run folder: {folder}")
+                return 1
+        report("note", "The selected source redirected to a likely ad.")
+        remaining = []
+        for title in candidates:
+            options = [option for option in (title, *title.alternatives)
+                       if not ad_filter.rejected_root(option.url, option.playback)]
+            if options:
+                remaining.append(replace(options[0], label=title.label, alternatives=tuple(options[1:])))
+        confirm_single = len(candidates) > 1 or confirm_single
+        candidates = remaining
         if not candidates:
-            report("error", f"No downloadable title found. Run folder: {folder}")
-            return 1
-        report("stage", f"Stream found ({len(candidates)} title{'s' if len(candidates) != 1 else ''})",
-               stage="Title selection")
-        selected = choose(candidates)
-        if selected is None:
-            report("cancelled", f"Download cancelled. Run folder: {folder}")
-            return 1
-
-        if len(candidates) == 1:
-            report("note", f"Automatically selected: {candidate_label(selected)}")
-        else:
-            report("note", f"Selected title: {candidate_label(selected)}")
-    report("stage", f"Downloading from {selected.url}", stage="Preparing download")
-    try:
-        formats, video = download(selected, folder)
-    except KeyboardInterrupt:
-        report("cancelled", f"\nDownload interrupted. Run incomplete. Run folder: {folder}")
-        return 1
-    except (DownloadError, OSError) as error:
-        report("error", f"Download failed: {error}\nRun incomplete. Run folder: {folder}")
-        return 1
+            report("stage", "Checking the player for another source...", stage="Browser discovery")
+            candidates = browser_candidates(url, folder / "page.dump", ad_filter, retry_unfiltered)
+            if candidates is None:
+                return 1
     report("success", f"Selected formats: {display_label(formats)}\nSaved video: {video}", path=str(video))
     return 0
 

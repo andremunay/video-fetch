@@ -161,6 +161,14 @@ All 164 tests passed on Windows with Python 3.14.6 in 751.090 seconds. The nine 
 
 **To repeat** Start `py -3 tests/step5_fixture.py` with FFmpeg on PATH, open `Video Fetch.cmd` from Explorer, and paste the printed URLs. The fixture prints the original hashes and logs each request. Use the recovery URL twice to exercise Cancel and Retry without filtering. The CLI accepts `R` to retry or `Q` to cancel. Run `py -3 -m unittest discover -s tests -v` for the regression suite.
 
+**Review remediation verification, December 1, 2026**
+
+- In the Explorer-launched window, `http://127.0.0.1:51277/recover` blocked `/preroll/enable`. Pressing Enter on **Retry without filtering** started one unfiltered attempt. The gate received one GET. Selecting **Main feature** verified format `450` under `2026-12-01_13-13-07_xse3g6n8`. FFprobe found 384×216 H.264 and AAC, 2.187683 s. Both rendered snapshots were present and the original matched the fixture SHA-256 `13e5a320512735e2df91c71bae7810aa0f8686c7e24986676afce2bc207f1d70`.
+- Through the launcher's worker on the same origin, `/watch` auto-selected Main feature and downloaded format `450`. The iframe reported its blocked ad attempt. On `/choice`, selecting Third-party clip requested only `localhost:51277/external.mp4` for media. The live Mux index offered seven titles. The selected adaptive Big Buck Bunny master offered five formats, and yt-dlp selected `1080` at 1920×1080 in a format-only check.
+- At `http://127.0.0.1:62889/watch`, Chromium requested a dynamically inserted native video at `/start.mp4` that redirected to `/ads/actual.mp4`. The server saw only the two page GETs and the entry GET. Declining recovery exited 1 with both dumps and no video file. Six repetitions of the service-worker regression covered both the top-level player and a cross-origin embed. In each, the legitimate worker-provided feature was discovered and neither the sponsored script nor the ad video executed.
+
+- The Windows suite passed all 178 tests in 856.106 seconds, including the 14 new filter and retry regressions.
+
 ## Step 6 - Verify the Windows first-run experience
 
 **Depends on** Steps 4 and 5 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.
