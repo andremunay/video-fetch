@@ -9,9 +9,10 @@ from pathlib import Path
 import re
 import sys
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-from video_fetch import Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url, resolve_url, sniff_media
+from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
+                         resolve_url, resource_url, sniff_media)
 
 
 DISCOVERY_TIMEOUT = 30
@@ -29,15 +30,42 @@ class BrowserDiscoveryError(Exception):
 
 
 class PlaylistVariables:
-    def __init__(self):
+    def __init__(self, url):
         self.values = {}
+        self.query = {}
+        for pair in urlsplit(url).query.split("&"):
+            name, equals, value = pair.partition("=")
+            if equals:
+                # HLS uses URI percent-decoding, so '+' stays literal. For
+                # repeated parameters the first associated value suffices.
+                self.query.setdefault(unquote(name), value)
         # Bound the cumulative cost of substituting repeated values in one manifest.
         self.remaining = MAX_MANIFEST_BYTES
 
     def define(self, attributes):
-        name = attributes.get("NAME")
-        if name and "VALUE" in attributes:
-            self.values[name] = self.expand(attributes["VALUE"])
+        declarations = [attributes[key] for key in ("NAME", "QUERYPARAM", "IMPORT") if key in attributes]
+        if len(declarations) != 1:
+            return False
+        name = declarations[0]
+        if name in self.values or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+            return False
+        if "QUERYPARAM" in attributes:
+            if name not in self.query:
+                return False
+            try:
+                value = unquote(self.query[name], errors="strict")
+            except UnicodeDecodeError:
+                return False
+            if any(char in value for char in '"\r\n'):
+                return False
+        elif "NAME" in attributes:
+            if "VALUE" not in attributes:
+                return False
+            value = self.expand(attributes["VALUE"])
+        else:
+            value = None  # Independent observations have no parent IMPORT context.
+        self.values[name] = value
+        return True
 
     def _replace(self, match):
         value = self.values.get(match[1])
@@ -64,13 +92,19 @@ class ObservedMedia:
         self.redirects = {}
 
     def add(self, candidate):
-        previous = self.sources.get(candidate.url)
+        url = resource_url(candidate.url)
+        previous = self.sources.get(url)
         if previous is None or (candidate.label and not previous.label):
-            self.sources[candidate.url] = candidate
+            self.sources[url] = candidate
 
     def manifest(self, url, body):
+        url = resource_url(url)
         self.add(Candidate(url, "HLS"))
-        variables = PlaylistVariables()
+        variables = PlaylistVariables(url)
+        # A later invalid definition can invalidate earlier member references.
+        members = set()
+        segments = set()
+        master = False
         variant_follows = False
         for line in body.decode("utf-8-sig", errors="replace").splitlines():
             line = line.strip()
@@ -83,7 +117,7 @@ class ObservedMedia:
             else:
                 tag, _, attributes = line.partition(":")
                 if tag in {"#EXT-X-STREAM-INF", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-MEDIA"}:
-                    self.masters.add(url)
+                    master = True
                 if tag == "#EXT-X-STREAM-INF":
                     variant_follows = True
                     continue
@@ -92,23 +126,30 @@ class ObservedMedia:
                     continue
                 quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(attributes) if match[2] is not None}
                 if tag == "#EXT-X-DEFINE":
-                    variables.define(quoted)
+                    if not variables.define(quoted):
+                        return
                     continue
                 relative = quoted.get("URI", "")
                 segment = tag in {"#EXT-X-MAP", "#EXT-X-PART"}
             relative = variables.expand(relative)
             member = resolve_url(url, relative) if relative else None
+            if member:
+                member = resource_url(member)
             if member and member != url:
-                self.members.add(member)
+                members.add(member)
                 if segment:
-                    self.segments.add(member)
-                    self.segments.add(self.redirects.get(member, member))
+                    segments.add(member)
+                    segments.add(self.redirects.get(member, member))
+        if master:
+            self.masters.add(url)
+        self.members.update(members)
+        self.segments.update(segments)
 
     def candidates(self):
         members = {self.redirects.get(url, url) for url in self.members}
         roots = {}
-        for source in self.sources.values():
-            url = self.redirects.get(source.url, source.url)
+        for url, source in self.sources.items():
+            url = self.redirects.get(url, url)
             if url in members:
                 continue
             if url not in roots or (source.label and not roots[url].label):
@@ -120,15 +161,16 @@ async def inspect_response(response, media, probe=None):
     if not response.ok:
         return
     try:
-        url = http_url(response.url)
+        url = resource_url(http_url(response.url))
     except ValueError:
         return
     request = response.request
     segment = url in media.segments
     previous = request.redirected_from
     while previous is not None:
-        media.redirects[previous.url] = url
-        segment |= previous.url in media.segments
+        previous_url = resource_url(previous.url)
+        media.redirects[previous_url] = url
+        segment |= previous_url in media.segments
         previous = previous.redirected_from
     if segment:
         media.segments.add(url)
@@ -189,7 +231,7 @@ def inspect_sample(media, url, sample):
 
 
 async def probe_native_request(browser, request, observer, options):
-    url = http_url(request.url)
+    url = resource_url(http_url(request.url))
     headers = {k: v for k, v in (await request.all_headers()).items() if k not in {
         "host", "connection", "range", "content-length", "transfer-encoding", "if-range",
         "if-modified-since", "if-none-match", "proxy-authorization", "proxy-connection",
@@ -201,7 +243,7 @@ async def probe_native_request(browser, request, observer, options):
     isolated = await browser.new_context(extra_http_headers=headers, service_workers="block")
     try:
         async def allow_probe(route):
-            if route.request.url != url or route.request.method != "GET":
+            if resource_url(route.request.url) != url or route.request.method != "GET":
                 await route.abort()
             elif route.request.is_navigation_request():
                 await route.fulfill(content_type="text/html", body="<title></title>")
@@ -288,7 +330,7 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
         if method == "Network.responseReceived":
             response = event["response"]
             try:
-                url = http_url(response["url"])
+                url = resource_url(http_url(response["url"]))
             except ValueError:
                 return
             mime = response["mimeType"].partition(";")[0].strip().lower()
@@ -330,7 +372,7 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
 
 
 CONTROL_STATE = """(control, [native, masters, nextId]) => {
-    const idle = v => v.paused && !v.ended && !masters.includes(v.currentSrc);
+    const idle = v => v.paused && !v.ended && !masters.includes(v.currentSrc.split('#')[0]);
     let videos = native ? [control] : [];
     if (!native) {
         const target = document.getElementById(control.getAttribute('aria-controls'));
@@ -368,7 +410,7 @@ class PlayControls:
             self.settled_controls.add(control)
             self.settled_players.add(video)
         elif kind == "HLS master":
-            self.automatic_masters.setdefault(frame, set()).add(url)
+            self.automatic_masters.setdefault(frame, set()).add(resource_url(url))
 
     async def state(self, control, native, frame):
         options = [native, list(self.automatic_masters.get(frame, ())), next(self.element_ids)]
@@ -442,7 +484,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     rendered_html = None
 
     def player_body(source, url, token=None, sample=None):
-        url = http_url(url)
+        url = resource_url(http_url(url))
         frame = source["frame"]
         if token is None:
             if url in media.segments:
@@ -463,7 +505,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
 
     async def probe(request):
         async with probe_slots:
-            if request.url not in media.segments:
+            if resource_url(request.url) not in media.segments:
                 return await probe_native_request(browser, request, observer, options)
 
     async def observe(response):
@@ -489,7 +531,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             frame = request.frame
             activation = controls.active_controls.get(frame)
             if request.resource_type in {"fetch", "xhr"}:
-                fetch_owners.setdefault(request.url, {})[frame] = activation
+                fetch_owners.setdefault(resource_url(request.url), {})[frame] = activation
             if activation is not None:
                 request_controls[request] = activation
         if request.resource_type in {"fetch", "xhr", "media"} or urlsplit(request.url).path.lower().endswith(".m3u8"):
@@ -557,13 +599,14 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             if candidates:
                 if candidates != last_candidates:
                     settled_since = monotonic()
-                settled = monotonic() - settled_since
-                awaiting_media = any(deadline > monotonic() for deadline in request_deadlines.values())
+                now = monotonic()
+                awaiting_media = any(deadline > now for deadline in request_deadlines.values())
                 # A preload can finish before its page mounts the feature's Play
                 # control. Allow the same startup grace as a pending media request
-                # until an activation yields media. Unrelated traffic cannot renew it.
-                settle_for = REQUEST_GRACE if awaiting_media or not controls.settled_players else 1
-                if not waiting_for_play and settled >= settle_for:
+                # until an activation yields media. Each in-flight request also
+                # gets its own grace, bounded by the scan's overall timeout.
+                settle_for = 1 if controls.settled_players else REQUEST_GRACE
+                if not waiting_for_play and not awaiting_media and now - settled_since >= settle_for:
                     return
             last_candidates = candidates
             await asyncio.sleep(0.2)

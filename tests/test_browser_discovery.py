@@ -49,14 +49,40 @@ class GroupingTests(unittest.TestCase):
                                           b'#EXT-X-DEFINE:NAME="level",VALUE="other"\n')
         self.assertEqual(media.members, set())
 
-    def test_substitution_stays_bounded_for_repeated_references(self):
+    def test_queryparam_uses_percent_decoded_value_and_preserves_literal_plus(self):
         media = ObservedMedia()
-        url = "https://media.example/master"
+        origin = "https://media.example/"
+        master = origin + "master?level=low%2Fhd+sd&level=other"
+        media.manifest(master, b'#EXTM3U\n#EXT-X-DEFINE:QUERYPARAM="level"\n'
+                               b'#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/child\n')
+        for path in ("low/hd+sd/child", "other/child"):
+            media.add(Candidate(origin + path, "HLS"))
+        self.assertEqual(media.candidates(), [Candidate(master, "HLS master"), Candidate(origin + "other/child", "HLS")])
+
+    def test_missing_or_invalid_queryparam_does_not_create_member_urls(self):
+        for query in ("another=low", "level", "level=lo%22w", "level=lo%0Dw", "level=lo%0Aw"):
+            with self.subTest(query=query):
+                media = ObservedMedia()
+                media.manifest("https://media.example/master?" + query, b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nfirst\n'
+                               b'#EXT-X-DEFINE:QUERYPARAM="level"\n'
+                               b'#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/child\n')
+                self.assertEqual(media.members, set())
+
+    def test_duplicate_variable_declaration_does_not_group_members(self):
+        media = ObservedMedia()
+        media.manifest("https://media.example/master?level=low", b'#EXTM3U\n#EXT-X-DEFINE:QUERYPARAM="level"\n'
+                       b'#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/child\n#EXT-X-DEFINE:NAME="level",VALUE="other"\n')
+        self.assertEqual(media.members, set())
+
+    def test_substitution_stays_bounded_for_repeated_references(self):
         with patch.object(browser_discovery, "MAX_MANIFEST_BYTES", 64):
-            media.manifest(url, b'#EXTM3U\n#EXT-X-DEFINE:NAME="x",VALUE="abcdefgh"\n'
-                           + b'#EXT-X-STREAM-INF:BANDWIDTH=1\n' + b'{$x}' * 9
-                           + b'\n#EXT-X-STREAM-INF:BANDWIDTH=1\nordinary\n')
-        self.assertEqual(media.members, {"https://media.example/ordinary"})
+            for definition in (b'NAME="x",VALUE="abcdefgh"', b'QUERYPARAM="x"'):
+                with self.subTest(definition=definition):
+                    media = ObservedMedia()
+                    media.manifest("https://media.example/master?x=abcdefgh", b'#EXTM3U\n#EXT-X-DEFINE:' + definition
+                                   + b'\n#EXT-X-STREAM-INF:BANDWIDTH=1\n' + b'{$x}' * 9
+                                   + b'\n#EXT-X-STREAM-INF:BANDWIDTH=1\nordinary\n')
+                    self.assertEqual(media.members, {"https://media.example/ordinary"})
 
     def test_redirected_variants_audio_iframe_and_fragments_belong_to_master(self):
         media = ObservedMedia()
@@ -65,12 +91,12 @@ class GroupingTests(unittest.TestCase):
         child = origin + "quality/low?token=B"
         media.redirects[origin + "start"] = master
         media.redirects[origin + "redirect/low"] = child
-        media.add(Candidate(origin + "start", "HLS", "Main feature"))
+        media.add(Candidate(origin + "start#t=2", "HLS", "Main feature"))
         media.add(Candidate(origin + "other", "HLS", "Second title"))
-        media.manifest(child, b'#EXTM3U\n#EXT-X-MAP:URI="../init.mp4"\npart.mp4\n')
+        media.manifest(child, b'#EXTM3U\n#EXT-X-MAP:URI="../init.mp4#map"\npart.mp4\n')
         media.manifest(master, b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="au",URI="audio"\n'
                                b'#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=25,URI="thumbs"\n'
-                               b'#EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO="au"\nlow\n')
+                               b'#EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO="au"\nlow#rendition\n')
         for part in ("redirect/low", "redirect/audio", "redirect/thumbs", "init.mp4", "quality/part.mp4"):
             media.add(Candidate(origin + part, "MP4" if part.endswith(".mp4") else "HLS"))
         self.assertEqual(media.candidates(), [
@@ -190,6 +216,43 @@ class BrowserPlayerTests(unittest.TestCase):
 
     def page(self, html, path="/case"):
         self.server.routes[path] = ("text/html; charset=utf-8", html.encode("utf-8"))
+
+    def test_rendered_media_fragment_and_network_request_report_one_labeled_resource(self):
+        self.page("""<body><script>
+            const link = document.createElement('a');
+            link.href = '/movie.mp4#t=0.1';
+            link.textContent = 'Main feature';
+            document.body.append(link);
+            fetch(link.href);
+            fetch('/movie.mp4?edition=extended');
+        </script></body>""")
+        for path in ("/movie.mp4", "/movie.mp4?edition=extended"):
+            self.server.routes[path] = ("video/mp4", self.movie)
+        self.assertCountEqual(self.scan("/case"), [
+            Candidate(self.origin + "/movie.mp4", "MP4", "Main feature"),
+            Candidate(self.origin + "/movie.mp4?edition=extended", "MP4"),
+        ])
+        self.assertIn("/movie.mp4", self.server.requests)
+
+    def test_queryparam_in_redirected_master_groups_child(self):
+        self.page("""<button onclick="playMovie()">Play</button><script>
+            async function playMovie() {
+                const response = await fetch('/start?level=other');
+                const level = new URL(response.url).searchParams.get('level');
+                const variant = (await response.text()).trim().split('\\n').pop().replace('{$level}', level);
+                await fetch(new URL(variant, response.url));
+            }
+        </script>""")
+        def redirect(handler):
+            handler.send_response(302)
+            handler.send_header("Location", "/master?level=low")
+            handler.end_headers()
+        self.server.routes["/start?level=other"] = redirect
+        self.server.routes["/master?level=low"] = ("application/octet-stream",
+            b'#EXTM3U\n#EXT-X-DEFINE:QUERYPARAM="level"\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/child\n')
+        self.server.routes["/low/child"] = ("application/octet-stream", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/master?level=low", "HLS master")])
+        self.assertIn("/low/child", self.server.requests)
 
     def test_trailer_preview_and_covered_button_leave_feature_playable(self):
         self.page("""<script>
@@ -426,6 +489,20 @@ class BrowserPlayerTests(unittest.TestCase):
             handler.reply("application/octet-stream", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n")
         self.server.routes["/slow-master"] = slow
         self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/slow-master", "HLS master")])
+
+    def test_master_request_started_late_gets_its_own_header_grace(self):
+        self.page("""<script>
+            fetch('/child').then(response => response.text())
+                .then(() => setTimeout(() => fetch('/slow-master'), 3200));
+        </script>""")
+        self.server.routes["/child"] = ("application/octet-stream", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+        def slow(handler):
+            sleep(1.6)
+            handler.reply("application/octet-stream", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n")
+        self.server.routes["/slow-master"] = slow
+        self.assertEqual(self.scan("/case", timeout=12), [Candidate(self.origin + "/slow-master", "HLS master")])
+        self.assertEqual([path for path in self.server.requests if path != "/favicon.ico"],
+                         ["/case", "/child", "/slow-master"])
 
     def test_unfinished_generic_body_does_not_delay_master_to_discovery_timeout(self):
         self.page("""<script>fetch('/unfinished'); fetch('/startup');</script>""")

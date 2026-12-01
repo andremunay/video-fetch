@@ -411,6 +411,11 @@ def resolve_url(base: str, reference: str) -> str | None:
         return None
 
 
+def resource_url(url: str) -> str:
+    """Return the media request URL, excluding any client-side fragment."""
+    return url.partition("#")[0]
+
+
 def display_label(label: str) -> str:
     return "".join(character for character in " ".join(label.split()) if character.isprintable())
 
@@ -432,6 +437,7 @@ def discover(html: str, final_url: str, *, document_base: str | None = None) -> 
         if not reference or not (url := resolve_url(document_base or base_url, reference)):
             continue
         if kind := media_kind(url, mime):
+            url = resource_url(url)
             previous = candidates.get(url)
             label = display_label(label)
             if previous is None or (not previous.label and label):
