@@ -1,8 +1,10 @@
 """Observe scripted players using an isolated, short-lived Chromium session."""
 
 import asyncio
-from base64 import b64decode
+from base64 import b64decode, b64encode
+from collections import deque
 from contextlib import suppress
+from hashlib import sha256
 import json
 from itertools import count
 from pathlib import Path
@@ -95,6 +97,10 @@ class ObservedMedia:
         self.segments = set()
         self.redirects = {}
         self.final_urls = {}
+        self.redirect_finals = {}
+        self.redirect_order = count()
+        self.master_signatures = {}
+        self.rendition_reports = {}
         self.parent_variables = {}
         self.importing_playlists = {}
 
@@ -104,16 +110,24 @@ class ObservedMedia:
         if previous is None or (candidate.label and not previous.label):
             self.sources[url] = candidate
 
-    def manifest(self, url, body):
+    def manifest(self, url, body, complete=True):
         url = resource_url(url)
         self.add(Candidate(url, "HLS"))
         if self.importing_playlists.get(url) == body:
             return
         self.importing_playlists.pop(url, None)
+        self.master_signatures.pop(url, None)
         parsed = self._read_members(url, body, {})
         if parsed is None:
             return
         variables, children = parsed
+        if children and complete:
+            # A common entry may rotate tickets or select different titles.
+            # Equal text alone cannot identify relative members or query variables.
+            self.master_signatures[url] = (sha256(body).digest(), frozenset(children),
+                                           frozenset(variables.values.items()))
+        if not complete:
+            self.rendition_reports.pop(url, None)
         if children and variables.values:
             for child in self._redirected_urls(children):
                 self._bind_parent(child, url, variables.values)
@@ -145,6 +159,7 @@ class ObservedMedia:
         # Display a rendered link at its latest successful response URL. For
         # playlist membership, every observed hop can lead to another rendition URL.
         self.final_urls[previous] = final or target
+        self.redirect_finals.setdefault(previous, {})[final or target] = next(self.redirect_order)
         targets = self.redirects.setdefault(previous, set())
         if target in targets:
             return
@@ -163,6 +178,8 @@ class ObservedMedia:
         # A later invalid definition can invalidate earlier member references.
         members = set()
         segments = set()
+        reports = set()
+        ended = False
         master = False
         variant_follows = False
         for line in body.decode("utf-8-sig", errors="replace").splitlines():
@@ -175,13 +192,15 @@ class ObservedMedia:
                 variant_follows = False
             else:
                 tag, _, attributes = line.partition(":")
+                if tag == "#EXT-X-ENDLIST":
+                    ended = True
                 if tag in {"#EXT-X-STREAM-INF", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-MEDIA"}:
                     master = True
                 if tag == "#EXT-X-STREAM-INF":
                     variant_follows = True
                     continue
                 if tag not in {"#EXT-X-DEFINE", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-MEDIA",
-                               "#EXT-X-MAP", "#EXT-X-PART"}:
+                               "#EXT-X-MAP", "#EXT-X-PART", "#EXT-X-RENDITION-REPORT"}:
                     continue
                 quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(attributes) if match[2] is not None}
                 if tag == "#EXT-X-DEFINE":
@@ -195,20 +214,66 @@ class ObservedMedia:
             if member:
                 member = resource_url(member)
             if member and member != url:
+                if line.startswith("#EXT-X-RENDITION-REPORT:"):
+                    reports.add(member)
+                    continue
                 members.add(member)
                 if segment:
                     segments.add(member)
         if master:
             self.masters.add(url)
+        if ended and not master:
+            self.rendition_reports[url] = reports
+        else:
+            self.rendition_reports.pop(url, None)
         self.members.update(self._redirected_urls(members))
         self.segments.update(self._redirected_urls(segments))
         return variables, members - segments if master else set()
 
     def candidates(self):
+        peers = {}
+        latest = {}
+        for destinations in self.redirect_finals.values():
+            by_signature = {}
+            for url, order in destinations.items():
+                signature = self.master_signatures.get(url)
+                if signature is not None:
+                    latest[url] = max(latest.get(url, -1), order)
+                    first = by_signature.setdefault(signature, url)
+                    if url != first:
+                        peers.setdefault(first, set()).add(url)
+                        peers.setdefault(url, set()).add(first)
+
+        # An observed completed rendition can identify another completed peer.
+        # Keep one playable representative, even when reports form a cycle.
+        for url, reports in self.rendition_reports.items():
+            for peer in self._redirected_urls(reports):
+                if peer in self.rendition_reports:
+                    peers.setdefault(url, set()).add(peer)
+                    peers.setdefault(peer, set()).add(url)
+        remaining = set(peers)
+        hidden = set(self.members)
+        aliases = {}
+        while remaining:
+            first = remaining.pop()
+            group = {first}
+            pending = [first]
+            while pending:
+                url = pending.pop()
+                neighbors = peers[url] & remaining
+                remaining.difference_update(neighbors)
+                group.update(neighbors)
+                pending.extend(neighbors)
+            if group & self.members:
+                hidden.update(group)
+            else:
+                current = min(group, key=lambda url: (-latest.get(url, -1), url))
+                aliases.update(dict.fromkeys(group, current))
         roots = {}
         for url, source in self.sources.items():
             url = self.final_urls.get(url, url)
-            if url in self.members:
+            url = aliases.get(url, url)
+            if url in hidden:
                 continue
             if url not in roots or (source.label and not roots[url].label):
                 roots[url] = Candidate(url, "HLS master" if url in self.masters else source.kind, source.label)
@@ -262,10 +327,10 @@ async def inspect_response(response, media, probe=None):
     return kind
 
 
-def inspect_body(media, url, body):
+def inspect_body(media, url, body, *, complete=True):
     detected = sniff_media(body[:SNIFF_BYTES], "")
     if detected == "HLS":
-        media.manifest(url, body)
+        media.manifest(url, body, complete=complete)
         return "HLS master" if url in media.masters else "HLS"
     if detected == "MP4":
         media.add(Candidate(url, detected))
@@ -286,6 +351,7 @@ def inspect_sample(media, url, sample):
         # A truncated final URI can name an entirely different resource.
         end = max(data.rfind(b"\n"), data.rfind(b"\r"))
         data = data[:end + 1]
+        return inspect_body(media, url, data, complete=False)
     return inspect_body(media, url, data)
 
 
@@ -318,7 +384,137 @@ async def probe_native_request(browser, request, observer, options):
         await isolated.close()
 
 
-async def observe_workers(context, page, media, mark_worker, deadlines, pending, browser_error):
+async def observe_native(context, frame, media, samples, pending, browser_error, targets):
+    """Tap an original, known-length native response without consuming the player's stream."""
+    try:
+        client = await context.new_cdp_session(frame)
+        info = await client.send("Target.getTargetInfo")
+        target = info["targetInfo"]["targetId"]
+        if target in targets:
+            await client.detach()
+            return
+        targets.add(target)
+    except browser_error:
+        return  # Same-process frames are already covered by their page's session.
+    buffers = {"maxTotalBufferSize": SNIFF_BYTES * 4, "maxResourceBufferSize": SNIFF_BYTES}
+    # A CDP reader must witness requestWillBeSent to open the original stream.
+    # Keep readers ready before navigation and replace each claimed session.
+    # Detaching a reader stops payload events for that request alone.
+    readers = deque()
+    paused = {}
+
+    async def prepare():
+        try:
+            reader = await context.new_cdp_session(frame)
+            await reader.send("Network.enable", buffers)
+            readers.append(reader)
+        except browser_error:
+            pass  # The frame may have navigated away.
+
+    def schedule(coroutine):
+        task = asyncio.create_task(coroutine)
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+    async def inspect(event):
+        request_id = event.get("networkId")
+        url = resource_url(event["request"]["url"])
+        if "responseStatusCode" in event or "responseErrorReason" in event:
+            headers = paused.get(request_id)
+            if headers is not None and not headers.done():
+                headers.set_result(event)
+            else:
+                await client.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+            return
+        request_headers = {k.lower(): v for k, v in event["request"]["headers"].items()}
+        if (not request_id or event["request"]["method"] != "GET" or url in media.segments
+                or request_headers.get("range", "bytes=0-").lower().split("-")[0] != "bytes=0"):
+            await client.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+            return
+        if not readers:
+            await client.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+            return  # No reader witnessed this burst. The bounded fallback can still inspect it.
+        reader = readers.popleft()
+        schedule(prepare())
+        # Pace just this request until its separate reader has sampled the
+        # signature. A fast local server can otherwise send the entire movie
+        # through CDP before the first dataReceived callback runs.
+        initial_request = event["requestId"]
+        response = None
+        result = None
+        sample = None
+        applied_rule = asyncio.get_running_loop().create_future()
+        def request_info(info):
+            if info["requestId"] == request_id and not applied_rule.done():
+                applied_rule.set_result(info.get("appliedNetworkConditionsId"))
+        reader.on("Network.requestWillBeSentExtraInfo", request_info)
+        try:
+            headers = paused[request_id] = asyncio.get_running_loop().create_future()
+            rules = await reader.send("Network.emulateNetworkConditionsByRule", {"offline": False,
+                "matchedNetworkConditions": [{"urlPattern": url, "latency": 0,
+                    "uploadThroughput": -1, "downloadThroughput": 4 * SNIFF_BYTES}]})
+            await client.send("Fetch.continueRequest", {"requestId": initial_request, "interceptResponse": True})
+            initial_request = None
+            response = await asyncio.wait_for(headers, REQUEST_GRACE)
+            if not response or not 200 <= response.get("responseStatusCode", 0) < 300:
+                return
+            fields = {item["name"].lower(): item["value"] for item in response["responseHeaders"]}
+            size = fields.get("content-length", "")
+            mime = fields.get("content-type", "").partition(";")[0].strip().lower()
+            if (not size.isdecimal() or int(size) <= MAX_MANIFEST_BYTES
+                    or fields.get("content-encoding", "").lower() not in {"", "identity"}
+                    or mime not in GENERIC_TYPES
+                    or (mime.endswith("octet-stream") and urlsplit(url).path.lower().endswith(".mp4"))
+                    or (response["responseStatusCode"] == 206
+                        and not fields.get("content-range", "").lower().startswith("bytes 0-"))):
+                return
+            # A cached response or a URL with pattern syntax may not use our
+            # pacing rule. Only open a payload stream when Chromium confirms it.
+            if await asyncio.wait_for(applied_rule, 0.2) not in rules["ruleIds"]:
+                return
+            result = asyncio.get_running_loop().create_future()
+            samples.setdefault((url, request_headers.get("referer", "")), deque()).append(result)
+            body_ready = asyncio.get_running_loop().create_future()
+            prefix = bytearray()
+            def collect(packet):
+                if packet.get("requestId") != request_id or body_ready.done() or not packet.get("data"):
+                    return
+                remaining = SNIFF_BYTES - len(prefix)
+                prefix.extend(b64decode(packet["data"][:4 * ((remaining + 2) // 3)])[:remaining])
+                if len(prefix) == SNIFF_BYTES or sniff_media(bytes(prefix[:12]), "") == "MP4":
+                    body_ready.set_result(True)
+            reader.on("Network.dataReceived", collect)
+            initial = await reader.send("Network.streamResourceContent", {"requestId": request_id})
+            collect({"requestId": request_id, "data": initial["bufferedData"]})
+            await client.send("Fetch.continueResponse", {"requestId": response["requestId"]})
+            response = None
+            if await asyncio.wait_for(body_ready, REQUEST_GRACE):
+                sample = {"data": b64encode(prefix).decode("ascii"), "complete": False}
+        except (browser_error, asyncio.TimeoutError):
+            pass
+        finally:
+            paused.pop(request_id, None)
+            if result is not None and not result.done():
+                result.set_result(sample)
+            with suppress(browser_error):
+                await reader.detach()
+            with suppress(browser_error):
+                if initial_request is not None:
+                    await client.send("Fetch.continueRequest", {"requestId": initial_request})
+                if response is not None:
+                    await client.send("Fetch.continueRequest", {"requestId": response["requestId"]})
+
+    async def paused_request(event):
+        with suppress(browser_error):
+            await inspect(event)
+
+    await asyncio.gather(prepare(), prepare())
+    client.on("Fetch.requestPaused", lambda event: schedule(paused_request(event)))
+    with suppress(browser_error):
+        await client.send("Fetch.enable", {"patterns": [{"resourceType": "Media", "requestStage": "Request"}]})
+
+
+async def observe_workers(context, page, media, mark_worker, observe_once, deadlines, pending, browser_error):
     # Dedicated workers have no Window binding. Chromium reports the decoded
     # length of each data chunk, including for compressed, single-use POSTs.
     client = await context.new_cdp_session(page)
@@ -329,6 +525,7 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
     observed_requests = set()
     paused_requests = {}
     session_targets = {}
+    target_types = {}
     target_urls = {}
     responses = {}
     originals = {}
@@ -375,22 +572,39 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
 
     def created(event):
         info = event["targetInfo"]
+        target_types[info["targetId"]] = info["type"]
         target_urls[info["targetId"]] = info["url"]
         task = schedule(attach(info["targetId"]))
         starting[task] = info.get("parentFrameId") or info["targetId"]
         task.add_done_callback(starting.pop)
 
-    async def read(key, url, size):
+    async def attribute(session, url, kind):
+        target = session_targets.get(session)
+        if not kind or target_types.get(target) != "worker":
+            return
+        script = target_urls.get(target)
+        if not script:
+            location = await send(session, "Runtime.evaluate", {"expression": "location.href"})
+            script = location and location["result"].get("value")
+        mark_worker(script, url, kind)
+
+    async def read(key, url, size, shared):
         try:
             if url in media.segments or not 0 < size <= MAX_MANIFEST_BYTES:
                 return
             session, request = key
+            original = originals.get(url) if network_ids.get(url) == request else None
+            if shared and original:
+                response = await original.response()
+                if response and originals.get(url) is original:
+                    await attribute(session, url, await observe_once(response))
+                    return
             params = {"requestId": request}
             result = (await send(session, "Network.getResponseBody", params) if session
                       else await client.send("Network.getResponseBody", params))
             if result:
                 body = b64decode(result["body"]) if result["base64Encoded"] else result["body"].encode()
-            elif network_ids.get(url) == request and (original := originals.get(url)):
+            elif original:
                 response = await original.response()
                 if response is None or originals.get(url) is not original:
                     return
@@ -399,11 +613,7 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
                 return
             if len(body) == size:
                 kind = inspect_body(media, url, body)
-                script = target_urls.get(session_targets.get(session))
-                if session and kind and not script:
-                    location = await send(session, "Runtime.evaluate", {"expression": "location.href"})
-                    script = location and location["result"].get("value")
-                mark_worker(script, url, kind)
+                await attribute(session, url, kind)
         except (browser_error, ValueError):
             pass
         finally:
@@ -436,21 +646,28 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
             mime = response["mimeType"].partition(";")[0].strip().lower()
             if not 200 <= response["status"] < 300 or url in media.segments:
                 return
+            dedicated = target_types.get(session_targets.get(session)) == "worker"
+            if dedicated and mime == "video/mp4":
+                if not urlsplit(url).path.lower().endswith((".m4s", ".cmfv", ".cmfa")):
+                    media.add(Candidate(url, "MP4"))
+                    schedule(attribute(session, url, "MP4"))
+                return
             plausible = mime in GENERIC_TYPES or MEDIA_TYPES.get(mime) == "HLS"
             if not plausible and not urlsplit(url).path.lower().endswith(".m3u8"):
                 return
             headers = {name.lower(): value for name, value in response["headers"].items()}
             compressed = headers.get("content-encoding", "").strip().lower() not in {"", "identity"}
-            if (session and compressed) or (response.get("fromServiceWorker") and event["type"] == "Media"):
-                responses[key] = [url, 0]
+            synthetic = response.get("fromServiceWorker")
+            if dedicated or (session and compressed) or (synthetic and event["type"] == "Media"):
+                responses[key] = [url, 0, dedicated and not (compressed or synthetic)]
                 deadlines[key] = monotonic() + REQUEST_GRACE
         elif key in responses:
             if method == "Network.dataReceived":
                 responses[key][1] += event["dataLength"]
             elif method in {"Network.loadingFailed", "Network.loadingFinished"}:
-                url, size = responses.pop(key)
+                url, size, shared = responses.pop(key)
                 if method == "Network.loadingFinished":
-                    schedule(read(key, url, size))
+                    schedule(read(key, url, size, shared))
                 else:
                     deadlines.pop(key, None)
 
@@ -596,11 +813,15 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     media = ObservedMedia()
     playwright = browser = page = None
     pending = set()
+    observations = {}
     request_deadlines = {}
     controls = PlayControls()
     sample_tokens = count(1)
     worker_owners = {}
     probe_slots = asyncio.Semaphore(2)
+    native_samples = {}
+    native_probes = {}
+    native_targets = set()
     browser_error = playwright_api.Error
     observation_error = None
     rendered_html = None
@@ -637,9 +858,29 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             controls.mark_media(source["frame"], url, MEDIA_TYPES.get(mime), activation)
 
     async def probe(request):
-        async with probe_slots:
-            if resource_url(request.url) not in media.segments:
-                return await probe_native_request(browser, request, observer, options)
+        url = resource_url(request.url)
+        headers = await request.all_headers()
+        key = (url, headers.get("referer", ""))
+        queue = native_samples.get(key)
+        original = queue.popleft() if queue else None
+        if not queue:
+            native_samples.pop(key, None)
+        sample = None
+        if original is not None:
+            sample = await original
+            if sample and sniff_media(b64decode(sample["data"]), "") != "HLS":
+                return sample
+        async def fallback():
+            async with probe_slots:
+                if url not in media.segments:
+                    return await probe_native_request(browser, request, observer, options)
+        key = (request.frame, url, tuple(sorted((k, v) for k, v in headers.items() if k != "range")))
+        if key not in native_probes:
+            native_probes[key] = asyncio.create_task(fallback())
+        try:
+            return await native_probes[key] or sample
+        except browser_error:
+            return sample
 
     async def observe(response):
         nonlocal observation_error
@@ -647,6 +888,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             kind = await inspect_response(response, media, probe)
             if kind:
                 controls.mark_media(response.request.frame, response.url, kind, None)
+            return kind
         except browser_error:
             # Redirects, aborted requests and closed frames can have no body.
             pass
@@ -662,12 +904,16 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         if request.resource_type in {"fetch", "xhr", "media"} or urlsplit(request.url).path.lower().endswith(".m3u8"):
             request_deadlines[request] = monotonic() + REQUEST_GRACE
 
-    def on_response(response):
+    def observe_once(response):
+        request = response.request
+        if request in observations:
+            return observations[request]
         if response.request in request_deadlines:
             request_deadlines[response.request] = monotonic() + REQUEST_GRACE
-        task = asyncio.create_task(observe(response))
+        task = observations[request] = asyncio.create_task(observe(response))
         pending.add(task)
         task.add_done_callback(pending.discard)
+        return task
 
     observer = Path(__file__).with_name("browser_observer.js").read_text(encoding="utf-8")
     options = {"sniffBytes": SNIFF_BYTES, "manifestBytes": MAX_MANIFEST_BYTES,
@@ -691,9 +937,17 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         await context.add_init_script(script=f"({observer})({json.dumps(options)})")
         context.on("request", on_request)
         context.on("requestfailed", forget_request)
-        context.on("response", on_response)
+        context.on("response", lambda response: observe_once(response))
         page = await context.new_page()
-        await observe_workers(context, page, media, mark_worker, request_deadlines, pending, browser_error)
+        await observe_native(context, page, media, native_samples, pending, browser_error, native_targets)
+        def frame_navigated(frame):
+            if frame != page.main_frame:
+                task = asyncio.create_task(observe_native(context, frame, media, native_samples, pending,
+                                                          browser_error, native_targets))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+        page.on("framenavigated", frame_navigated)
+        await observe_workers(context, page, media, mark_worker, observe_once, request_deadlines, pending, browser_error)
         await page.goto(url, wait_until="commit", timeout=0)
         # Let automatic playback issue its initial requests before activating Play.
         click_after = monotonic() + 1

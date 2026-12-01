@@ -406,7 +406,27 @@ def decode_html(body: bytes, charset: str | None) -> str:
 
 def resolve_url(base: str, reference: str) -> str | None:
     try:
-        return http_url(urljoin(base, reference.strip()))
+        reference = reference.strip()
+        relative = urlsplit(reference)
+        joined = urlsplit(urljoin(base, reference))
+        base_parts = urlsplit(base)
+        if (relative.path and not relative.path.startswith("/") and not relative.netloc
+                and relative.scheme in {"", base_parts.scheme}
+                and ("//" in relative.path or "//" in base_parts.path)):
+            path = base_parts.path.rpartition("/")[0] + "/" + relative.path
+            # urljoin discards empty components of relative paths. Chromium
+            # preserves each one, including when ".." removes an empty segment.
+            segments = []
+            for segment in path.split("/")[1:]:
+                if segment == "..":
+                    if segments:
+                        segments.pop()
+                elif segment != ".":
+                    segments.append(segment)
+            if path.endswith(("/.", "/..")):
+                segments.append("")
+            joined = joined._replace(path="/" + "/".join(segments))
+        return http_url(joined.geturl())
     except ValueError:
         return None
 

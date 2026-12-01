@@ -66,15 +66,27 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     }
     window[Symbol.for("video-fetch.play")] = video => runAs(owners.get(video), () => video.play().catch(() => {}));
 
-    // A player commonly awaits a ticket and then its response body before
-    // requesting the media. Pass the owner to the awaiting continuation only.
+    // Both explicit .then() and native await on a Promise subclass look up
+    // "then" at subscription time. Each consumer keeps its own Play owner.
+    class PlayerPromise extends Promise {
+        get then() {
+            const activation = owner();
+            const notify = callback => typeof callback !== "function" ? callback : value => {
+                // A native await resolver queues the continuation. Bracket the
+                // work queued by this subscriber, after already-pending jobs.
+                let previous;
+                queueMicrotask(() => { previous = active; active = activation; });
+                try { return runAs(activation, () => callback(value)); }
+                finally { queueMicrotask(() => { active = previous; }); }
+            };
+            return function (fulfilled, rejected) {
+                return Promise.prototype.then.call(this, notify(fulfilled), notify(rejected));
+            };
+        }
+    }
     function deliver(promise, activation) {
         if (!activation) return promise;
-        return new Promise((resolve, reject) => promise.then(value => {
-            active = activation;
-            resolve(value);
-            queueMicrotask(() => { if (active === activation) active = undefined; });
-        }, reject));
+        return new PlayerPromise((resolve, reject) => promise.then(resolve, reject));
     }
     const timer = window.setTimeout;
     window.setTimeout = function (callback, delay, ...args) {
