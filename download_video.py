@@ -42,11 +42,16 @@ class DownloadError(Exception):
     pass
 
 
+class FilteredAdRedirect(Exception):
+    pass
+
+
 class ScopedRedirects(HTTPRedirectHandler):
-    def __init__(self, playback, root, inherited):
+    def __init__(self, playback, root, inherited, ad_filter=None):
         self.playback = playback
         self.root = root
         self.inherited = inherited
+        self.ad_filter = ad_filter
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = resolve_url(req.full_url, newurl)
@@ -56,6 +61,9 @@ class ScopedRedirects(HTTPRedirectHandler):
         # playback headers and cookies against the destination of each hop.
         keep = {name: value for name, value in req.header_items() if name.lower() == "range"}
         target = resource_url(target)
+        if self.ad_filter is not None and self.ad_filter(target):
+            fp.close()
+            raise FilteredAdRedirect
         redirected = self.playback.request(self.root, target, method=req.get_method(), headers=keep,
                                            inherited=self.inherited)
         policy = header_referrer_policy(",".join(headers.get_all("Referrer-Policy", [])))
@@ -77,13 +85,13 @@ class ScopedRedirects(HTTPRedirectHandler):
         return redirected
 
 
-def open_media(playback, root, url, *, method="GET", headers=None, inherited=None):
-    opener = build_opener(ScopedRedirects(playback, root, inherited), HTTPCookieProcessor(playback.cookies))
+def open_media(playback, root, url, *, method="GET", headers=None, inherited=None, ad_filter=None):
+    opener = build_opener(ScopedRedirects(playback, root, inherited, ad_filter), HTTPCookieProcessor(playback.cookies))
     request = playback.request(root, url, method=method, headers=headers, inherited=inherited)
     return opener.open(request, timeout=REQUEST_TIMEOUT)
 
 
-def group_static_candidates(candidates, playback):
+def group_static_candidates(candidates, playback, *, ad_filter=None):
     scopes = {}
 
     def scoped(candidate):
@@ -98,7 +106,7 @@ def group_static_candidates(candidates, playback):
 
     candidates = [scoped(candidate) for candidate in candidates]
     playlists = {candidate.url: candidate.playback for candidate in candidates if candidate.kind == "HLS"}
-    media = ObservedMedia()
+    media = ObservedMedia(ad_filter)
     for candidate in candidates:
         media.add(candidate)
     if not playlists or len(candidates) < 2:
@@ -106,7 +114,7 @@ def group_static_candidates(candidates, playback):
 
     def inspect(url, session):
         try:
-            with open_media(session, url, url) as response:
+            with open_media(session, url, url, ad_filter=ad_filter) as response:
                 mime = response.headers.get_content_type()
                 if mime in HTML_TYPES or MEDIA_TYPES.get(mime) == "MP4":
                     return None
@@ -129,7 +137,11 @@ def group_static_candidates(candidates, playback):
     deadline = monotonic() + RETRIEVAL_TIMEOUT
 
     def probe(url, session):
-        results.put((url, inspect(url, session), session))
+        try:
+            result = inspect(url, session)
+        except FilteredAdRedirect as error:
+            result = error
+        results.put((url, result, session))
 
     while (remaining or active) and monotonic() < deadline:
         if remaining and active < 8:
@@ -148,7 +160,9 @@ def group_static_candidates(candidates, playback):
         except Empty:
             continue
         active -= 1
-        if result:
+        if isinstance(result, FilteredAdRedirect):
+            media.failed.add(url)
+        elif result:
             captured[url] = result
             final, body, _ = result
             family = ObservedMedia()

@@ -47,6 +47,30 @@ SCRIPT_TOKEN = re.compile(
 )
 SCRIPT_ESCAPE = re.compile(r"\\(?:u([\da-fA-F]{4})|x([\da-fA-F]{2})|(.))")
 META_TAG = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+AD_PATH_COMPONENTS = {"ads", "adverts", "preroll"}
+AD_FILENAME_STEMS = {"ad", "preroll"}
+AD_MEDIA_EXTENSIONS = {"mp4", "m3u8", "webm", "mpd", "m4s", "ts", "aac", "mp3", "m4a"}
+
+
+def likely_ad_url(url):
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"}:
+        return False
+    components = [unquote(part).lower() for part in parts.path.split("/")]
+    stem, _, extension = components[-1].rpartition(".")
+    return (any(part in AD_PATH_COMPONENTS for part in components)
+            or stem in AD_FILENAME_STEMS and extension in AD_MEDIA_EXTENSIONS)
+
+
+class AdFilter:
+    def __init__(self):
+        self.matched = False
+
+    def __call__(self, url):
+        if likely_ad_url(url):
+            self.matched = True
+            return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -532,7 +556,7 @@ def display_label(label: str) -> str:
 
 
 def discover(html: str, final_url: str, *, document_base: str | None = None, playback=None,
-             apply_meta_policy: bool = True) -> list[Candidate]:
+             apply_meta_policy: bool = True, ad_filter=None) -> list[Candidate]:
     markup = MediaMarkup()
     markup.feed(html)
     markup.close()
@@ -553,6 +577,8 @@ def discover(html: str, final_url: str, *, document_base: str | None = None, pla
             continue
         if kind := media_kind(url, mime):
             url = resource_url(url)
+            if ad_filter is not None and ad_filter(url):
+                continue
             urls[index] = url
             previous = candidates.get(url)
             label = display_label(label)
@@ -569,7 +595,18 @@ def discover(html: str, final_url: str, *, document_base: str | None = None, pla
     return list(candidates.values())
 
 
-def discover_page(url, result):
+def prompt_retry_unfiltered():
+    while True:
+        try:
+            choice = input("Retry without filtering (R), or cancel (Q): ").strip().lower()
+        except EOFError:
+            return False
+        if choice in {"r", "q"}:
+            return choice == "r"
+        print("Enter R to retry or Q to cancel.")
+
+
+def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
     from download_video import group_static_candidates
 
     try:
@@ -585,26 +622,42 @@ def discover_page(url, result):
 
     report("html", f"Saved HTML: {dump}", path=str(dump))
     report("stage", "Inspecting the page for media", stage="Static discovery")
+    ad_filter = AdFilter()
     try:
         html = decode_html(body, result.headers.get_content_charset())
         playback = result.playback or Playback()
         policy = header_referrer_policy(",".join(result.headers.get_all("Referrer-Policy", [])))
         playback = replace(playback, page=result.url, referrer_policy=policy or playback.referrer_policy)
-        candidates = discover(html, result.url, playback=playback)
+        candidates = discover(html, result.url, playback=playback, ad_filter=ad_filter)
     except (AssertionError, ValueError) as error:
         report("error", f"Static discovery failed while reading the page: {display_label(str(error))}")
         return None
     if candidates:
-        candidates = group_static_candidates(candidates, playback)
+        candidates = group_static_candidates(candidates, playback, ad_filter=ad_filter)
+    if candidates:
+        if ad_filter.matched:
+            report("note", "Filtered likely ads from the static sources")
         report("note", "Static candidates:")
     else:
-        from browser_discovery import BrowserDiscoveryError, discover_browser
+        from browser_discovery import BrowserDiscoveryError, NoBrowserMedia, discover_browser
 
-        report("stage", "Static discovery found no HLS or MP4 sources. Checking the player in Chromium...",
+        reason = "only likely ads" if ad_filter.matched else "no HLS or MP4 sources"
+        report("stage", f"Static discovery found {reason}. Checking the player in Chromium...",
                stage="Browser discovery")
         rendered = dump.with_name("rendered.dump")
         try:
-            candidates = discover_browser(url, rendered)
+            try:
+                candidates = discover_browser(url, rendered, ad_filter=ad_filter)
+            except NoBrowserMedia as error:
+                if not ad_filter.matched:
+                    raise
+                report("note", str(error))
+                report("retry", "No video was found after filtering likely ads. Retrying will allow those requests.")
+                if not retry_unfiltered():
+                    report("cancelled", f"Download cancelled. Original HTML: {dump}")
+                    return None
+                report("stage", "Checking the player in Chromium with filtering disabled...", stage="Browser discovery")
+                candidates = discover_browser(url, dump.with_name("rendered-retry.dump"))
         except (BrowserDiscoveryError, OSError) as error:
             report("error", f"Browser discovery failed: {error}")
             report("note", f"Original HTML: {dump}")
@@ -640,7 +693,7 @@ def select_candidate(candidates):
         print("Enter one of the listed numbers, or Q to cancel.")
 
 
-def run(url, choose=select_candidate) -> int:
+def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) -> int:
     from download_video import DownloadError, download
 
     try:
@@ -673,7 +726,7 @@ def run(url, choose=select_candidate) -> int:
             report("error", f"Could not create the download folder: {error}", stage="Output folder")
             return 1
     else:
-        discovery = discover_page(url, result)
+        discovery = discover_page(url, result, retry_unfiltered)
         if discovery is None:
             return 1
         candidates, folder = discovery
