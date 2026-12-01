@@ -5,6 +5,7 @@ from base64 import b64decode, b64encode
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import replace
 from hashlib import sha256
 import json
 from itertools import count
@@ -14,6 +15,7 @@ import sys
 from time import monotonic
 from urllib.parse import unquote, urlsplit
 
+from playback import Playback
 from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
                          resolve_url, resource_url, sniff_media)
 
@@ -1059,9 +1061,10 @@ async def playwright_driver(api):
 async def browser_session(url, rendered_path, timeout, playwright_api):
     media = ObservedMedia()
     driver = AsyncExitStack()
-    browser = page = None
+    browser = page = context = None
     pending = set()
     observations = {}
+    media_requests = {}
     request_deadlines = {}
     controls = PlayControls()
     sample_tokens = count(1)
@@ -1162,6 +1165,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if mime in GENERIC_TYPES or mime in MEDIA_TYPES:
                 request_deadlines[request] = monotonic() + REQUEST_GRACE
+        if response.ok and request.method == "GET":
+            current = request
+            while current is not None:
+                media_requests[resource_url(current.url)] = current
+                current = current.redirected_from
         task = observations[request] = asyncio.create_task(observe(response))
         pending.add(task)
         task.add_done_callback(pending.discard)
@@ -1172,7 +1180,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                "mediaTypes": sorted(GENERIC_TYPES | {mime for mime, kind in MEDIA_TYPES.items() if kind == "HLS"})}
 
     async def scan():
-        nonlocal browser, page, rendered_html, stage
+        nonlocal browser, page, context, rendered_html, stage
         playwright = await driver.enter_async_context(playwright_driver(playwright_api))
         stage = "launching Chromium"
         try:
@@ -1271,7 +1279,28 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 if observation_error:
                     message += f" Could not inspect a response: {observation_error}"
                 raise BrowserDiscoveryError(message) from None
-        return media.candidates()
+        candidates = media.candidates()
+        if not candidates:
+            return candidates
+        playback = Playback(page=page.url)
+
+        async def remember(url):
+            with suppress(browser_error):
+                playback.remember(url, await media_requests[url].all_headers())
+
+        async def collect_playback():
+            relevant = media.confirmed.keys() | media.members | media.redirects.keys() | {item.url for item in candidates}
+            with suppress(browser_error):
+                playback.browser_cookies(await context.cookies())
+                page_request = media_requests.get(resource_url(page.url))
+                if page_request is not None:
+                    headers = await page_request.all_headers()
+                    playback.user_agent = headers.get("user-agent", playback.user_agent)
+            await asyncio.gather(*(remember(url) for url in relevant & media_requests.keys()))
+
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(collect_playback(), 2)
+        return [replace(candidate, playback=playback) for candidate in candidates]
     finally:
         for task in pending:
             task.cancel()
