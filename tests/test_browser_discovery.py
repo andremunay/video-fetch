@@ -23,6 +23,19 @@ import video_fetch
 
 
 class GroupingTests(unittest.TestCase):
+    def test_empty_path_variant_matches_browser_root_with_exact_signed_query(self):
+        media = ObservedMedia()
+        master = "https://media.test/show"
+        child = "https://variants.test"
+        query = "?token=a%2Fb+c&k=1&k=2"
+        media.manifest(master, f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{child}:443{query}#play\n".encode())
+        for authority, token in ((child, query), (child + ":8443", query), (child, "?token=a/b+c&k=1&k=2")):
+            media.add(Candidate(authority + "/" + token, "HLS"))
+        self.assertEqual(media.candidates(), [
+            Candidate(master, "HLS master"), Candidate(child + ":8443/" + query, "HLS"),
+            Candidate(child + "/?token=a/b+c&k=1&k=2", "HLS"),
+        ])
+
     def test_default_ports_group_rendered_labels_master_members_and_redirects(self):
         for scheme, default, other in (("http", 80, 443), ("https", 443, 80)):
             with self.subTest(scheme=scheme):
@@ -290,6 +303,170 @@ class BrowserPlayerTests(unittest.TestCase):
 
     def page(self, html, path="/case"):
         self.server.routes[path] = ("text/html; charset=utf-8", html.encode("utf-8"))
+
+    def test_unmounted_feature_and_multitarget_control_beside_playing_trailer(self):
+        self.page("""<main><section><video id="trailer" muted autoplay loop></video></section>
+            <section><button aria-controls="captions  trailer" onclick="fetch('/wrong')">Play</button></section>
+            <section><button onclick="fetch('/startup')">Play video</button></section>
+            <div id="captions"></div></main><script>
+            document.querySelector('video').src = '/trailer';</script>""")
+        self.server.routes["/trailer"] = ("video/mp4", self.movie)
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/trailer", "MP4"),
+                                                   Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertNotIn("/wrong", self.server.requests)
+        self.assertEqual(self.server.requests.count("/startup"), 1)
+
+        self.server.requests.clear()
+        self.page("""<main><video muted autoplay loop></video>
+            <button onclick="fetch('/startup')">Play movie</button></main><script>
+            document.querySelector('video').src = '/trailer';</script>""")
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/trailer", "MP4"),
+                                                   Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertEqual(self.server.requests.count("/startup"), 1)
+
+    def test_independent_preview_between_ineffective_click_and_retry(self):
+        self.page("""<button>Play</button><script>
+            let tries = 0;
+            document.querySelector('button').onclick = () => {
+                fetch('/attempt');
+                if (++tries === 2) fetch('/startup');
+            };
+            setTimeout(() => fetch('/preview'), 1700);
+            </script>""")
+        self.server.routes["/attempt"] = ("text/plain", b"ok")
+        self.server.routes["/preview"] = ("application/octet-stream", MASTER)
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/preview", "HLS master"),
+                                                   Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertEqual(self.server.requests.count("/attempt"), 2)
+
+    def test_removed_control_cannot_claim_late_automatic_master(self):
+        self.page("""<button onclick="this.remove()">Play</button><script>
+            setTimeout(() => fetch('/preview'), 5500);
+            setTimeout(() => {
+                const button = document.createElement('button');
+                button.textContent = 'Play video';
+                button.onclick = () => fetch('/startup');
+                document.body.append(button);
+            }, 7300);
+            </script>""")
+        self.server.routes["/preview"] = ("application/octet-stream", MASTER)
+        self.assertCountEqual(self.scan("/case", timeout=14), [Candidate(self.origin + "/preview", "HLS master"),
+                                                              Candidate(self.origin + self.server.master, "HLS master")])
+
+    def test_delayed_canvas_start_finishes_before_any_toggle_or_discovery_deadline(self):
+        self.page("""<canvas></canvas><button>Play</button><script>
+            let timer;
+            document.querySelector('button').onclick = () => {
+                fetch('/attempt');
+                if (timer) clearTimeout(timer);
+                else timer = setTimeout(() => fetch('/startup'), 2300);
+            };</script>""")
+        self.server.routes["/attempt"] = ("text/plain", b"ok")
+        start = monotonic()
+        self.assertEqual(self.scan("/case", timeout=15), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertLess(monotonic() - start, 12)
+        self.assertEqual(self.server.requests.count("/attempt"), 1)
+
+    def test_no_media_control_has_finite_retries(self):
+        self.page("""<button onclick="fetch('/attempt')">Play</button>""")
+        self.server.routes["/attempt"] = ("text/plain", b"ok")
+        with (patch.object(browser_discovery, "REQUEST_GRACE", 0.2), patch.object(browser_discovery, "PLAY_RETRY", 0.1),
+              self.assertRaisesRegex(BrowserDiscoveryError, "No HLS or MP4")):
+            self.scan("/case", timeout=6)
+        self.assertEqual(self.server.requests.count("/attempt"), browser_discovery.MAX_PLAY_ATTEMPTS)
+
+    def test_compressed_generic_iframe_navigation_is_never_replayed(self):
+        seen = []
+        def status(handler):
+            seen.append((handler.headers.get("Cookie"), handler.headers.get("Range")))
+            handler.reply("text/plain", gzip.compress(b"ok"), **{"Content-Encoding": "gzip"})
+        self.server.routes["/status"] = status
+        self.page("""<iframe></iframe><script>document.cookie = 'ticket=issued';
+            document.querySelector('iframe').src = '/status'; fetch('/startup');</script>""")
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertEqual(seen, [("ticket=issued", None)])
+
+    def test_oversize_decoded_manifest_groups_only_complete_member_lines(self):
+        prefix = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n#"
+        tail = b"\n#EXT-X-STREAM-INF:BANDWIDTH=2\nindependent"
+        master = prefix + b"x" * (MAX_MANIFEST_BYTES - len(prefix) - len(tail)) + tail + b"-rendition\n"
+        self.server.routes["/large-master"] = lambda handler: handler.reply(
+            "application/octet-stream", gzip.compress(master), **{"Content-Encoding": "gzip"})
+        for path in ("/child", "/independent"):
+            self.server.routes[path] = ("application/octet-stream", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+        self.page("""<script>fetch('/large-master'); fetch('/child'); fetch('/independent');</script>""")
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/large-master", "HLS master"),
+                                                   Candidate(self.origin + "/independent", "HLS")])
+        self.page("""<body><script>
+            const xhr = new XMLHttpRequest(); xhr.open('GET', '/large-master');
+            xhr.onload = () => { document.body.dataset.bytes = xhr.responseText.length; };
+            xhr.send(); fetch('/child'); fetch('/independent');</script>""")
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/large-master", "HLS master"),
+                                                   Candidate(self.origin + "/independent", "HLS")])
+        self.assertIn(f'data-bytes="{len(master)}"', self.rendered.read_text(encoding="utf-8"))
+
+    def test_worker_start_does_not_hold_concurrent_page_request(self):
+        self.page("""<body><script>
+            new Worker('/busy.js').onmessage = async () => {
+                try {
+                    const response = await fetch('/feature', {signal: AbortSignal.timeout(450)});
+                    document.body.dataset.feature = (await response.text()).trim().split('\\n').pop();
+                } catch { await fetch('/trailer'); }
+            };</script>""")
+        self.server.routes["/busy.js"] = ("text/javascript", b"postMessage('ready'); fetch('/worker-master');")
+        for path in ("/feature", "/worker-master"):
+            self.server.routes[path] = lambda h: h.reply(
+                "application/octet-stream", gzip.compress(MASTER), **{"Content-Encoding": "gzip"})
+        self.server.routes["/trailer"] = ("video/mp4", b"trailer")
+        from playwright.async_api import CDPSession
+        send = CDPSession.send
+        async def delay_attach(session, method, params=None, **options):
+            if method == "Target.attachToTarget":
+                await asyncio.sleep(1.2)
+            return await send(session, method, params, **options)
+        with patch.object(CDPSession, "send", delay_attach):
+            self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/feature", "HLS master"),
+                                                       Candidate(self.origin + "/worker-master", "HLS master")])
+        self.assertEqual(self.server.requests.count("/worker-master"), 1)
+        self.assertNotIn("/trailer", self.server.requests)
+        self.assertIn('data-feature="low/index.m3u8"', self.rendered.read_text(encoding="utf-8"))
+
+    def test_service_worker_original_compressed_and_synthetic_native_masters(self):
+        for single_use in (False, True):
+            with self.subTest(single_use=single_use):
+                self.server.requests.clear()
+                self.page("""<body><video muted autoplay></video><script>
+                    navigator.serviceWorker.onmessage = async event => {
+                        document.body.dataset.child = await (await fetch(event.data)).text().then(t => t.trim().split('\\n').pop());
+                        document.querySelector('video').src = '/synthetic';
+                        await fetch('/synthetic-child');
+                    };
+                    navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(async () => {
+                        if (!navigator.serviceWorker.controller) await new Promise(r => navigator.serviceWorker.oncontrollerchange=r);
+                        navigator.serviceWorker.controller.postMessage('play');
+                    });</script>""")
+                self.server.routes["/sw.js"] = ("text/javascript", br"""
+                    onactivate = e => e.waitUntil(clients.claim());
+                    onmessage = e => e.waitUntil(fetch('/once').then(r => r.text())
+                        .then(t => e.source.postMessage(t.trim().split('\n').pop())));
+                    onfetch = e => {
+                        if (new URL(e.request.url).pathname === '/synthetic') e.respondWith(new Response(
+                            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nsynthetic-child\n',
+                            {headers: {'Content-Type':'application/vnd.apple.mpegurl'}}));
+                    };""")
+                def once(handler):
+                    if single_use and self.server.requests.count("/once") > 1:
+                        return handler.send_error(410)
+                    handler.reply("application/octet-stream", gzip.compress(
+                        b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=10\n/child\n"), **{"Content-Encoding": "gzip"})
+                self.server.routes["/once"] = once
+                for path in ("/child", "/synthetic-child"):
+                    self.server.routes[path] = ("application/octet-stream", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+                self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/once", "HLS master"),
+                                                           Candidate(self.origin + "/synthetic", "HLS master")])
+                self.assertNotIn("/synthetic", self.server.requests)
+                self.assertEqual(self.server.requests.count("/once"), 1)
+                self.assertIn('data-child="part.ts"', self.rendered.read_text(encoding="utf-8"))
 
     def test_rendered_media_fragment_and_network_request_report_one_labeled_resource(self):
         self.page("""<body><script>

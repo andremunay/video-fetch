@@ -19,6 +19,7 @@ DISCOVERY_TIMEOUT = 30
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 REQUEST_GRACE = 4
 PLAY_RETRY = 1.2
+MAX_PLAY_ATTEMPTS = 3
 CONTROL_TIMEOUT_MS = 350
 PLAY_NAME = re.compile(r"^play(?:\s+(?:video|movie|clip|now))?$", re.I)
 HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=(?:"([^"]*)"|[^,"]*)')
@@ -235,7 +236,8 @@ async def inspect_response(response, media, probe=None):
         return "MP4"
     # Window fetch/XHR and dedicated-worker responses are inspected at their original requests.
     # Chromium's native media requests have no such JavaScript response.
-    if probe and request.method == "GET" and (request.resource_type not in {"fetch", "xhr"} or request.service_worker):
+    if (probe and request.method == "GET" and request.resource_type == "media"
+            and not response.from_service_worker):
         return inspect_sample(media, url, await probe(request)) or kind
     return kind
 
@@ -253,16 +255,17 @@ def inspect_body(media, url, body):
 def inspect_sample(media, url, sample):
     if not sample or url in media.segments:
         return
-    limit = MAX_MANIFEST_BYTES if sample["complete"] else SNIFF_BYTES
+    limit = MAX_MANIFEST_BYTES
     encoded = sample["data"]
     if len(encoded) > 4 * ((limit + 2) // 3):
         return
     data = b64decode(encoded, validate=True)
     if len(data) > limit:
         return
-    if not sample["complete"] and sniff_media(data, "") == "HLS":
-        media.add(Candidate(url, "HLS"))
-        return "HLS"
+    if not sample["complete"] and sniff_media(data[:SNIFF_BYTES], "") == "HLS":
+        # A truncated final URI can name an entirely different resource.
+        end = max(data.rfind(b"\n"), data.rfind(b"\r"))
+        data = data[:end + 1]
     return inspect_body(media, url, data)
 
 
@@ -302,8 +305,23 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
     network = await context.browser.new_browser_cdp_session()
     command_ids = count(1)
     replies = {}
-    starting = set()
+    starting = {}
+    observed_requests = set()
+    paused_requests = {}
+    session_targets = {}
+    target_urls = {}
     responses = {}
+    originals = {}
+    network_ids = {}
+
+    def remember_request(request):
+        if request.resource_type in {"fetch", "xhr", "media"}:
+            url = resource_url(request.url)
+            # The response may predate Network.enable on the worker session.
+            # Only use the original Playwright handle if it is unambiguous.
+            originals[url] = request if url not in originals else None
+
+    context.on("request", remember_request)
 
     def schedule(coroutine):
         task = asyncio.create_task(coroutine)
@@ -325,31 +343,48 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
         finally:
             replies.pop(command, None)
 
+    network_options = {"maxTotalBufferSize": MAX_MANIFEST_BYTES * 4, "maxResourceBufferSize": MAX_MANIFEST_BYTES}
+
     async def attach(target):
         with suppress(browser_error, asyncio.TimeoutError):
             attached = await asyncio.wait_for(
                 client.send("Target.attachToTarget", {"targetId": target, "flatten": False}), REQUEST_GRACE,
             )
-            await send(attached["sessionId"], "Network.enable", {
-                "maxTotalBufferSize": MAX_MANIFEST_BYTES * 4, "maxResourceBufferSize": MAX_MANIFEST_BYTES,
-            })
+            session_targets[attached["sessionId"]] = target
+            await send(attached["sessionId"], "Network.enable", network_options)
 
     def created(event):
-        task = schedule(attach(event["targetInfo"]["targetId"]))
-        starting.add(task)
-        task.add_done_callback(starting.discard)
+        info = event["targetInfo"]
+        target_urls[info["targetId"]] = info["url"]
+        task = schedule(attach(info["targetId"]))
+        starting[task] = info.get("parentFrameId") or info["targetId"]
+        task.add_done_callback(starting.pop)
 
     async def read(key, url, size):
         try:
             if url in media.segments or not 0 < size <= MAX_MANIFEST_BYTES:
                 return
             session, request = key
-            result = await send(session, "Network.getResponseBody", {"requestId": request})
+            params = {"requestId": request}
+            result = (await send(session, "Network.getResponseBody", params) if session
+                      else await client.send("Network.getResponseBody", params))
             if result:
                 body = b64decode(result["body"]) if result["base64Encoded"] else result["body"].encode()
-                if len(body) <= MAX_MANIFEST_BYTES:
-                    mark_worker(url, inspect_body(media, url, body))
-        except ValueError:
+            elif network_ids.get(url) == request and (original := originals.get(url)):
+                response = await original.response()
+                if response is None or originals.get(url) is not original:
+                    return
+                body = await response.body()
+            else:
+                return
+            if len(body) == size:
+                kind = inspect_body(media, url, body)
+                script = target_urls.get(session_targets.get(session))
+                if session and kind and not script:
+                    location = await send(session, "Runtime.evaluate", {"expression": "location.href"})
+                    script = location and location["result"].get("value")
+                mark_worker(script, url, kind)
+        except (browser_error, ValueError):
             pass
         finally:
             deadlines.pop(key, None)
@@ -361,8 +396,17 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
             if reply is not None and not reply.done():
                 reply.set_result(message.get("result"))
             return
-        method, event = message["method"], message["params"]
-        key = (payload["sessionId"], event.get("requestId"))
+        handle_network(payload["sessionId"], message["method"], message["params"])
+
+    def handle_network(session, method, event):
+        request_id = event.get("requestId")
+        key = (session, request_id)
+        if method == "Network.requestWillBeSent":
+            observed_requests.add(request_id)
+            if request_id in paused_requests:
+                paused_requests[request_id].set()
+        elif method in {"Network.loadingFailed", "Network.loadingFinished"}:
+            observed_requests.discard(request_id)
         if method == "Network.responseReceived":
             response = event["response"]
             try:
@@ -376,7 +420,8 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
             if not plausible and not urlsplit(url).path.lower().endswith(".m3u8"):
                 return
             headers = {name.lower(): value for name, value in response["headers"].items()}
-            if headers.get("content-encoding", "").strip().lower() not in {"", "identity"}:
+            compressed = headers.get("content-encoding", "").strip().lower() not in {"", "identity"}
+            if (session and compressed) or (response.get("fromServiceWorker") and event["type"] == "Media"):
                 responses[key] = [url, 0]
                 deadlines[key] = monotonic() + REQUEST_GRACE
         elif key in responses:
@@ -393,30 +438,52 @@ async def observe_workers(context, page, media, mark_worker, deadlines, pending,
         # Playwright can resume a new worker before another CDP client attaches.
         # Hold its first fetch/XHR until chunk reporting is active. Continue the
         # original request without overriding its method, headers or body.
-        if starting:
-            await asyncio.gather(*list(starting))
+        request_id = event.get("networkId")
+        url = resource_url(event["request"]["url"])
+        if url not in network_ids:
+            network_ids[url] = request_id
+        elif network_ids[url] != request_id:
+            network_ids[url] = None
+        if request_id not in observed_requests:
+            waits = [task for task, frame in starting.items() if frame == event.get("frameId")]
+            if waits:
+                # Events from the page and browser CDP sessions may interleave.
+                # Release observed page/worker requests as soon as their own
+                # Network event arrives, even while a sibling is attaching.
+                ready = paused_requests[request_id] = asyncio.Event()
+                observed = asyncio.create_task(ready.wait())
+                try:
+                    attached = asyncio.gather(*waits, return_exceptions=True)
+                    await asyncio.wait([observed, attached], return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    observed.cancel()
+                    paused_requests.pop(request_id, None)
         with suppress(browser_error):
             await network.send("Fetch.continueRequest", {"requestId": event["requestId"]})
 
     client.on("Target.targetCreated", created)
+    client.on("Target.targetInfoChanged", lambda event: target_urls.update({
+        event["targetInfo"]["targetId"]: event["targetInfo"]["url"],
+    }))
     client.on("Target.receivedMessageFromTarget", received)
+    for method in ("requestWillBeSent", "responseReceived", "dataReceived", "loadingFailed", "loadingFinished"):
+        client.on("Network." + method, lambda event, name=method: handle_network(None, "Network." + name, event))
     network.on("Fetch.requestPaused", lambda event: schedule(continue_request(event)))
-    await client.send("Target.setDiscoverTargets", {"discover": True, "filter": [{"type": "worker"}]})
+    await client.send("Network.enable", network_options)
+    await client.send("Target.setDiscoverTargets", {"discover": True, "filter": [
+        {"type": "worker"}, {"type": "service_worker"}, {"type": "iframe"},
+    ]})
     await network.send("Fetch.enable", {
         "patterns": [{"resourceType": kind, "requestStage": "Request"} for kind in ("Fetch", "XHR")],
     })
 
 
-CONTROL_STATE = """(control, [native, masters, nextId]) => {
+CONTROL_STATE = r"""(control, [native, masters, nextId]) => {
     const idle = v => v.paused && !v.ended && !masters.includes(v.currentSrc.split('#')[0]);
     let videos = native ? [control] : [];
     if (!native) {
-        const target = document.getElementById(control.getAttribute('aria-controls'));
-        if (target?.matches('video')) videos = [target];
-        for (let p = control.parentElement; !videos.length && p && p !== document.body; p = p.parentElement)
-            videos = [...p.querySelectorAll('video')];
-        if (!videos.length && control.parentElement === document.body)
-            videos = [...document.body.querySelectorAll(':scope > video')];
+        videos = (control.getAttribute('aria-controls') || '').split(/\s+/)
+            .map(id => document.getElementById(id)).filter(node => node?.matches('video'));
     }
     // A separate preview can fetch a master before this button mounts its video.
     if (videos.length && !videos.some(idle)) return null;
@@ -427,14 +494,15 @@ CONTROL_STATE = """(control, [native, masters, nextId]) => {
         return ids.get(node);
     };
     const player = videos.length === 1 ? videos[0] : control;
-    return [identify(control, nextId), identify(player, nextId + 1)];
+    const activation = [identify(control, nextId), identify(player, nextId + 1)];
+    window[Symbol.for('video-fetch.owners')].set(control, activation);
+    return activation;
 }"""
 
 
 class PlayControls:
     def __init__(self):
         self.attempts = {}
-        self.active_controls = {}
         self.settled_controls = set()
         self.settled_players = set()
         self.automatic_masters = {}
@@ -452,8 +520,9 @@ class PlayControls:
         options = [native, list(self.automatic_masters.get(frame, ())), next(self.element_ids)]
         return await control.evaluate(CONTROL_STATE, options, timeout=CONTROL_TIMEOUT_MS)
 
-    async def activate(self, page, browser_error, have_candidates):
+    async def activate(self, page, browser_error):
         choices = []
+        waiting = False
         for native in (False, True):
             for frame in page.frames:
                 try:
@@ -471,38 +540,36 @@ class PlayControls:
                         if state is None:
                             continue
                         control_id, player = state
-                        tries = self.attempts.get(control_id, 0)
+                        tries, retry_at = self.attempts.get(control_id, (0, 0))
                         if control_id in self.settled_controls or (native and player in self.settled_players):
                             continue
-                        if not have_candidates or tries < 3:
-                            choices.append((tries, frame, control, native, control_id, player))
+                        if tries < MAX_PLAY_ATTEMPTS:
+                            if monotonic() >= retry_at:
+                                choices.append((tries, frame, control, native, control_id, player))
+                            else:
+                                waiting = True
                     except browser_error:
                         continue
         # Give untried controls a turn before retrying an ineffective control.
-        for _, frame, control, native, control_id, player in sorted(choices, key=lambda item: item[0]):
-            previous = self.active_controls.get(frame)
-            self.active_controls[frame] = (control_id, player)
+        for tries, frame, control, native, control_id, player in sorted(choices, key=lambda item: item[0]):
             try:
                 if native:
                     started = await control.evaluate("""video => {
                         if (!video.paused || video.ended) return false;
-                        video.play().catch(() => {});
+                        window[Symbol.for('video-fetch.play')](video);
                         return true;
                     }""", timeout=CONTROL_TIMEOUT_MS)
                     if not started:
-                        self.active_controls[frame] = previous
                         continue
                 else:
                     if await self.state(control, native, frame) != [control_id, player]:
-                        self.active_controls[frame] = previous
                         continue
                     await control.click(timeout=CONTROL_TIMEOUT_MS)
             except browser_error:
-                self.active_controls[frame] = previous
                 continue
-            self.attempts[control_id] = self.attempts.get(control_id, 0) + 1
-            return True
-        return False
+            self.attempts[control_id] = (tries + 1, monotonic() + REQUEST_GRACE * (tries + 1))
+            return True, True
+        return False, waiting
 
 
 async def browser_session(url, rendered_path, timeout, playwright_api):
@@ -511,15 +578,14 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
     pending = set()
     request_deadlines = {}
     controls = PlayControls()
-    request_controls = {}
-    fetch_owners = {}
     sample_tokens = count(1)
+    worker_owners = {}
     probe_slots = asyncio.Semaphore(2)
     browser_error = playwright_api.Error
     observation_error = None
     rendered_html = None
 
-    def player_body(source, url, token=None, sample=None):
+    def player_body(source, url, activation, token=None, sample=None):
         url = resource_url(http_url(url))
         frame = source["frame"]
         if token is None:
@@ -528,16 +594,27 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             token = next(sample_tokens)
             key = (frame, url, token)
             request_deadlines[key] = monotonic() + REQUEST_GRACE
-            request_controls[key] = fetch_owners.get(url, {}).get(frame, controls.active_controls.get(frame))
             return token
         key = (frame, url, token)
         if request_deadlines.pop(key, None) is not None:
-            controls.mark_media(frame, url, inspect_sample(media, url, sample), request_controls.pop(key, None))
+            controls.mark_media(frame, url, inspect_sample(media, url, sample), activation)
 
-    def mark_worker(url, kind):
-        if kind:
-            for frame, activation in fetch_owners.get(url, {}).items():
-                controls.mark_media(frame, url, kind, activation)
+    def worker_started(source, script, activation):
+        owner = (source["frame"], tuple(activation)) if activation else None
+        if script in worker_owners and worker_owners[script] != owner:
+            owner = None  # Concurrent players can use the same worker script.
+        worker_owners[script] = owner
+
+    def mark_worker(script, url, kind):
+        owner = worker_owners.get(script)
+        if owner:
+            frame, activation = owner
+            controls.mark_media(frame, url, kind, activation)
+
+    def typed_media(source, url, activation, mime):
+        url = resource_url(url)
+        if url not in media.segments and not urlsplit(url).path.lower().endswith((".m4s", ".cmfv", ".cmfa")):
+            controls.mark_media(source["frame"], url, MEDIA_TYPES.get(mime), activation)
 
     async def probe(request):
         async with probe_slots:
@@ -549,7 +626,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         try:
             kind = await inspect_response(response, media, probe)
             if kind:
-                controls.mark_media(response.request.frame, response.url, kind, request_controls.get(response.request))
+                controls.mark_media(response.request.frame, response.url, kind, None)
         except browser_error:
             # Redirects, aborted requests and closed frames can have no body.
             pass
@@ -560,16 +637,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
 
     def forget_request(request):
         request_deadlines.pop(request, None)
-        request_controls.pop(request, None)
 
     def on_request(request):
-        with suppress(browser_error):
-            frame = request.frame
-            activation = controls.active_controls.get(frame)
-            if request.resource_type in {"fetch", "xhr"}:
-                fetch_owners.setdefault(resource_url(request.url), {})[frame] = activation
-            if activation is not None:
-                request_controls[request] = activation
         if request.resource_type in {"fetch", "xhr", "media"} or urlsplit(request.url).path.lower().endswith(".m3u8"):
             request_deadlines[request] = monotonic() + REQUEST_GRACE
 
@@ -597,6 +666,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             raise
         context = await browser.new_context()
         await context.expose_binding("__videoFetchBody", player_body)
+        await context.expose_binding("__videoFetchWorker", worker_started)
+        await context.expose_binding("__videoFetchTyped", typed_media)
         await context.add_init_script(script=f"({observer})({json.dumps(options)})")
         context.on("request", on_request)
         context.on("requestfailed", forget_request)
@@ -628,8 +699,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             candidates = media.candidates()
             now = monotonic()
             if now >= click_after:
-                waiting_for_play = await controls.activate(page, browser_error, bool(candidates))
-                if waiting_for_play:
+                clicked, waiting_for_play = await controls.activate(page, browser_error)
+                if clicked:
                     click_after = monotonic() + PLAY_RETRY
                     settled_since = monotonic()
             if candidates:
@@ -656,8 +727,6 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                 if observation_error:
                     message += f" Could not inspect a response: {observation_error}"
                 raise BrowserDiscoveryError(message) from None
-        except browser_error as error:
-            raise BrowserDiscoveryError(str(error).splitlines()[0]) from None
         return media.candidates()
     finally:
         for task in pending:
@@ -697,4 +766,11 @@ def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT) -
             f'Install Playwright with "{sys.executable}" -m pip install playwright\n'
             f'Then run "{sys.executable}" -m playwright install chromium --only-shell'
         ) from error
-    return asyncio.run(browser_session(url, rendered_path, timeout, playwright_api))
+    try:
+        return asyncio.run(browser_session(url, rendered_path, timeout, playwright_api))
+    except BrowserDiscoveryError:
+        raise
+    except Exception as error:
+        # Driver startup/transport failures can also be plain Python exceptions.
+        message = str(error).strip().splitlines()
+        raise BrowserDiscoveryError(message[0] if message else "Chromium closed without an error message.") from error

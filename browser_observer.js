@@ -27,8 +27,10 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         }
         if (await fill(sniffBytes)) return {data: encode(chunks), complete: true};
         const prefix = encode(chunks);
-        if (playlistPrefix(prefix) && await fill(manifestBytes + 1)) {
-            return {data: encode(chunks), complete: true};
+        if (playlistPrefix(prefix)) {
+            const complete = await fill(manifestBytes + 1);
+            if (!complete) chunks[chunks.length - 1] = chunks.at(-1).subarray(0, -1);
+            return {data: encode(chunks), complete};
         }
         return {data: prefix, complete: false};
     }
@@ -54,6 +56,42 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     }
 
     const report = window.__videoFetchBody;
+    const owners = window[Symbol.for("video-fetch.owners")] = new WeakMap();
+    let active;
+    const owner = () => window.event?.composedPath().map(node => owners.get(node)).find(Boolean) || active;
+    function runAs(activation, callback) {
+        const previous = active;
+        active = activation;
+        try { return callback(); } finally { active = previous; }
+    }
+    window[Symbol.for("video-fetch.play")] = video => runAs(owners.get(video), () => video.play().catch(() => {}));
+
+    // A player commonly awaits a ticket and then its response body before
+    // requesting the media. Pass the owner to the awaiting continuation only.
+    function deliver(promise, activation) {
+        if (!activation) return promise;
+        return new Promise((resolve, reject) => promise.then(value => {
+            active = activation;
+            resolve(value);
+            queueMicrotask(() => { if (active === activation) active = undefined; });
+        }, reject));
+    }
+    const timer = window.setTimeout;
+    window.setTimeout = function (callback, delay, ...args) {
+        const activation = owner();
+        if (activation && typeof callback === "function") {
+            const original = callback;
+            callback = function (...args) { return runAs(activation, () => original.apply(this, args)); };
+        }
+        return timer.call(this, callback, delay, ...args);
+    };
+    window.Worker = new Proxy(Worker, {
+        construct(target, args, newTarget) {
+            const worker = Reflect.construct(target, args, newTarget);
+            window.__videoFetchWorker(new URL(args[0], document.baseURI).href, owner() || null).catch(() => {});
+            return worker;
+        },
+    });
     function needsSample(url, header) {
         const mime = (header("Content-Type") || "").split(";")[0].trim().toLowerCase();
         const target = new URL(url);
@@ -68,50 +106,97 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     }
 
     const fetchPlayer = window.fetch;
-    window.fetch = async function (...args) {
-        const response = await fetchPlayer.apply(this, args);
+    window.fetch = function (...args) {
+        const activation = owner();
+        return deliver(fetchPlayer.apply(this, args).then(response => observeFetch(response, activation)), activation);
+    };
+    async function observeFetch(response, activation) {
         try {
-            if (response.ok && response.body && needsSample(response.url, name => response.headers.get(name))) {
-                const token = await report(response.url);
+            if (activation) {
+                for (const method of ["text", "json", "blob", "arrayBuffer", "formData", "bytes"]) {
+                    const read = response[method];
+                    if (read) response[method] = function (...args) { return deliver(read.apply(this, args), activation); };
+                }
+            }
+            const mime = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+            if (response.ok && activation && mime === "video/mp4") {
+                window.__videoFetchTyped(response.url, activation, mime).catch(() => {});
+            } else if (response.ok && response.body && (activation && mediaTypes.includes(mime)
+                    || needsSample(response.url, name => response.headers.get(name)))) {
+                const token = await report(response.url, activation || null);
                 if (token) {
                     // Clone before returning the original, then release our branch
                     // as soon as its bounded read completes. Never replay a fetch.
                     const sample = sampleStream(response.clone().body);
-                    sample.catch(() => null).then(result => report(response.url, token, result)).catch(() => {});
+                    sample.catch(() => null).then(result => report(response.url, activation || null, token, result)).catch(() => {});
                 }
             }
         } catch { /* An observer failure must not reject the player's fetch. */ }
         return response;
-    };
+    }
 
+    function sampleText(text) {
+        if (!/^\uFEFF?\s*#EXTM3U(?:\r|\n|$)/.test(text.slice(0, sniffBytes))) return;
+        const bytes = new Uint8Array(Math.min(text.length * 3, manifestBytes));
+        const {read, written} = new TextEncoder().encodeInto(text.slice(0, manifestBytes), bytes);
+        return {data: encode([bytes.subarray(0, written)]), complete: read === text.length};
+    }
+    const xhrOwners = new WeakMap();
+    const observedText = new WeakSet();
+    const send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (...args) {
+        xhrOwners.set(this, owner());
+        observedText.delete(this);
+        return send.apply(this, args);
+    };
+    // Getting responseText can materialize a whole decoded string. When the
+    // player itself requests a large string, sample only its bounded prefix.
+    for (const name of ["response", "responseText"]) {
+        const descriptor = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, name);
+        Object.defineProperty(XMLHttpRequest.prototype, name, {...descriptor, get() {
+            const value = descriptor.get.call(this);
+            if (this.readyState === 4 && typeof value === "string" && value.length > manifestBytes
+                    && !observedText.has(this) && this.status >= 200 && this.status < 300) {
+                observedText.add(this);
+                const url = this.responseURL;
+                const activation = xhrOwners.get(this) || null;
+                const result = sampleText(value);
+                if (result) report(url, activation).then(token =>
+                    token && report(url, activation, token, result)).catch(() => {});
+            }
+            return value;
+        }});
+    }
     async function onXHRLoad(event) {
         const url = this.responseURL;
+        const activation = xhrOwners.get(this) || null;
         let token;
         let result;
         try {
-            if (!url || this.status < 200 || this.status >= 300 || !needsSample(url, name => this.getResponseHeader(name))) return;
+            if (!url || this.status < 200 || this.status >= 300) return;
+            const mime = (this.getResponseHeader("Content-Type") || "").split(";")[0].trim().toLowerCase();
+            if (activation && mime === "video/mp4") {
+                window.__videoFetchTyped(url, activation, mime).catch(() => {});
+                return;
+            }
+            if (!(activation && mediaTypes.includes(mime)) && !needsSample(url, name => this.getResponseHeader(name))) return;
             // The player's onload can reopen the XHR and transfer its ArrayBuffer.
             // Keep an immutable Blob or a bounded sample before yielding to it.
             const blob = this.responseType === "blob" ? this.response : null;
             if (this.responseType === "arraybuffer") {
                 const bytes = new Uint8Array(this.response);
                 const prefix = encode([bytes.subarray(0, sniffBytes)]);
-                if (bytes.length > sniffBytes && bytes.length <= manifestBytes && playlistPrefix(prefix)) {
-                    result = {data: encode([bytes]), complete: true};
+                if (bytes.length > sniffBytes && playlistPrefix(prefix)) {
+                    result = {data: encode([bytes.subarray(0, manifestBytes)]), complete: bytes.length <= manifestBytes};
                 } else {
                     result = {data: prefix, complete: bytes.length <= sniffBytes};
                 }
             } else if (["", "text"].includes(this.responseType) && event.loaded > 0 && event.loaded <= manifestBytes) {
                 // Chromium's XHR load event counts decoded bytes.
-                const text = this.responseText;
-                if (text.length <= manifestBytes && /^\uFEFF?\s*#EXTM3U(?:\r|\n|$)/.test(text)) {
-                    const bytes = new Uint8Array(Math.min(text.length * 3, manifestBytes));
-                    const {read, written} = new TextEncoder().encodeInto(text, bytes);
-                    if (read === text.length) result = {data: encode([bytes.subarray(0, written)]), complete: true};
-                }
+                result = sampleText(this.responseText);
             }
             if (!blob && !result) return;
-            token = await report(url);
+            token = await report(url, activation);
             if (token && blob) {
                 let offset = 0;
                 result = await sample(async size => {
@@ -121,7 +206,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                 });
             }
         } catch { /* Observation must not interfere with the player's response. */ }
-        finally { if (token) report(url, token, result || null).catch(() => {}); }
+        finally { if (token) report(url, activation, token, result || null).catch(() => {}); }
     }
 
     // Chromium dispatches XHR load listeners in registration order. Install
