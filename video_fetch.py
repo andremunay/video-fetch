@@ -1,4 +1,4 @@
-"""Save the original page and report statically discoverable video URLs."""
+"""Save the original page and discover static or browser-requested video URLs."""
 
 import codecs
 import ctypes
@@ -406,16 +406,52 @@ def decode_html(body: bytes, charset: str | None) -> str:
 
 def resolve_url(base: str, reference: str) -> str | None:
     try:
-        return http_url(urljoin(base, reference.strip()))
+        reference = reference.strip()
+        relative = urlsplit(reference)
+        joined = urlsplit(urljoin(base, reference))
+        base_parts = urlsplit(base)
+        if (relative.path and not relative.path.startswith("/") and not relative.netloc
+                and relative.scheme in {"", base_parts.scheme}
+                and ("//" in relative.path or "//" in base_parts.path)):
+            path = base_parts.path.rpartition("/")[0] + "/" + relative.path
+            # urljoin discards empty components of relative paths. Chromium
+            # preserves each one, including when ".." removes an empty segment.
+            segments = []
+            for segment in path.split("/")[1:]:
+                if segment == "..":
+                    if segments:
+                        segments.pop()
+                elif segment != ".":
+                    segments.append(segment)
+            if path.endswith(("/.", "/..")):
+                segments.append("")
+            joined = joined._replace(path="/" + "/".join(segments))
+        return http_url(joined.geturl())
     except ValueError:
         return None
+
+
+def resource_url(url: str) -> str:
+    """Use the request path and authority Chromium sends on the wire."""
+    url = url.partition("#")[0]
+    parts = urlsplit(url)
+    host = parts.netloc
+    if (parts.scheme == "http" and parts.port == 80) or (parts.scheme == "https" and parts.port == 443):
+        host = parts.netloc.rsplit(":", 1)[0]  # Retain brackets around IPv6 literals.
+    if parts.scheme in {"http", "https"} and host:
+        authority = "//" + host + ("" if parts.path else "/")
+        path, query_mark, query = url.replace("//" + parts.netloc, authority, 1).partition("?")
+        # Special-scheme URLs escape apostrophes in the query when Chromium
+        # sends them. Preserve the other bytes and parameter order of signed URLs.
+        return path + query_mark + query.replace("'", "%27")
+    return url
 
 
 def display_label(label: str) -> str:
     return "".join(character for character in " ".join(label.split()) if character.isprintable())
 
 
-def discover(html: str, final_url: str) -> list[Candidate]:
+def discover(html: str, final_url: str, *, document_base: str | None = None) -> list[Candidate]:
     markup = MediaMarkup()
     markup.feed(html)
     markup.close()
@@ -429,9 +465,10 @@ def discover(html: str, final_url: str) -> list[Candidate]:
 
     candidates = {}
     for reference, mime, label in markup.sources:
-        if not reference or not (url := resolve_url(base_url, reference)):
+        if not reference or not (url := resolve_url(document_base or base_url, reference)):
             continue
         if kind := media_kind(url, mime):
+            url = resource_url(url)
             previous = candidates.get(url)
             label = display_label(label)
             if previous is None or (not previous.label and label):
@@ -484,10 +521,20 @@ def main() -> int:
     except (AssertionError, ValueError) as error:
         print(f"Static discovery failed while reading the page: {display_label(str(error))}")
         return 1
-    if not candidates:
-        print("Static discovery found no HLS or MP4 sources in this page.")
-        return 0
-    print("Static candidates:")
+    if candidates:
+        print("Static candidates:")
+    else:
+        from browser_discovery import BrowserDiscoveryError, discover_browser
+
+        print("Static discovery found no HLS or MP4 sources. Checking the player in Chromium...", flush=True)
+        rendered = dump.with_name("rendered.dump")
+        try:
+            candidates = discover_browser(url, rendered)
+        except (BrowserDiscoveryError, OSError) as error:
+            print(f"Browser discovery failed: {error}")
+            print(f"Original HTML: {dump}")
+            return 1
+        print("Browser candidates:")
     for candidate in candidates:
         filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
         label = candidate.label or display_label(filename) or "Media source"
