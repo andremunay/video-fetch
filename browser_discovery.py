@@ -30,8 +30,10 @@ class BrowserDiscoveryError(Exception):
 
 
 class PlaylistVariables:
-    def __init__(self, url):
+    def __init__(self, url, parent):
         self.values = {}
+        self.parent = parent
+        self.imports = False
         self.query = {}
         for pair in urlsplit(url).query.split("&"):
             name, equals, value = pair.partition("=")
@@ -63,7 +65,8 @@ class PlaylistVariables:
                 return False
             value = self.expand(attributes["VALUE"])
         else:
-            value = None  # Independent observations have no parent IMPORT context.
+            self.imports = True
+            value = self.parent.get(name)
         self.values[name] = value
         return True
 
@@ -90,6 +93,8 @@ class ObservedMedia:
         self.members = set()
         self.segments = set()
         self.redirects = {}
+        self.parent_variables = {}
+        self.importing_playlists = {}
 
     def add(self, candidate):
         url = resource_url(candidate.url)
@@ -100,7 +105,37 @@ class ObservedMedia:
     def manifest(self, url, body):
         url = resource_url(url)
         self.add(Candidate(url, "HLS"))
-        variables = PlaylistVariables(url)
+        if self.importing_playlists.get(url) == body:
+            return
+        self.importing_playlists.pop(url, None)
+        parsed = self._read_members(url, body, {})
+        if parsed is None:
+            return
+        variables, children = parsed
+        if children and variables.values:
+            for child in children:
+                self._bind_parent(self.redirects.get(child, child), url, variables.values)
+        elif variables.imports and url not in self.masters:
+            # Either playlist may arrive first. Only importing media playlists
+            # need their bounded body again when a referencing master appears.
+            self.importing_playlists[url] = body
+            for values in self.parent_variables.get(url, {}).values():
+                self._read_members(url, body, values)
+
+    def _bind_parent(self, child, master, values):
+        parents = self.parent_variables.setdefault(child, {})
+        if parents.get(master) != values:
+            parents[master] = values
+            if child in self.importing_playlists:
+                self._read_members(child, self.importing_playlists[child], values)
+
+    def redirect(self, previous, final):
+        self.redirects[previous] = final
+        for master, values in self.parent_variables.get(previous, {}).items():
+            self._bind_parent(final, master, values)
+
+    def _read_members(self, url, body, parent):
+        variables = PlaylistVariables(url, parent)
         # A later invalid definition can invalidate earlier member references.
         members = set()
         segments = set()
@@ -144,6 +179,7 @@ class ObservedMedia:
             self.masters.add(url)
         self.members.update(members)
         self.segments.update(segments)
+        return variables, members - segments if master else set()
 
     def candidates(self):
         members = {self.redirects.get(url, url) for url in self.members}
@@ -169,7 +205,7 @@ async def inspect_response(response, media, probe=None):
     previous = request.redirected_from
     while previous is not None:
         previous_url = resource_url(previous.url)
-        media.redirects[previous_url] = url
+        media.redirect(previous_url, url)
         segment |= previous_url in media.segments
         previous = previous.redirected_from
     if segment:

@@ -412,8 +412,13 @@ def resolve_url(base: str, reference: str) -> str | None:
 
 
 def resource_url(url: str) -> str:
-    """Return the media request URL, excluding any client-side fragment."""
-    return url.partition("#")[0]
+    """Use the browser's request identity for fragments and HTTP(S) default ports."""
+    url = url.partition("#")[0]
+    parts = urlsplit(url)
+    if (parts.scheme == "http" and parts.port == 80) or (parts.scheme == "https" and parts.port == 443):
+        host = parts.netloc.rsplit(":", 1)[0]  # Retain brackets around IPv6 literals.
+        return url.replace("//" + parts.netloc, "//" + host, 1)
+    return url
 
 
 def display_label(label: str) -> str:

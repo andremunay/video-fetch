@@ -23,6 +23,28 @@ import video_fetch
 
 
 class GroupingTests(unittest.TestCase):
+    def test_default_ports_group_rendered_labels_master_members_and_redirects(self):
+        for scheme, default, other in (("http", 80, 443), ("https", 443, 80)):
+            with self.subTest(scheme=scheme):
+                origin = f"{scheme}://[::1]"
+                explicit = f"{origin}:{default}"
+                master = origin + "/master.m3u8"
+                path = "/clip%2Fname.mp4?sig=a%2Fb+z"
+                media = ObservedMedia()
+                media.manifest(master, f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{explicit}{path}\n".encode())
+                media.add(Candidate(origin + "/redirected", "HLS"))
+                media.redirects[origin + path] = origin + "/redirected"
+                html = (f'<a href="{explicit}/master.m3u8#play">Feature</a>'
+                        f'<a href="{origin}:{other}{path}">Other title</a>'
+                        f'<a href="{origin}{path}&amp;v=2">Other edition</a>')
+                for candidate in video_fetch.discover(html, origin):
+                    media.add(candidate)
+                self.assertEqual(media.candidates(), [
+                    Candidate(master, "HLS master", "Feature"),
+                    Candidate(f"{origin}:{other}{path}", "MP4", "Other title"),
+                    Candidate(origin + path + "&v=2", "MP4", "Other edition"),
+                ])
+
     def test_local_playlist_variables_in_member_uris(self):
         media = ObservedMedia()
         origin = "https://media.example/"
@@ -40,6 +62,58 @@ class GroupingTests(unittest.TestCase):
                      "low/clip%201-part.mp4", "low/clip%201.mp4", "trailer.mp4"):
             media.add(Candidate(origin + path, "MP4" if path.endswith(".mp4") else "HLS"))
         self.assertEqual(media.candidates(), [Candidate(master, "HLS master"), Candidate(origin + "trailer.mp4", "MP4")])
+
+    def test_import_uses_only_referencing_master_in_either_observation_order(self):
+        origin = "https://media.example/"
+        master, child = origin + "master", origin + "final/child"
+        master_body = (b'#EXTM3U\n#EXT-X-DEFINE:NAME="folder",VALUE="assets"\n'
+                       b'#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://media.example:443/start\n')
+        child_body = (b'#EXTM3U\n#EXT-X-DEFINE:IMPORT="folder"\n'
+                      b'#EXT-X-MAP:URI="{$folder}/init.mp4"\n')
+        for order in (("master", "redirect", "child"), ("child", "redirect", "master"),
+                      ("child", "master", "redirect")):
+            with self.subTest(order=order):
+                media = ObservedMedia()
+                for folder in ("assets", "unrelated"):
+                    media.add(Candidate(origin + "final/" + folder + "/init.mp4", "MP4"))
+                other = origin + "trailer"
+                media.manifest(other, master_body.replace(b"assets", b"unrelated").replace(b"/start", b"/teaser"))
+                for event in order:
+                    if event == "master":
+                        media.manifest(master, master_body)
+                    elif event == "redirect":
+                        media.redirect(origin + "start", child)
+                    else:
+                        media.manifest(child, child_body)
+                self.assertCountEqual(media.candidates(), [
+                    Candidate(master, "HLS master"), Candidate(other, "HLS master"),
+                    Candidate(origin + "final/unrelated/init.mp4", "MP4"),
+                ])
+                self.assertIn(origin + "final/assets/init.mp4", media.segments)
+
+    def test_import_cannot_combine_variables_from_different_parents(self):
+        media = ObservedMedia()
+        origin = "https://media.example/"
+        for name in ("folder", "file"):
+            body = (f'#EXTM3U\n#EXT-X-DEFINE:NAME="{name}",VALUE="assets"\n'
+                    '#EXT-X-MEDIA:TYPE=AUDIO,URI="child"\n')
+            media.manifest(origin + name, body.encode())
+        media.manifest(origin + "child", b'#EXTM3U\n#EXT-X-DEFINE:IMPORT="folder"\n#EXT-X-DEFINE:IMPORT="file"\n'
+                       b'#EXT-X-MAP:URI="{$folder}/{$file}.mp4"\n#EXTINF:1,\n{$folder}/full.mp4\n')
+        self.assertEqual(media.segments, {origin + "assets/full.mp4"})
+
+    def test_imports_obey_substitution_budget_and_invalid_declarations(self):
+        origin = "https://media.example/"
+        master = (b'#EXTM3U\n#EXT-X-DEFINE:NAME="x",VALUE="abcdefgh"\n'
+                  b'#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n')
+        child = b'#EXTM3U\n#EXT-X-DEFINE:IMPORT="x"\n' + b'{$x}' * 9 + b'\nordinary\n'
+        with patch.object(browser_discovery, "MAX_MANIFEST_BYTES", 64):
+            for body, expected in ((child, {origin + "ordinary"}), (child + b'#EXT-X-DEFINE:IMPORT="x"\n', set())):
+                with self.subTest(body=body):
+                    media = ObservedMedia()
+                    media.manifest(origin + "child", body)
+                    media.manifest(origin + "master", master)
+                    self.assertEqual(media.segments, expected)
 
     def test_unresolved_variables_do_not_create_member_urls(self):
         media = ObservedMedia()
@@ -233,6 +307,28 @@ class BrowserPlayerTests(unittest.TestCase):
             Candidate(self.origin + "/movie.mp4?edition=extended", "MP4"),
         ])
         self.assertIn("/movie.mp4", self.server.requests)
+
+    def test_late_master_groups_imported_initialization_mp4_from_redirected_child(self):
+        self.page("""<button onclick="playMovie()">Play</button><script>
+            async function playMovie() {
+                for (const path of ['/low/assets/init.mp4', '/variant', '/feature']) {
+                    await (await fetch(path)).arrayBuffer();
+                }
+            }
+        </script>""")
+        def redirect(handler):
+            handler.send_response(302)
+            handler.send_header("Location", "/low/child")
+            handler.end_headers()
+        self.server.routes["/variant"] = redirect
+        self.server.routes["/low/assets/init.mp4"] = ("video/mp4", (Path(self.assets.name) / "init.mp4").read_bytes())
+        self.server.routes["/low/child"] = ("application/octet-stream",
+            b'#EXTM3U\n#EXT-X-DEFINE:IMPORT="folder"\n#EXT-X-MAP:URI="{$folder}/init.mp4"\n')
+        self.server.routes["/feature"] = ("application/octet-stream",
+            b'#EXTM3U\n#EXT-X-DEFINE:NAME="folder",VALUE="assets"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant\n')
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/feature", "HLS master")])
+        self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"],
+                         ["/case", "/low/assets/init.mp4", "/variant", "/low/child", "/feature"])
 
     def test_queryparam_in_redirected_master_groups_child(self):
         self.page("""<button onclick="playMovie()">Play</button><script>
