@@ -1,6 +1,6 @@
 # Video Fetch implementation plan
 
-Steps 1 through 3 are verified on Windows. Step 4 is planned. [Release behavior and sample sources](docs/product.md) apply throughout.
+Steps 1 through 4 are verified on Windows. Steps 5 and 6 are planned. [Release behavior and sample sources](docs/product.md) apply throughout.
 
 ## Step 1 - Save the HTML dump and discover static media
 
@@ -67,7 +67,7 @@ To repeat the checks, run `py -3 -m unittest discover -s tests -v`. For an Explo
 - Ctrl+C interrupted `http://127.0.0.1:37973/interrupt` after 64,512 bytes reached `video.mp4.part`. The launcher exited 1, reported an incomplete run, and kept `page.dump` and the partial file under `2026-11-30_23-35-52_hi54bm_n`. The dump matched SHA-256 `a3af740197ee32bbf0aad066f2c5897962858ea8be72e95c8b756ecdc5064d01`.
 - The `http://127.0.0.1:37973/invalid` fixture served text at an MP4 URL. FFprobe rejected it and the launcher exited 1, kept `page.dump` under `2026-11-30_23-35-52_u8h6pg6n`, and printed neither a selected format nor a saved video path.
 - `http://127.0.0.1:37973/truncated` closed the media response after sending 52,434 of 209,736 advertised bytes. yt-dlp failed after two retries. The launcher exited 1 and reported an incomplete run under `2026-11-30_23-32-23_6611bntf`, with a partial file and `page.dump` (SHA-256 `99cfbfbe683ec403f5f195380342b8d1264952b58d4c37802639d470226daf48`).
-- The launcher saved the [Mux index](https://test-streams.mux.dev/) under `2026-11-30_23-27-40_35l39odw\page.dump` and listed seven choices, grouping the standalone 480p link under **Big Buck Bunny - adaptive qualities**. The [live master](https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8) had five variants. yt-dlp reported `240` at 320×184, `380` at 512×288, `480` at 848×480, `720` at 1280×720 and `1080` at 1920×1080. A format-only check through the selected candidate’s relay matched those formats and selected `1080`. Full public download and playback from Explorer are Step 4 checks.
+- The launcher saved the [Mux index](https://test-streams.mux.dev/) under `2026-11-30_23-27-40_35l39odw\page.dump` and listed seven choices, grouping the standalone 480p link under **Big Buck Bunny - adaptive qualities**. The [live master](https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8) had five variants. yt-dlp reported `240` at 320×184, `380` at 512×288, `480` at 848×480, `720` at 1280×720 and `1080` at 1920×1080. A format-only check through the selected candidate’s relay matched those formats and selected `1080`. Full public download and playback from Explorer are Step 6 checks.
 - All 100 tests passed with `py -3 -m unittest discover -s tests -v`.
 
 **To repeat** Have `yt-dlp.exe`, `ffmpeg` and `ffprobe` on PATH, and install the browser dependencies given in Step 2. Run `py -3 tests/step3_fixture.py`, open `Video Fetch.cmd` and enter the printed URLs. Use `9` then `2` on `/choice` and press Ctrl+C during `/interrupt` after transfer progress appears. Run `py -3 -m unittest discover -s tests -v` for the regression suite.
@@ -93,9 +93,41 @@ To repeat the checks, run `py -3 -m unittest discover -s tests -v`. For an Explo
 - With fixture origin `http://127.0.0.1:56202`, `Video Fetch.cmd` selected `450` for the played-low, best-last HLS case (384×216 with audio), and `520+sound-English` for separate audio (320×180 with audio). Selecting title 2 after invalid input downloaded its 128×72 video. Invalid media, a short response, and Ctrl+C each exited 1 and retained the original HTML.
 - The live Mux index listed seven titles. yt-dlp evaluated five variants of the adaptive Big Buck Bunny master through the relay and selected 1920×1080 in a format-only check.
 
-## Step 4 - Verify the Windows first-run experience
+## Step 4 - Show progress in a Windows window
 
-**Depends on** Step 3 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.
+**Depends on** Step 3. **Outcome** A user who double-clicks the launcher can see what the app is doing from URL entry through verification of the saved video.
+
+**Scope** Keep the window responsive during retrieval, discovery and download. Report actual milestones such as saving the original HTML, opening Chromium, pressing Play and waiting for a stream. Show elapsed time during discovery. During transfer, show percentage, speed and ETA when available, or bytes received when the total is unknown. Label separate video and audio transfers, merging and final verification. Preserve the title choice for ambiguous pages. On success offer to open the output folder. On failure show the failed stage and paths to available dumps.
+
+**Verify** Launch from Explorer against the local Play-triggered player, separate-audio fixture and no-media fixture. Record the input URLs, observed stage labels and final paths. Compare the Play milestone with the fixture request log, confirm the window stays responsive during the no-media wait, and open the retained HTML after timeout. For separate streams, confirm each transfer is labeled and success appears only after the merged file passes verification.
+
+**Windows verification, December 1, 2026**
+
+Double-clicking `Video Fetch.cmd` in Explorer opened a single URL and progress window. It accepted successive URLs. Run folders below are under `D:\Libraries\Downloads\Video Fetch`.
+
+- At `http://127.0.0.1:56149/watch`, the history showed **Saved HTML**, **Chromium opened**, **Waiting for a stream**, **Play clicked**, **Waiting for a stream**, **Stream found (1 title)** and **Automatically selected: manifest**. The fixture logged two visits to `/watch`, then `/frame`, `/play`, `/stream/start`, the extensionless master and the low playlist. yt-dlp downloaded format `450` from the master. FFprobe found 384×216 H.264 and AAC, 2.187683 s. **Open folder** opened `2026-12-01_10-54-40__jjwa7fv` in Explorer, containing `video.mp4`, `page.dump` and `rendered.dump`. The original matched all 240 fixture bytes, SHA-256 `320b981bf976723bc599d2be966c5c03190e7e3635ce061c7df08d767109a9c1`. On a repeat, **View rendered HTML** opened the rendered markup from `2026-12-01_11-00-23_p544k7lt` in Notepad, including `data-player="playing"`.
+- At `http://127.0.0.1:56149/separate`, the history showed **Video transfer (520)** from 828 bytes to 100%, **Audio transfer (sound-English)** from 765 bytes to 100%, **Merging video and audio**, then **Verifying the saved video with FFmpeg**. The window reported **Verified · Download complete**, formats `520+sound-English`, and `2026-12-01_11-01-34_xbnxx1r9\video.mp4`. FFprobe found 320×180 H.264 video and AAC audio, 2.021333 s.
+- At `http://127.0.0.1:8766/no-media`, the timer advanced while the window moved, maximized from 802×562 to 3440×1392 and restored. It displayed **Failed · Browser discovery** at 30 s and listed `page.dump` and `rendered.dump` in `2026-12-01_10-55-38_w6_w_zxk`. **View HTML** opened the original in Notepad showing `<title>Empty player</title><button>Play</button>`.
+- At `http://127.0.0.1:56149/choice`, the chooser listed **Unused short** and **Selected feature**. Selecting the feature downloaded format `140` to `2026-12-01_10-56-43_f_dx6pjy\video.mp4` (128×72, AAC, 2.187683 s). The fixture logged no request for `/unused.mp4`. The [Mux index](https://test-streams.mux.dev/) offered seven titles, including **Big Buck Bunny - adaptive qualities** at the [adaptive master](https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8). The live master advertised five resolutions up to 1920×1080. Cancelling at the chooser retained `2026-12-01_10-57-20_k2djg_8z\page.dump`. The full public download is a Step 6 check.
+- At `http://127.0.0.1:49705/unknown.mp4`, the MP4 response omitted Content-Length. The window showed **31,744 bytes received · 29.4 KiB/s** before completion. FFmpeg verified `2026-12-01_11-01-08_53fh54bl\video.mp4` (52,434 bytes). At `http://127.0.0.1:56149/invalid`, the text payload reached 100% transfer, then the window reported **Failed · FFmpeg verification**, with `page.dump` and the unverified file in `2026-12-01_10-58-30_mmiuhols`.
+- At `http://127.0.0.1:56149/interrupt`, the window showed **26.5% · 423.4 KiB/s · ETA 0:22**. **Cancel** reported the interrupted media transfer and listed `page.dump` and a 4,876,853-byte `video.mp4.part` in `2026-12-01_10-59-09_zovxpvpc`. Process inspection found the worker and both yt-dlp processes had exited. Closing the window during a second transfer also stopped the worker and both downloader processes, removed its temporary working directory and retained both the HTML and a 3,534,851-byte partial file in `2026-12-01_10-59-41_uahww720`.
+
+- Through the Python CLI, selecting `2` on the same `/choice` page exited 0 and saved format `140` in `2026-12-01_11-03-51_te_nrr58`. A Windows Ctrl+C event during the CLI `/interrupt` transfer exited 1, reported an incomplete run and retained its HTML in `2026-12-01_11-04-37_7k_d3eyq`.
+- All 145 tests passed on Windows with Python 3.14.6 in 665.625 seconds, including transfer formatting, malformed progress recovery, the verified-success gate, worker cleanup and grandchild termination.
+
+**To repeat** Start `py -3 tests/step3_fixture.py` for the download cases and `py -3 tests/step2_fixture.py` for the no-media case. Double-click `Video Fetch.cmd` and paste a printed URL. The Python CLI remains available with `py -3 video_fetch.py`. Run `py -3 -m unittest discover -s tests -v` for the regression suite.
+
+## Step 5 - Filter likely ads during video discovery
+
+**Depends on** Step 4. **Outcome** A page with a recognizable ad MP4 in its HTML and a feature revealed only after Play downloads the feature through the same launcher.
+
+**Scope** Apply conservative local ad rules to static and browser-discovered candidates. Continue into Chromium when static discovery yields only filtered sources. Install Playwright request filtering before navigation and offer a retry with filtering disabled if the player fails. Preserve the original HTML. Keep legitimate third-party media and ambiguous titles eligible for selection. Pass the selected title's master playlist to yt-dlp for quality selection.
+
+**Verify** Use a short local page with a static ad MP4, a browser-requested ad and a Play-triggered feature master. Record the URL, fixture request log, offered titles and saved file. Confirm the ad MP4 remains in the original dump, the browser ad request is blocked, and the downloaded video matches the feature. Repeat with a legitimate third-party clip and two unrelated titles to check the choices. Use a fixture whose player requires a blocked request to confirm that retrying without filtering recovers playback.
+
+## Step 6 - Verify the Windows first-run experience
+
+**Depends on** Steps 4 and 5 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.
 
 **Scope** Document the actual setup, output location and dependency diagnostics. Exercise the full launcher workflow without developer tools or LLM services.
 

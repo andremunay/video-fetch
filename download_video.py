@@ -1,6 +1,7 @@
 """Group media sources and run the installed yt-dlp downloader."""
 
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import copy_context
 import codecs
 from collections import deque
 from dataclasses import replace
@@ -28,6 +29,7 @@ import zlib
 from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables, is_audio_rendition
 from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
 from playback import Playback, header_referrer_policy, origin, referrer_for
+from progress_events import report
 from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT, RETRIEVAL_TIMEOUT, SNIFF_BYTES,
                          resolve_url, resource_url, sniff_media)
 
@@ -118,7 +120,7 @@ def group_static_candidates(candidates, playback):
             pass
         return None
 
-    print("Checking HLS playlist links...", flush=True)
+    report("note", "Checking HLS playlist links...")
     results = SimpleQueue()
     remaining = deque(playlists)
     parents = {}
@@ -379,15 +381,61 @@ def relayed(candidate):
             thread.join()
 
 
+def downloader_line(line):
+    fields = line.rstrip("\r\n").split("\t")
+    if len(fields) == 3 and fields[0] == "transfer":
+        info, progress = map(json.loads, fields[1:])
+        if info.get("vcodec") == "none":
+            label = "Audio transfer"
+        elif info.get("acodec") == "none":
+            label = "Video transfer"
+        elif info.get("vcodec") and info.get("acodec"):
+            label = "Video and audio transfer"
+        else:
+            label = "Media transfer"
+        received = progress.get("downloaded_bytes", 0)
+        total = progress.get("total_bytes")
+        percent = min(100, 100 * received / total) if total else None
+        parts = [f"{percent:.1f}%" if percent is not None else f"{received:,} bytes received"]
+        if speed := progress.get("speed"):
+            parts.append(f"{speed / 1024:,.1f} KiB/s")
+        if (eta := progress.get("eta")) is not None:
+            minutes, seconds = divmod(int(eta), 60)
+            parts.append(f"ETA {minutes}:{seconds:02}")
+        if format_id := info.get("format_id"):
+            label += f" ({format_id})"
+        report("transfer", f"{label} — {' · '.join(parts)}", stage=label, percent=percent,
+               finished=progress.get("status") == "finished")
+    elif len(fields) == 2 and fields[0] == "postprocess":
+        progress = json.loads(fields[1])
+        if progress.get("postprocessor") == "Merger" and progress.get("status") == "started":
+            report("stage", "Merging video and audio", stage="Merging video and audio")
+    elif line.strip():
+        report("note", line.rstrip())
+
+
 def run_downloader(args):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL, creationflags=flags) as process:
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace", creationflags=flags) as process:
+        def read_progress():
+            for line in process.stdout:
+                try:
+                    downloader_line(line)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    report("note", "yt-dlp sent an unreadable progress update.")
+
+        # Drain the pipe while the main thread remains interruptible on Windows.
+        reader = Thread(target=copy_context().run, args=(read_progress,), daemon=True)
+        reader.start()
         try:
             # Windows delivers Ctrl+C to Python between waits. An unbounded
             # wait can defer the interrupt until after the transfer finishes.
             while True:
                 try:
-                    return process.wait(timeout=0.25)
+                    status = process.wait(timeout=0.25)
+                    reader.join()
+                    return status
                 except subprocess.TimeoutExpired:
                     pass
         except KeyboardInterrupt:
@@ -484,14 +532,16 @@ def download(candidate, folder):
     direct = (not candidate.alternatives and suffix == ".mp4" and path.endswith(suffix)
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
     with TemporaryDirectory(prefix="video-fetch-") as work, ExitStack() as stack:
-        report = Path(work) / "result.jsonl"
+        result_path = Path(work) / "result.jsonl"
         args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--no-playlist", "--abort-on-error",
                 "--abort-on-unavailable-fragments", "--no-simulate", "--quiet", "--progress", "--newline",
-                "--progress-template", "download:Downloading %(progress._percent_str)s at %(progress._speed_str)s",
+                "--progress-template", "download:transfer\t%(info.{format_id,vcodec,acodec})j\t"
+                "%(progress.{downloaded_bytes,total_bytes,speed,eta,status})j",
+                "--progress-template", "postprocess:postprocess\t%(progress.{postprocessor,status})j",
                 "--progress-delta", "0.5", "--no-colors", "--encoding", "utf-8", "--ffmpeg-location", ffmpeg,
                 "--socket-timeout", str(REQUEST_TIMEOUT), "--retries", "2", "--fragment-retries", "2",
                 "--no-hls-use-mpegts", "-f", "bv*+ba/b", "-P", str(folder), "-o", "video.%(ext)s",
-                "--print-to-file", "after_move:%(.{format_id,filepath})j", str(report)]
+                "--print-to-file", "after_move:%(.{format_id,filepath})j", str(result_path)]
         if direct:
             args.extend(["--user-agent", (playback or Playback()).user_agent])
         else:
@@ -508,13 +558,14 @@ def download(candidate, folder):
         if status:
             raise DownloadError(f"yt-dlp exited with status {status}.")
         try:
-            metadata = json.loads(report.read_text(encoding="utf-8"))
+            metadata = json.loads(result_path.read_text(encoding="utf-8"))
             formats = metadata["format_id"]
             video = Path(metadata["filepath"]).resolve(strict=True)
             if not isinstance(formats, str) or not formats or video.parent != folder.resolve() or not video.is_file():
                 raise ValueError
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise DownloadError("yt-dlp did not report a completed video in the run folder.") from error
+    report("stage", "Verifying the saved video with FFmpeg", stage="FFmpeg verification")
     probe = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
                             "-protocol_whitelist", "file", "-i", str(video), "-map", "0:V:0",
                             "-frames:v", "1", "-f", "null", "-"],

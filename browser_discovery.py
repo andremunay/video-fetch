@@ -16,6 +16,7 @@ from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from hls_body import MAX_MANIFEST_BYTES
+from progress_events import report
 from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
 from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
                          resolve_url, resource_url, sniff_media)
@@ -1061,10 +1062,12 @@ class PlayControls:
                     }""", timeout=CONTROL_TIMEOUT_MS)
                     if not started:
                         continue
+                    report("note", "Play activated on the video")
                 else:
                     if await self.state(control, native, frame) != [control_id, player]:
                         continue
                     await control.click(timeout=CONTROL_TIMEOUT_MS)
+                    report("note", "Play clicked")
             except browser_error:
                 continue
             self.attempts[control_id] = (tries + 1, monotonic() + REQUEST_GRACE * (tries + 1))
@@ -1306,6 +1309,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell'
                 ) from None
             raise
+        report("note", "Chromium opened")
         stage = "setting up browser observation"
         context = await browser.new_context()
         await context.expose_binding("__videoFetchBody", player_body)
@@ -1331,6 +1335,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             headers = await navigation.request.all_headers()
             playback.user_agent = headers.get("user-agent", playback.user_agent)
         stage = None
+        report("note", "Waiting for a stream")
         # Let automatic playback issue its initial requests before activating Play.
         click_after = monotonic() + 1
         waiting_for_play = True
@@ -1399,6 +1404,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             if now >= click_after:
                 clicked, waiting_for_play = await controls.activate(page, browser_error)
                 if clicked:
+                    report("note", "Waiting for a stream")
                     click_after = monotonic() + PLAY_RETRY
                     settled_since = monotonic()
             if candidates:
@@ -1449,12 +1455,12 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             with suppress(browser_error):
                 playback.browser_cookies(cookies.result())
         else:
-            print("Chromium did not return playback cookies before the discovery deadline.")
+            report("note", "Chromium did not return playback cookies before the discovery deadline.")
         for url, task in requests.items():
             if task.done() and task.result() is not None:
                 playback.remember(url, task.result())
             elif url in essential:
-                print(f"Chromium could not capture playback headers for {url}. Reopen the page if access fails.")
+                report("note", f"Chromium could not capture playback headers for {url}. Reopen the page if access fails.")
         media.playback_context(playback)
 
         def with_context(item):
@@ -1486,9 +1492,9 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     temporary.write_bytes(data)
                     temporary.replace(rendered_path)
                 except OSError as error:
-                    print(f"Could not save rendered.dump: {error}")
+                    report("note", f"Could not save rendered.dump: {error}")
                 else:
-                    print(f"Rendered HTML: {rendered_path}")
+                    report("rendered", f"Rendered HTML: {rendered_path}", path=str(rendered_path))
                 finally:
                     with suppress(OSError):
                         temporary.unlink(missing_ok=True)

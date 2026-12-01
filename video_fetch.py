@@ -23,6 +23,7 @@ from uuid import UUID
 import zlib
 
 from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy, meta_referrer_policy
+from progress_events import report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
 
 
@@ -237,7 +238,9 @@ def create_run_folder() -> Path:
     output = downloads_folder() / "Video Fetch"
     output.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_")
-    return Path(mkdtemp(prefix=stamp, dir=output))
+    folder = Path(mkdtemp(prefix=stamp, dir=output))
+    report("folder", folder=str(folder))
+    return folder
 
 
 def save_dump(body: bytes) -> Path:
@@ -567,15 +570,16 @@ def discover_page(url, result):
     try:
         body = decode_content(result.body, ",".join(result.headers.get_all("Content-Encoding", [])))
     except (OSError, EOFError, ValueError, zlib.error) as error:
-        print(f"HTTP content decoding failed: {error}")
+        report("error", f"HTTP content decoding failed: {error}")
         return None
     try:
         dump = save_dump(body)
     except OSError as error:
-        print(f"Could not save page.dump: {error}")
+        report("error", f"Could not save page.dump: {error}", stage="Saving original HTML")
         return None
 
-    print(f"Saved HTML: {dump}", flush=True)
+    report("html", f"Saved HTML: {dump}", path=str(dump))
+    report("stage", "Inspecting the page for media", stage="Static discovery")
     try:
         html = decode_html(body, result.headers.get_content_charset())
         playback = result.playback or Playback()
@@ -583,31 +587,36 @@ def discover_page(url, result):
         playback = replace(playback, page=result.url, referrer_policy=policy or playback.referrer_policy)
         candidates = discover(html, result.url, playback=playback)
     except (AssertionError, ValueError) as error:
-        print(f"Static discovery failed while reading the page: {display_label(str(error))}")
+        report("error", f"Static discovery failed while reading the page: {display_label(str(error))}")
         return None
     if candidates:
         candidates = group_static_candidates(candidates, playback)
-        print("Static candidates:")
+        report("note", "Static candidates:")
     else:
         from browser_discovery import BrowserDiscoveryError, discover_browser
 
-        print("Static discovery found no HLS or MP4 sources. Checking the player in Chromium...", flush=True)
+        report("stage", "Static discovery found no HLS or MP4 sources. Checking the player in Chromium...",
+               stage="Browser discovery")
         rendered = dump.with_name("rendered.dump")
         try:
             candidates = discover_browser(url, rendered)
         except (BrowserDiscoveryError, OSError) as error:
-            print(f"Browser discovery failed: {error}")
-            print(f"Original HTML: {dump}")
+            report("error", f"Browser discovery failed: {error}")
+            report("note", f"Original HTML: {dump}")
             return None
-        print("Browser candidates:")
+        report("note", "Browser candidates:")
     return candidates, dump.parent
+
+
+def candidate_label(candidate):
+    filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
+    return candidate.label or display_label(filename) or "Media source"
 
 
 def select_candidate(candidates):
     numbered = len(candidates) > 1
     for index, candidate in enumerate(candidates, 1):
-        filename = unquote(urlsplit(candidate.url).path.rsplit("/", 1)[-1])
-        label = candidate.label or display_label(filename) or "Media source"
+        label = candidate_label(candidate)
         number = f"{index}. " if numbered else ""
         print(f"  {number}[{candidate.kind}] {label}: {candidate.url}")
     if not numbered:
@@ -626,38 +635,37 @@ def select_candidate(candidates):
         print("Enter one of the listed numbers, or Q to cancel.")
 
 
-def main() -> int:
+def run(url, choose=select_candidate) -> int:
     from download_video import DownloadError, download
 
-    print("Video Fetch")
     try:
-        url = http_url(input("Paste a video page or direct media URL and press Enter: ").strip())
-    except (EOFError, ValueError):
-        print("Input error: Enter a complete HTTP or HTTPS URL.")
+        url = http_url(url.strip())
+    except ValueError:
+        report("error", "Input error: Enter a complete HTTP or HTTPS URL.", stage="URL entry")
         return 1
 
-    print(f"Fetching {url}", flush=True)
+    report("stage", f"Fetching {url}", stage="Page retrieval")
     try:
         result = fetch_with_deadline(url)
     except HTTPError as error:
         error.close()
-        print(f"Page retrieval failed: HTTP {error.code} returned for {error.url}")
+        report("error", f"Page retrieval failed: HTTP {error.code} returned for {error.url}")
         return 1
     except zlib.error as error:
-        print(f"HTTP content decoding failed: {error}")
+        report("error", f"HTTP content decoding failed: {error}")
         return 1
     except (OSError, HTTPException, ValueError) as error:
-        print(f"Page retrieval failed: {error}")
+        report("error", f"Page retrieval failed: {error}")
         return 1
 
-    print(f"Final URL: {result.url}")
+    report("note", f"Final URL: {result.url}")
     if isinstance(result, Candidate):
-        print(f"Direct media ({result.kind}): {result.url}")
+        report("note", f"Direct media ({result.kind}): {result.url}")
         selected = result
         try:
             folder = create_run_folder()
         except OSError as error:
-            print(f"Could not create the download folder: {error}")
+            report("error", f"Could not create the download folder: {error}", stage="Output folder")
             return 1
     else:
         discovery = discover_page(url, result)
@@ -665,25 +673,39 @@ def main() -> int:
             return 1
         candidates, folder = discovery
         if not candidates:
-            print(f"No downloadable title found. Run folder: {folder}")
+            report("error", f"No downloadable title found. Run folder: {folder}")
             return 1
-        selected = select_candidate(candidates)
+        report("stage", f"Stream found ({len(candidates)} title{'s' if len(candidates) != 1 else ''})",
+               stage="Title selection")
+        selected = choose(candidates)
         if selected is None:
-            print(f"Download cancelled. Run folder: {folder}")
+            report("cancelled", f"Download cancelled. Run folder: {folder}")
             return 1
 
-    print(f"Downloading from {selected.url}", flush=True)
+        if len(candidates) == 1:
+            report("note", f"Automatically selected: {candidate_label(selected)}")
+        else:
+            report("note", f"Selected title: {candidate_label(selected)}")
+    report("stage", f"Downloading from {selected.url}", stage="Preparing download")
     try:
         formats, video = download(selected, folder)
     except KeyboardInterrupt:
-        print(f"\nDownload interrupted. Run incomplete. Run folder: {folder}", flush=True)
+        report("cancelled", f"\nDownload interrupted. Run incomplete. Run folder: {folder}")
         return 1
     except (DownloadError, OSError) as error:
-        print(f"Download failed: {error}\nRun incomplete. Run folder: {folder}")
+        report("error", f"Download failed: {error}\nRun incomplete. Run folder: {folder}")
         return 1
-    print(f"Selected formats: {display_label(formats)}")
-    print(f"Saved video: {video}")
+    report("success", f"Selected formats: {display_label(formats)}\nSaved video: {video}", path=str(video))
     return 0
+
+
+def main() -> int:
+    print("Video Fetch")
+    try:
+        url = input("Paste a video page or direct media URL and press Enter: ")
+    except EOFError:
+        url = ""
+    return run(url)
 
 
 if __name__ == "__main__":
