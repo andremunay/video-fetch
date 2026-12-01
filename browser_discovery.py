@@ -20,11 +20,39 @@ REQUEST_GRACE = 4
 PLAY_RETRY = 1.2
 CONTROL_TIMEOUT_MS = 350
 PLAY_NAME = re.compile(r"^play(?:\s+(?:video|movie|clip|now))?$", re.I)
-URI_ATTRIBUTE = re.compile(r'(?:^|,)URI="([^"]+)"')
+HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=(?:"([^"]*)"|[^,"]*)')
+VARIABLE_REFERENCE = re.compile(r'\{\$([a-zA-Z0-9_-]+)\}')
 
 
 class BrowserDiscoveryError(Exception):
     pass
+
+
+class PlaylistVariables:
+    def __init__(self):
+        self.values = {}
+        # Bound the cumulative cost of substituting repeated values in one manifest.
+        self.remaining = MAX_MANIFEST_BYTES
+
+    def define(self, attributes):
+        name = attributes.get("NAME")
+        if name and "VALUE" in attributes:
+            self.values[name] = self.expand(attributes["VALUE"])
+
+    def _replace(self, match):
+        value = self.values.get(match[1])
+        if value is None or len(value) > self.remaining:
+            raise ValueError
+        self.remaining -= len(value)
+        return value
+
+    def expand(self, text):
+        if "{$" not in text:
+            return text
+        try:
+            return VARIABLE_REFERENCE.sub(self._replace, text)
+        except ValueError:
+            return None
 
 
 class ObservedMedia:
@@ -42,6 +70,7 @@ class ObservedMedia:
 
     def manifest(self, url, body):
         self.add(Candidate(url, "HLS"))
+        variables = PlaylistVariables()
         variant_follows = False
         for line in body.decode("utf-8-sig", errors="replace").splitlines():
             line = line.strip()
@@ -58,14 +87,17 @@ class ObservedMedia:
                 if tag == "#EXT-X-STREAM-INF":
                     variant_follows = True
                     continue
-                if tag not in {"#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-MEDIA", "#EXT-X-MAP", "#EXT-X-PART"}:
+                if tag not in {"#EXT-X-DEFINE", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-MEDIA",
+                               "#EXT-X-MAP", "#EXT-X-PART"}:
                     continue
-                match = URI_ATTRIBUTE.search(attributes)
-                if not match:
+                quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(attributes) if match[2] is not None}
+                if tag == "#EXT-X-DEFINE":
+                    variables.define(quoted)
                     continue
-                relative = match[1]
+                relative = quoted.get("URI", "")
                 segment = tag in {"#EXT-X-MAP", "#EXT-X-PART"}
-            member = resolve_url(url, relative)
+            relative = variables.expand(relative)
+            member = resolve_url(url, relative) if relative else None
             if member and member != url:
                 self.members.add(member)
                 if segment:
@@ -527,7 +559,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     settled_since = monotonic()
                 settled = monotonic() - settled_since
                 awaiting_media = any(deadline > monotonic() for deadline in request_deadlines.values())
-                if not waiting_for_play and settled >= 1 and (not awaiting_media or settled >= REQUEST_GRACE):
+                # A preload can finish before its page mounts the feature's Play
+                # control. Allow the same startup grace as a pending media request
+                # until an activation yields media. Unrelated traffic cannot renew it.
+                settle_for = REQUEST_GRACE if awaiting_media or not controls.settled_players else 1
+                if not waiting_for_play and settled >= settle_for:
                     return
             last_candidates = candidates
             await asyncio.sleep(0.2)

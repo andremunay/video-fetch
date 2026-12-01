@@ -23,6 +23,41 @@ import video_fetch
 
 
 class GroupingTests(unittest.TestCase):
+    def test_local_playlist_variables_in_member_uris(self):
+        media = ObservedMedia()
+        origin = "https://media.example/"
+        master = origin + "master"
+        child = origin + "low/index.m3u8"
+        media.manifest(master, b'#EXTM3U\n#EXT-X-DEFINE:NAME="level",VALUE="low"\n'
+                               b'#EXT-X-DEFINE:VALUE="en,US%2Fcc",NAME="language"\n'
+                               b'#EXT-X-MEDIA:TYPE=AUDIO,URI="audio?lang={$language}"\n'
+                               b'#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI="{$level}/frames"\n'
+                               b'#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/index.m3u8\n')
+        media.manifest(child, b'#EXTM3U\n#EXT-X-DEFINE:NAME="file",VALUE="clip 1"\n'
+                              b'#EXT-X-MAP:URI="{$file}-init.mp4"\n#EXT-X-PART:URI="{$file}-part.mp4"\n'
+                              b'#EXTINF:1,\n{$file}.mp4\n')
+        for path in ("audio?lang=en,US%2Fcc", "low/frames", "low/clip%201-init.mp4",
+                     "low/clip%201-part.mp4", "low/clip%201.mp4", "trailer.mp4"):
+            media.add(Candidate(origin + path, "MP4" if path.endswith(".mp4") else "HLS"))
+        self.assertEqual(media.candidates(), [Candidate(master, "HLS master"), Candidate(origin + "trailer.mp4", "MP4")])
+
+    def test_unresolved_variables_do_not_create_member_urls(self):
+        media = ObservedMedia()
+        origin = "https://media.example/"
+        media.manifest(origin + "first", b'#EXTM3U\n#EXT-X-DEFINE:NAME="level",VALUE="low"\n')
+        media.manifest(origin + "second", b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/child\n'
+                                          b'#EXT-X-DEFINE:NAME="level",VALUE="other"\n')
+        self.assertEqual(media.members, set())
+
+    def test_substitution_stays_bounded_for_repeated_references(self):
+        media = ObservedMedia()
+        url = "https://media.example/master"
+        with patch.object(browser_discovery, "MAX_MANIFEST_BYTES", 64):
+            media.manifest(url, b'#EXTM3U\n#EXT-X-DEFINE:NAME="x",VALUE="abcdefgh"\n'
+                           + b'#EXT-X-STREAM-INF:BANDWIDTH=1\n' + b'{$x}' * 9
+                           + b'\n#EXT-X-STREAM-INF:BANDWIDTH=1\nordinary\n')
+        self.assertEqual(media.members, {"https://media.example/ordinary"})
+
     def test_redirected_variants_audio_iframe_and_fragments_belong_to_master(self):
         media = ObservedMedia()
         origin = "https://media.example/"
@@ -221,6 +256,43 @@ class BrowserPlayerTests(unittest.TestCase):
         ])
         self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"], ["/case", "/ad", "/feature"])
         self.assertIn('data-feature="#EXTM3U"', self.rendered.read_text(encoding="utf-8"))
+
+    def test_preview_before_play_control_mounts_reveals_feature(self):
+        self.page("""<body><script>
+            fetch('/preview');
+            setTimeout(() => {
+                const button = document.createElement('button');
+                button.textContent = 'Play video';
+                button.onclick = async () => fetch(await (await fetch('/play')).json());
+                document.body.append(button);
+            }, 2300);
+        </script>""")
+        self.server.routes["/preview"] = ("video/mp4", b"preview")
+        candidates = self.scan("/case", timeout=8)
+        self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"],
+                         ["/case", "/preview", "/play", self.server.master])
+        self.assertCountEqual(candidates, [Candidate(self.origin + "/preview", "MP4"),
+                                           Candidate(self.origin + self.server.master, "HLS master")])
+
+    def test_defined_variant_requested_by_player_groups_under_master(self):
+        self.page("""<script>
+            (async () => {
+                const master = await (await fetch('/master')).text();
+                const level = master.match(/#EXT-X-DEFINE:NAME="level",VALUE="([^"]+)"/)[1];
+                const variant = master.trim().split('\\n').pop().replace('{$level}', level);
+                await fetch(variant);
+                await fetch('/trailer');
+            })();
+        </script>""")
+        self.server.routes["/master"] = ("application/octet-stream", b'#EXTM3U\n#EXT-X-DEFINE:NAME="level",VALUE="low"\n'
+                                         b'#EXT-X-STREAM-INF:BANDWIDTH=1\n{$level}/index.m3u8\n')
+        self.server.routes["/low/index.m3u8"] = ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+        self.server.routes["/trailer"] = ("video/mp4", b"trailer")
+        candidates = self.scan("/case", timeout=8)
+        self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"],
+                         ["/case", "/master", "/low/index.m3u8", "/trailer"])
+        self.assertCountEqual(candidates, [Candidate(self.origin + "/master", "HLS master"),
+                                           Candidate(self.origin + "/trailer", "MP4")])
 
     def test_two_play_controls_in_one_frame_request_both_titles_once(self):
         self.page("""<main><video></video><section><button>Play</button></section>
