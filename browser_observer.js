@@ -69,11 +69,44 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     const report = window.__videoFetchBody;
     const owners = window[Symbol.for("video-fetch.owners")] = new WeakMap();
     let active;
-    const owner = () => window.event?.composedPath().map(node => owners.get(node)).find(Boolean) || active;
+    const owner = () => window.event?.composedPath().map(node => owners.get(node)).find(Boolean)
+        || owners.get(document.currentScript) || active;
+
+    function watchScripts(records, activation) {
+        if (!activation) return;
+        function watch(script) {
+            if (owners.has(script) || !script.getAttribute("src")) return;
+            const url = script.src;
+            owners.set(script, activation);
+            script.addEventListener("error", () => window.__videoFetchFailed(url, activation).catch(() => {}), {once: true});
+        }
+        for (const record of records) {
+            if (record.type === "attributes") {
+                if (record.target instanceof HTMLScriptElement) watch(record.target);
+                continue;
+            }
+            for (const node of record.addedNodes) {
+                if (node instanceof HTMLScriptElement) watch(node);
+                else if (node instanceof Element) node.querySelectorAll("script[src]").forEach(watch);
+            }
+        }
+    }
+
+    const scriptObserver = window.__videoFetchFailed && new MutationObserver(records => watchScripts(records, owner()));
+    scriptObserver?.observe(document, {subtree: true, childList: true, attributes: true, attributeFilter: ["src"]});
+
+    function restoreActivation(activation, previous) {
+        try {
+            // A timer or promise callback can finish before mutation delivery.
+            if (scriptObserver && activation) watchScripts(scriptObserver.takeRecords(), activation);
+        } catch { /* Observation must not interfere with player code. */ }
+        active = previous;
+    }
+
     function runAs(activation, callback) {
         const previous = active;
         active = activation;
-        try { return callback(); } finally { active = previous; }
+        try { return callback(); } finally { restoreActivation(activation, previous); }
     }
     window[Symbol.for("video-fetch.play")] = video => runAs(owners.get(video), () => video.play().catch(() => {}));
 
@@ -95,7 +128,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                     let previous;
                     queueMicrotask(() => { previous = active; active = activation; });
                     try { return callback(value); }
-                    finally { queueMicrotask(() => { active = previous; }); }
+                    finally { queueMicrotask(() => restoreActivation(activation, previous)); }
                 };
                 return Promise.prototype.then.call(this, notify(fulfilled), notify(rejected));
             };

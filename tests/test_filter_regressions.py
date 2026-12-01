@@ -278,6 +278,82 @@ class FilteredPlayerTests(unittest.TestCase):
                 self.assertTrue((folder / "rendered.dump").is_file())
                 self.assertEqual((folder / "rendered-retry.dump").exists(), answers[0] == "r")
 
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("yt-dlp", "ffprobe", "ffmpeg")), "Needs download tools")
+    def test_blocked_play_script_with_trailer_prompts_before_downloading(self):
+        self.page("""<body><button>Play</button><script>
+            const trailer=document.createElement('a'); trailer.href=['/trailer','mp4'].join('.');
+            trailer.textContent='Trailer'; document.body.append(trailer);
+            document.querySelector('button').onclick = () => {
+                const script=document.createElement('script'); script.src='/preroll/bootstrap.js';
+                script.onload=() => {
+                    document.body.dataset.player='playing';
+                    fetch('/feature');
+                };
+                document.head.appendChild(script);
+            };</script></body>""")
+        self.routes["/preroll/bootstrap.js"] = b"window.playerReady = true;", "text/javascript"
+        self.routes["/trailer.mp4"] = self.routes["/feature"] = self.movie, "video/mp4"
+        for answers, chosen in [(('q',), None), (('c',), "/trailer.mp4"), (('r', '1'), "/feature")]:
+            with self.subTest(answers=answers):
+                self.server.requests.clear()
+                status, log = self.run_cli(*answers, timeout=7)
+                self.assertIn("A Play request was filtered", log)
+                self.assertEqual(status, int(chosen is None), log)
+                self.assertEqual("/preroll/bootstrap.js" in self.paths(), answers[0] == "r")
+                self.assertEqual("/trailer.mp4" in self.paths(), chosen == "/trailer.mp4")
+                self.assertEqual("/feature" in self.paths(), chosen == "/feature")
+                folder = max((self.folder / "Video Fetch").iterdir(), key=lambda p: p.stat().st_ctime_ns)
+                self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
+                self.assertNotIn(b'data-player="playing"', (folder / "rendered.dump").read_bytes())
+                self.assertEqual((folder / "video.mp4").exists(), chosen is not None)
+                retry = folder / "rendered-retry.dump"
+                self.assertEqual(retry.exists(), answers[0] == "r")
+                if retry.exists():
+                    self.assertIn(b'data-player="playing"', retry.read_bytes())
+
+    def test_delayed_play_script_redirect_stays_attributed_to_play(self):
+        self.page("""<body><button>Play</button><a href="/trailer.mp4">Trailer</a><script>
+            const script=document.createElement('script'); document.head.append(script);
+            document.querySelector('button').onclick = () => setTimeout(() => {
+                script.src='/bootstrap';
+            }, 150);
+            </script></body>""")
+        self.routes["/bootstrap"] = lambda h: h.redirect("/preroll/bootstrap.js")
+        self.assertEqual([c.label for c in self.scan(timeout=7)], ["Trailer"])
+        self.assertIn("/bootstrap", self.paths())
+        self.assertNotIn("/preroll/bootstrap.js", self.paths())
+        self.assertTrue(self.ad_filter.interrupted_play)
+
+    def test_unrelated_blocked_script_does_not_interrupt_play(self):
+        self.page("""<body><button>Play</button><a href="/trailer.mp4">Trailer</a><script>
+            document.querySelector('button').onclick = () => fetch('/play');
+            setTimeout(() => {
+                const script=document.createElement('script'); script.src='/preroll/unrelated.js';
+                document.head.append(script);
+            }, 1800);
+            </script></body>""")
+        self.routes["/play"] = b"OK", "text/plain"
+        self.assertEqual([c.label for c in self.scan(timeout=7)], ["Trailer"])
+        self.assertIn("/play", self.paths())
+        self.assertNotIn("/preroll/unrelated.js", self.paths())
+        self.assertTrue(self.ad_filter.matched)
+        self.assertFalse(self.ad_filter.interrupted_play)
+
+    def test_successful_script_play_with_incidental_blocked_script_needs_no_retry(self):
+        self.page("""<body><button>Play</button><script>
+            document.querySelector('button').onclick = () => {
+                const incidental=document.createElement('script'); incidental.src='/preroll/incidental.js';
+                const feature=document.createElement('script'); feature.src='/player.js';
+                document.head.append(incidental, feature);
+            };
+            </script></body>""")
+        self.routes["/player.js"] = b"fetch('/feature')", "text/javascript"
+        self.routes["/feature"] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\n", "application/vnd.apple.mpegurl"
+        self.assertEqual([c.url for c in self.scan(timeout=7)], [self.origin + "/feature"])
+        self.assertNotIn("/preroll/incidental.js", self.paths())
+        self.assertTrue(self.ad_filter.matched)
+        self.assertFalse(self.ad_filter.interrupted_play)
+
 
 class RetryWindowTests(unittest.TestCase):
     def test_retry_keys_continue_cancel_and_retained_rendered_preference(self):

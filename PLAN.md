@@ -169,6 +169,10 @@ All 164 tests passed on Windows with Python 3.14.6 in 751.090 seconds. The nine 
 
 - The Windows suite passed all 178 tests in 856.106 seconds, including the 14 new filter and retry regressions.
 
+**F06 follow-up verification, December 1, 2026**
+
+At `http://127.0.0.1:57462/watch`, the reviewed revision blocked the script inserted by Play and automatically downloaded Trailer. Running the same fixture after the fix at `http://127.0.0.1:64828/watch` offered recovery once. Retrying loaded `/preroll/bootstrap.js`, exposed Feature alongside Trailer, and downloaded the selected `/feature.mp4` through yt-dlp. FFmpeg verified the file. The server received no trailer request, and the run retained `page.dump`, `rendered.dump`, and `rendered-retry.dump`.
+
 ## Step 6 - Verify the Windows first-run experience
 
 **Depends on** Steps 4 and 5 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.
