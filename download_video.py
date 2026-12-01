@@ -1,9 +1,10 @@
 """Group media sources and run the installed yt-dlp downloader."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from secrets import token_urlsafe
 import shutil
 import signal
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import SpooledTemporaryFile, TemporaryDirectory
 from threading import Lock, Thread
 from time import monotonic
 from urllib.error import HTTPError
@@ -21,14 +22,14 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, build_opener
 import zlib
 
-from browser_discovery import HLS_ATTRIBUTE, MAX_MANIFEST_BYTES, ObservedMedia, PlaylistVariables
-from playback import Playback
+from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables
+from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
+from playback import Playback, origin
 from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT, RETRIEVAL_TIMEOUT, SNIFF_BYTES,
                          resolve_url, resource_url, sniff_media)
 
 
 PLAYLIST_ATTRIBUTES = {"#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF", "#EXT-X-RENDITION-REPORT"}
-URI_ATTRIBUTE = re.compile(r'(^|,)URI="([^"]*)"')
 MIME_HLS = "application/vnd.apple.mpegurl"
 
 
@@ -37,9 +38,10 @@ class DownloadError(Exception):
 
 
 class ScopedRedirects(HTTPRedirectHandler):
-    def __init__(self, playback, root):
+    def __init__(self, playback, root, inherited):
         self.playback = playback
         self.root = root
+        self.inherited = inherited
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = resolve_url(req.full_url, newurl)
@@ -48,47 +50,25 @@ class ScopedRedirects(HTTPRedirectHandler):
         # Keep Range for byte-range playlists and downloads. Recalculate all
         # playback headers and cookies against the destination of each hop.
         keep = {name: value for name, value in req.header_items() if name.lower() == "range"}
-        return self.playback.request(self.root, resource_url(target), method=req.get_method(), headers=keep)
+        return self.playback.request(self.root, resource_url(target), method=req.get_method(), headers=keep,
+                                     inherited=self.inherited)
 
 
-def open_media(playback, root, url, *, method="GET", headers=None):
-    opener = build_opener(ScopedRedirects(playback, root), HTTPCookieProcessor(playback.cookies))
-    return opener.open(playback.request(root, url, method=method, headers=headers), timeout=REQUEST_TIMEOUT)
-
-
-def read_manifest(response):
-    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
-    if encoding in {"", "identity"}:
-        data = response.read(SNIFF_BYTES)
-        if sniff_media(data, "") != "HLS":
-            raise DownloadError("The response did not contain an HLS playlist.")
-        data += response.read(MAX_MANIFEST_BYTES + 1 - len(data))
-    elif encoding in {"gzip", "x-gzip", "deflate"}:
-        data = response.read(MAX_MANIFEST_BYTES + 1)
-        windows = (16 + zlib.MAX_WBITS,) if encoding != "deflate" else (zlib.MAX_WBITS, -zlib.MAX_WBITS)
-        for bits in windows:
-            try:
-                decoder = zlib.decompressobj(bits)
-                data = decoder.decompress(data, MAX_MANIFEST_BYTES + 1)
-                if not decoder.eof:
-                    raise DownloadError("The HLS playlist exceeded the size limit or ended early.")
-                break
-            except zlib.error:
-                if bits == windows[-1]:
-                    raise
-    else:
-        raise DownloadError(f"Unsupported HLS content encoding: {encoding}.")
-    if len(data) > MAX_MANIFEST_BYTES:
-        raise DownloadError("The HLS playlist exceeded the size limit.")
-    if sniff_media(data, "") != "HLS":
-        raise DownloadError("The response did not contain an HLS playlist.")
-    return data
+def open_media(playback, root, url, *, method="GET", headers=None, inherited=None):
+    opener = build_opener(ScopedRedirects(playback, root, inherited), HTTPCookieProcessor(playback.cookies))
+    request = playback.request(root, url, method=method, headers=headers, inherited=inherited)
+    return opener.open(request, timeout=REQUEST_TIMEOUT)
 
 
 def group_static_candidates(candidates, playback):
     playlists = [candidate.url for candidate in candidates if candidate.kind == "HLS"]
-    if len(candidates) < 2 or not playlists:
+    if len(candidates) < 2:
         return [replace(candidate, playback=playback) for candidate in candidates]
+    media = ObservedMedia()
+    for candidate in candidates:
+        media.add(candidate)
+    if not playlists:
+        return [replace(candidate, playback=playback) for candidate in media.candidates()]
 
     def inspect(url):
         session = playback.snapshot()
@@ -97,7 +77,10 @@ def group_static_candidates(candidates, playback):
                 mime = response.headers.get_content_type()
                 if mime in HTML_TYPES or MEDIA_TYPES.get(mime) == "MP4":
                     return None
-                return resource_url(response.url), read_manifest(response), session
+                with manifest_body(response) as playlist:
+                    body = playlist.read()
+                if sniff_media(body[:SNIFF_BYTES], "") == "HLS":
+                    return resource_url(response.url), body, session
         except HTTPError as error:
             error.close()
         except (DownloadError, HTTPException, OSError, ValueError, zlib.error):
@@ -124,10 +107,7 @@ def group_static_candidates(candidates, playback):
     for _ in range(min(len(playlists), 8)):
         Thread(target=probe_playlists, daemon=True).start()
 
-    media = ObservedMedia()
     sessions = {}
-    for candidate in candidates:
-        media.add(candidate)
     for _ in playlists:
         try:
             url, result = results.get(timeout=max(0, deadline - monotonic()))
@@ -139,7 +119,10 @@ def group_static_candidates(candidates, playback):
             if final != url:
                 media.redirect(url, final)
             media.manifest(final, body)
-    return [replace(candidate, playback=sessions.get(candidate.url, playback)) for candidate in media.candidates()]
+    media.playback_context(playback)
+    return [replace(candidate, playback=sessions.get(candidate.url, playback),
+                    alternatives=tuple(replace(item, playback=sessions.get(item.url, playback))
+                                       for item in candidate.alternatives)) for candidate in media.candidates()]
 
 
 class MediaRelay(ThreadingHTTPServer):
@@ -149,6 +132,7 @@ class MediaRelay(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), RelayHandler)
         self.root = candidate.url
         self.playback = candidate.playback or Playback()
+        self.manifests = self.playback.manifests.copy()
         self.prefix = "/" + token_urlsafe(24)
         self.paths = {}
         self.resources = {}
@@ -156,53 +140,80 @@ class MediaRelay(ThreadingHTTPServer):
         kind = "HLS" if candidate.kind.startswith("HLS") else candidate.kind
         self.source = self.register(self.root, kind)
 
-    def register(self, url, kind=None, variables=None):
+    def register(self, url, kind=None, variables=None, inherited=None):
         suffix = {"HLS": ".m3u8", "MP4": ".mp4"}.get(kind)
         if suffix is None:
             extension = re.search(r"\.[a-zA-Z0-9]{1,8}$", urlsplit(url).path)
             suffix = extension[0] if extension else ""
-        key = (url, kind, tuple(sorted((variables or {}).items())))
+        scope_key = (inherited[0], tuple(sorted(inherited[1].items()))) if inherited else None
+        key = (url, kind, tuple(sorted((variables or {}).items())), scope_key)
         with self.lock:
             path = self.paths.get(key)
             if path is None:
                 path = f"{self.prefix}/{len(self.paths)}{suffix}"
                 self.paths[key] = path
-                self.resources[path] = (url, kind, variables)
+                self.resources[path] = (url, kind, variables, inherited)
         return f"http://127.0.0.1:{self.server_port}{path}"
 
-    def playlist(self, final, body, parent):
+    def playlist(self, final, body, parent, output, inherited=None):
+        if sniff_media(body.read(SNIFF_BYTES), "") != "HLS":
+            raise DownloadError("The response did not contain an HLS playlist.")
+        body.seek(0)
         variables = PlaylistVariables(final, parent or {})
-        lines = []
         variant_follows = False
+        site = origin(final)
+        context = self.playback.request_context(self.root, final, inherited)
 
-        def member(value, kind):
-            value = variables.expand(value)
+        def member(value, kind, *, variant=False):
             url = resolve_url(final, value) if value else None
             if not url:
                 raise DownloadError("The HLS playlist contains an unsupported or undefined media URL.")
-            return self.register(resource_url(url), kind, variables.values.copy() if kind == "HLS" else None)
+            destination = origin(url)
+            scope = (site, context) if site == destination else None
+            if variant and destination != site:
+                sibling = self.playback.rendition_headers.get((final, destination))
+                if sibling is not None:
+                    scope = (destination, sibling)
+            return self.register(resource_url(url), kind, variables.values.copy() if kind == "HLS" else None, scope)
 
-        for line in body.decode("utf-8-sig").splitlines():
+        def attribute(match):
+            # Hexadecimal attributes (for example IV) may also use variables.
+            quoted = match[2] is not None
+            value = variables.expand(match[2] if quoted else match[0])
+            if value is None:
+                raise DownloadError("The HLS playlist contains an undefined attribute variable.")
+            if not quoted:
+                return value
+            if match[1] == "URI":
+                value = member(value, "HLS" if tag in PLAYLIST_ATTRIBUTES else None)
+            prefix, _, _ = match[0].partition('"')
+            return f'{prefix}"{value}"'
+
+        for line in TextIOWrapper(body, encoding="utf-8-sig"):
+            # Bound each expansion while allowing every line of a selected VOD
+            # to reuse its signed URL variables.
+            variables.remaining = MAX_MANIFEST_BYTES
             line = line.strip()
             if line.startswith("#EXT-X-DEFINE:"):
-                quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(line.partition(":")[2]) if match[2] is not None}
+                attributes = line.partition(":")[2]
+                quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(attributes) if match[2] is not None}
                 if not variables.define(quoted):
                     raise DownloadError("The HLS playlist contains an invalid variable definition.")
                 continue
-            if line.startswith("#EXT-X-STREAM-INF:"):
-                variant_follows = True
-            elif line and not line.startswith("#"):
-                line = member(line, "HLS" if variant_follows else None)
+            if line and not line.startswith("#"):
+                line = member(variables.expand(line), "HLS" if variant_follows else None, variant=variant_follows)
                 variant_follows = False
             elif line.startswith("#EXT-X-") and ":" in line:
                 tag, _, attributes = line.partition(":")
-                kind = "HLS" if tag in PLAYLIST_ATTRIBUTES else None
-                line = tag + ":" + URI_ATTRIBUTE.sub(lambda match: f'{match[1]}URI="{member(match[2], kind)}"', attributes)
-            lines.append(line)
-        return ("\n".join(lines) + "\n").encode("utf-8")
+                if tag == "#EXT-X-STREAM-INF":
+                    variant_follows = True
+                line = tag + ":" + HLS_ATTRIBUTE.sub(attribute, attributes)
+            output.write((line + "\n").encode("utf-8"))
 
 
 class RelayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_HEAD(self):
         self.serve_media()
 
@@ -214,35 +225,47 @@ class RelayHandler(BaseHTTPRequestHandler):
         if resource is None:
             self.send_error(404)
             return
-        url, kind, variables = resource
+        url, kind, variables, inherited = resource
         headers = {"Range": self.headers["Range"]} if "Range" in self.headers and kind != "HLS" else None
         responded = False
+        self.close_connection = True
         try:
-            with open_media(self.server.playback, self.server.root, url, method=self.command, headers=headers) as response:
+            cached = self.server.manifests.get(url) if kind == "HLS" else None
+            if cached is not None:
+                final, body = cached
+                with BytesIO(body) as playlist:
+                    self.send_playlist(final, playlist, variables, inherited)
+                return
+            with open_media(self.server.playback, self.server.root, url, method=self.command, headers=headers,
+                            inherited=inherited) as response:
                 mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
                 is_playlist = kind == "HLS" or MEDIA_TYPES.get(mime) == "HLS"
-                data = None
                 if is_playlist and self.command == "GET":
-                    if response.status != 200:
-                        raise DownloadError("The server returned only part of the HLS playlist.")
-                    data = self.server.playlist(resource_url(response.url), read_manifest(response), variables)
+                    with manifest_body(response, limit=None) as playlist:
+                        self.send_playlist(resource_url(response.url), playlist, variables, inherited, store_as=url)
+                    return
                 if kind == "MP4" and mime not in GENERIC_TYPES and MEDIA_TYPES.get(mime) != "MP4":
                     raise DownloadError("The source did not return an MP4 response.")
                 self.send_response(response.status)
                 self.send_header("Content-Type", MIME_HLS if is_playlist else "video/mp4" if kind == "MP4" else mime)
-                if data is None:
-                    for name in ("Content-Length", "Content-Range", "Accept-Ranges", "Content-Encoding"):
-                        if value := response.headers.get(name):
-                            self.send_header(name, value)
+                chunked = response.headers.get("Content-Length") is None or response.chunked
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
                 else:
-                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Length", response.headers["Content-Length"])
+                for name in ("Content-Range", "Accept-Ranges", "Content-Encoding"):
+                    if value := response.headers.get(name):
+                        self.send_header(name, value)
+                self.send_header("Connection", "close")
                 self.end_headers()
                 responded = True
                 if self.command == "GET":
-                    if data is not None:
-                        self.wfile.write(data)
+                    if chunked:
+                        while block := response.read(BLOCK):
+                            self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
                     else:
-                        shutil.copyfileobj(response, self.wfile, length=64 * 1024)
+                        shutil.copyfileobj(response, self.wfile, length=BLOCK)
         except HTTPError as error:
             error.close()
             if not responded:
@@ -252,6 +275,28 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (DownloadError, HTTPException, OSError, ValueError, zlib.error) as error:
             if not responded:
                 self.send_error(502, explain=str(error))
+
+    def send_playlist(self, final, body, variables, inherited, store_as=None):
+        capture = None
+        if store_as is not None:
+            # yt-dlp may inspect a master more than once. A sole static
+            # source reaches the relay without a prior discovery capture.
+            if body.seek(0, 2) <= MAX_MANIFEST_BYTES:
+                body.seek(0)
+                capture = body.read()
+            body.seek(0)
+        with SpooledTemporaryFile(max_size=MAX_MANIFEST_BYTES) as output:
+            self.server.playlist(final, body, variables, output, inherited)
+            if capture is not None:
+                self.server.manifests[store_as] = final, capture
+            self.send_response(200)
+            self.send_header("Content-Type", MIME_HLS)
+            self.send_header("Content-Length", str(output.tell()))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command == "GET":
+                output.seek(0)
+                shutil.copyfileobj(output, self.wfile, length=BLOCK)
 
     def log_message(self, format, *args):
         pass
@@ -290,6 +335,54 @@ def run_downloader(args):
             raise
 
 
+def stream_metadata(ffprobe, url, kind):
+    demuxer = ["-f", "mov"] if kind == "MP4" else ["-f", "hls", "-allowed_extensions", "ALL"]
+    probe = subprocess.run([ffprobe, "-v", "error", "-rw_timeout", str(REQUEST_TIMEOUT * 1_000_000),
+                            "-protocol_whitelist", "http,tcp,crypto", *demuxer, "-show_streams", "-show_format",
+                            "-of", "json", url], stdin=subprocess.DEVNULL, capture_output=True)
+    if probe.returncode:
+        return {}
+    info = json.loads(probe.stdout)
+    video = next((s for s in info["streams"] if s["codec_type"] == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), None)
+    if video is None:
+        return {}
+    audio = next((s for s in info["streams"] if s["codec_type"] == "audio"), {})
+    metadata = {"width": video.get("width"), "height": video.get("height"), "vcodec": video.get("codec_name"),
+                "acodec": audio.get("codec_name", "none"), "audio_channels": audio.get("channels")}
+    if rate := info["format"].get("bit_rate"):
+        metadata["tbr"] = int(rate) / 1000
+    fps = video.get("avg_frame_rate", "").split("/")
+    if len(fps) == 2 and int(fps[1]):
+        metadata["fps"] = int(fps[0]) / int(fps[1])
+    return metadata
+
+
+def player_formats(candidate, stack, executable, ffprobe):
+    formats = []
+    for number, option in enumerate((candidate, *candidate.alternatives), 1):
+        option = replace(option, playback=option.playback or candidate.playback)
+        url = stack.enter_context(relayed(option))
+        if option.kind.startswith("HLS"):
+            probe = subprocess.run([executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--no-playlist",
+                                    "--proxy", "", "--socket-timeout", str(REQUEST_TIMEOUT), "-J", "--", url],
+                                   stdin=subprocess.DEVNULL, capture_output=True)
+            if not probe.returncode:
+                for item in json.loads(probe.stdout)["formats"]:
+                    if not item.get("height") and item.get("vcodec") != "none":
+                        metadata = stream_metadata(ffprobe, item["url"], "HLS")
+                        item.update({k: v for k, v in metadata.items() if item.get(k) is None})
+                    formats.append({**item, "format_id": f"{number}-{item['format_id']}"})
+        else:
+            # HTML source alternatives need not declare their dimensions.
+            # Read container metadata through the same scoped relay as playback.
+            if metadata := stream_metadata(ffprobe, url, "MP4"):
+                formats.append({"url": url, "ext": "mp4", "format_id": f"{number}-mp4", **metadata})
+    if not formats:
+        raise DownloadError("None of the selected player's sources offered a playable format.")
+    return {"id": "video", "title": candidate.label or "Video", "extractor": "Video Fetch", "formats": formats}
+
+
 def download(candidate, folder):
     executable = shutil.which("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
     if not executable:
@@ -304,9 +397,9 @@ def download(candidate, folder):
     playback = candidate.playback
     path = urlsplit(candidate.url).path.lower()
     suffix = ".m3u8" if candidate.kind.startswith("HLS") else ".mp4"
-    direct = path.endswith(suffix) and (playback is None or not (playback.page or playback.observed or playback.cookies))
-    source = nullcontext(candidate.url) if direct else relayed(candidate)
-    with TemporaryDirectory(prefix="video-fetch-") as work, source as url:
+    direct = (not candidate.alternatives and suffix == ".mp4" and path.endswith(suffix)
+              and (playback is None or not (playback.page or playback.observed or playback.cookies)))
+    with TemporaryDirectory(prefix="video-fetch-") as work, ExitStack() as stack:
         report = Path(work) / "result.jsonl"
         args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--no-playlist", "--abort-on-error",
                 "--abort-on-unavailable-fragments", "--no-simulate", "--quiet", "--progress", "--newline",
@@ -319,7 +412,15 @@ def download(candidate, folder):
             args.extend(["--user-agent", (playback or Playback()).user_agent])
         else:
             args.extend(["--proxy", ""])
-        status = run_downloader([*args, "--", url])
+        if candidate.alternatives:
+            info = player_formats(candidate, stack, executable, ffprobe)
+            info_path = Path(work) / "player.json"
+            info_path.write_text(json.dumps(info), encoding="utf-8")
+            args.extend(["--load-info-json", str(info_path)])
+        else:
+            url = candidate.url if direct else stack.enter_context(relayed(candidate))
+            args.extend(["--", url])
+        status = run_downloader(args)
         if status:
             raise DownloadError(f"yt-dlp exited with status {status}.")
         try:
@@ -330,9 +431,10 @@ def download(candidate, folder):
                 raise ValueError
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise DownloadError("yt-dlp did not report a completed video in the run folder.") from error
-    probe = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
-                            "-show_entries", "stream=codec_type", "-of", "default=noprint_wrappers=1:nokey=1", str(video)],
+    probe = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
+                            "-protocol_whitelist", "file", "-i", str(video), "-map", "0:V:0",
+                            "-frames:v", "1", "-f", "null", "-"],
                            stdin=subprocess.DEVNULL, capture_output=True)
-    if probe.returncode or probe.stdout.strip() != b"video":
-        raise DownloadError("FFprobe could not verify a video stream in the downloaded file.")
+    if probe.returncode:
+        raise DownloadError("FFmpeg could not decode a video frame in the downloaded file.")
     return formats, video

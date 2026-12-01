@@ -72,6 +72,13 @@ To repeat the checks, run `py -3 -m unittest discover -s tests -v`. For an Explo
 
 **To repeat** Have `yt-dlp.exe`, `ffmpeg` and `ffprobe` on PATH, and install the browser dependencies given in Step 2. Run `py -3 tests/step3_fixture.py`, open `Video Fetch.cmd` and enter the printed URLs. Use `9` then `2` on `/choice` and press Ctrl+C during `/interrupt` after transfer progress appears. Run `py -3 -m unittest discover -s tests -v` for the regression suite.
 
+**Windows regression verification, December 1, 2026**
+
+- With fixture origin `http://127.0.0.1:52171`, `Video Fetch.cmd` downloaded `/direct.mp4` at 256×144 (2.000 s), `/watch` at 384×216 (format `450`, 2.188 s), and `/separate` at 320×180 (formats `520+sound-English`, 2.021 s). FFprobe found audio in each. On `/choice`, entering `9` then `2` selected format `140` at 128×72 and the server received no request for `/unused.mp4`. The watch and choice HTML dumps matched the fixture bytes.
+- `/invalid` failed frame decoding and `/truncated` exhausted two retries. Both exited 1 with the HTML retained. Ctrl+C during `http://127.0.0.1:56364/interrupt` also exited 1, reported an incomplete transfer and preserved the original dump.
+- At `http://[::1]:64690/watch`, Chromium discovered a dynamically inserted MP4 link. The media endpoint required an HttpOnly cookie scoped to `/stream`. The launcher saved both dumps and the finished video.
+- The live Mux index yielded seven titles. Through the adaptive Big Buck Bunny master, yt-dlp reported five formats and selected `1080` at 1920×1080 in a format-only check.
+
 ## Step 4 - Verify the Windows first-run experience
 
 **Depends on** Step 3 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.

@@ -15,13 +15,13 @@ import sys
 from time import monotonic
 from urllib.parse import unquote, urlsplit
 
-from playback import Playback
+from hls_body import MAX_MANIFEST_BYTES
+from playback import Playback, origin
 from video_fetch import (Candidate, GENERIC_TYPES, MEDIA_TYPES, SNIFF_BYTES, discover, http_url,
                          resolve_url, resource_url, sniff_media)
 
 
 DISCOVERY_TIMEOUT = 30
-MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 REQUEST_GRACE = 4
 PLAY_RETRY = 1.2
 MAX_PLAY_ATTEMPTS = 3
@@ -110,9 +110,14 @@ class ObservedMedia:
         self.rendition_reports = {}
         self.parent_variables = {}
         self.importing_playlists = {}
+        self.complete_manifests = {}
+        self.variants = {}
+        self.players = {}
 
     def add(self, candidate, *, observed=False):
         url = resource_url(candidate.url)
+        if candidate.player_urls:
+            self.players[candidate.player_urls] = None
         if observed:
             self.confirmed[url] = candidate.kind
             self.nonmedia.discard(url)
@@ -123,6 +128,8 @@ class ObservedMedia:
     def manifest(self, url, body, complete=True):
         url = resource_url(url)
         self.add(Candidate(url, "HLS"), observed=True)
+        if complete:
+            self.complete_manifests[url] = body
         if self.importing_playlists.get(url) == body:
             return
         self.importing_playlists.pop(url, None)
@@ -189,6 +196,7 @@ class ObservedMedia:
         # A later invalid definition can invalidate earlier member references.
         members = set()
         segments = set()
+        variants = set()
         reports = set()
         ended = False
         master = False
@@ -211,7 +219,7 @@ class ObservedMedia:
                     variant_follows = True
                     continue
                 if tag not in {"#EXT-X-DEFINE", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF", "#EXT-X-MEDIA",
-                               "#EXT-X-MAP", "#EXT-X-PART", "#EXT-X-RENDITION-REPORT"}:
+                               "#EXT-X-MAP", "#EXT-X-PART", "#EXT-X-RENDITION-REPORT", "#EXT-X-KEY", "#EXT-X-SESSION-KEY"}:
                     continue
                 quoted = {match[1]: match[2] for match in HLS_ATTRIBUTE.finditer(attributes) if match[2] is not None}
                 if tag == "#EXT-X-DEFINE":
@@ -219,7 +227,7 @@ class ObservedMedia:
                         return
                     continue
                 relative = quoted.get("URI", "")
-                segment = tag in {"#EXT-X-MAP", "#EXT-X-PART"}
+                segment = tag in {"#EXT-X-MAP", "#EXT-X-PART", "#EXT-X-KEY", "#EXT-X-SESSION-KEY"}
             relative = variables.expand(relative)
             member = resolve_url(url, relative) if relative else None
             if member:
@@ -231,8 +239,11 @@ class ObservedMedia:
                 members.add(member)
                 if segment:
                     segments.add(member)
+                elif not line.startswith("#"):
+                    variants.add(member)
         if master:
             self.masters.add(url)
+            self.variants[url] = variants
         if ended and not master:
             self.rendition_reports[url] = reports
         else:
@@ -240,6 +251,35 @@ class ObservedMedia:
         self.members.update(self._redirected_urls(members))
         self.segments.update(self._redirected_urls(segments))
         return variables, members - segments if master else set()
+
+    def playback_context(self, playback):
+        # Include entry URLs so a captured, redirected child can resolve its
+        # relative references from the final URL without requesting a new ticket.
+        for url, body in self.complete_manifests.items():
+            playback.manifests[url] = (url, body)
+        for entry, destinations in self.redirect_finals.items():
+            if destinations:
+                final = max(destinations, key=destinations.get)
+                if final in playback.manifests:
+                    playback.manifests[entry] = playback.manifests[final]
+        observed_variants = {master: self._redirected_urls(variants) & playback.observed.keys()
+                             for master, variants in self.variants.items()}
+        owners = {}
+        for master, variants in observed_variants.items():
+            for url in variants:
+                owners.setdefault(url, set()).add(master)
+        for master, variants in observed_variants.items():
+            # Only sibling video renditions of this very master are evidence
+            # for an unobserved variant's CDN headers. Drop conflicting fields.
+            by_origin = {}
+            for url in variants:
+                if len(owners[url]) == 1:
+                    by_origin.setdefault(origin(url), []).append(playback.observed[url])
+            for site, contexts in by_origin.items():
+                shared = dict(contexts[0])
+                for context in contexts[1:]:
+                    shared = {k: v for k, v in shared.items() if context.get(k) == v}
+                playback.rendition_headers[master, site] = shared
 
     def candidates(self):
         peers = {}
@@ -283,6 +323,7 @@ class ObservedMedia:
                 current = min(group, key=lambda url: (-latest.get(url, -1), url))
                 aliases.update(dict.fromkeys(group, current))
         roots = {}
+        resolved = {}
         for url, source in self.sources.items():
             if url in self.redirect_finals:
                 destinations = self.redirect_finals[url]
@@ -299,12 +340,24 @@ class ObservedMedia:
             elif url in self.failed and url not in self.confirmed:
                 continue
             url = aliases.get(url, url)
+            resolved[resource_url(source.url)] = url
             if url in self.nonmedia or url in hidden:
                 continue
             if url not in roots or (source.label and not roots[url].label):
                 kind = "HLS master" if url in self.masters else self.confirmed.get(url, source.kind)
                 roots[url] = Candidate(url, kind, source.label)
-        return list(roots.values())
+        groups = {}
+        grouped = set()
+        for player in self.players:
+            urls = dict.fromkeys(resolved.get(url) for url in player)
+            options = [roots[url] for url in urls if url in roots]
+            if len(options) < 2:
+                continue
+            first = next((item for item in options if item.kind.startswith("HLS")), options[0])
+            title = replace(first, alternatives=tuple(item for item in options if item != first))
+            groups.setdefault(options[0].url, []).append(title)
+            grouped.update(item.url for item in options)
+        return [title for url, item in roots.items() for title in groups.get(url, [] if url in grouped else [item])]
 
 
 def body_extent(status, content_range):
@@ -370,6 +423,8 @@ async def inspect_response(response, media, probe=None):
         size = (await request.sizes())["responseBodySize"]
         if 0 < size <= MAX_MANIFEST_BYTES or (size == 0 and declared_size is not None):
             body = await response.body()
+            if declared_size is not None and len(body) != declared_size:
+                return kind
             return inspect_body(media, url, body, complete=complete) or kind
     if mime in {"application/octet-stream", "binary/octet-stream"} and urlsplit(url).path.lower().endswith(".mp4"):
         media.add(Candidate(url, "MP4"), observed=True)
@@ -1165,7 +1220,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if mime in GENERIC_TYPES or mime in MEDIA_TYPES:
                 request_deadlines[request] = monotonic() + REQUEST_GRACE
-        if response.ok and request.method == "GET":
+        if response.ok and request.method in {"GET", "POST"}:
             current = request
             while current is not None:
                 media_requests[resource_url(current.url)] = current
@@ -1211,7 +1266,10 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         page.on("framenavigated", frame_navigated)
         await observe_workers(context, page, media, mark_worker, observe_once, request_deadlines, pending, browser_error)
         stage = "navigating to the video page"
-        await page.goto(url, wait_until="commit", timeout=0)
+        navigation = await page.goto(url, wait_until="commit", timeout=0)
+        if navigation is not None:
+            headers = await navigation.request.all_headers()
+            playback.user_agent = headers.get("user-agent", playback.user_agent)
         stage = None
         # Let automatic playback issue its initial requests before activating Play.
         click_after = monotonic() + 1
@@ -1268,6 +1326,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             last_candidates = candidates
             await asyncio.sleep(0.2)
 
+    playback = Playback()
     try:
         try:
             await asyncio.wait_for(scan(), timeout)
@@ -1282,7 +1341,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         candidates = media.candidates()
         if not candidates:
             return candidates
-        playback = Playback(page=page.url)
+        playback.page = page.url
 
         async def remember(url):
             with suppress(browser_error):
@@ -1292,14 +1351,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
             relevant = media.confirmed.keys() | media.members | media.redirects.keys() | {item.url for item in candidates}
             with suppress(browser_error):
                 playback.browser_cookies(await context.cookies())
-                page_request = media_requests.get(resource_url(page.url))
-                if page_request is not None:
-                    headers = await page_request.all_headers()
-                    playback.user_agent = headers.get("user-agent", playback.user_agent)
             await asyncio.gather(*(remember(url) for url in relevant & media_requests.keys()))
 
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(collect_playback(), 2)
+        media.playback_context(playback)
         return [replace(candidate, playback=playback) for candidate in candidates]
     finally:
         for task in pending:

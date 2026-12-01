@@ -2,7 +2,7 @@
 
 import codecs
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from email.message import Message
 import gzip
@@ -23,6 +23,7 @@ from uuid import UUID
 import zlib
 
 from playback import Playback, USER_AGENT
+from hls_body import ManifestTooLarge, manifest_body
 
 
 REQUEST_TIMEOUT = 10
@@ -54,6 +55,8 @@ class Candidate:
     kind: str
     label: str = ""
     playback: Playback | None = field(default=None, compare=False, repr=False)
+    player_urls: tuple = field(default=(), compare=False, repr=False)
+    alternatives: tuple = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,16 @@ def fetch(url: str) -> Candidate | FetchedPage:
             decoded = decode_content(prefix, encoding, prefix_only=True)
             kind = sniff_media(decoded, final_url)
         if kind:
+            if kind == "HLS":
+                try:
+                    with manifest_body(response, prefix=prefix) as playlist:
+                        body = playlist.read()
+                    if sniff_media(body[:SNIFF_BYTES], "") != "HLS":
+                        raise ValueError("The response did not contain an HLS playlist.")
+                    final_url = resource_url(final_url)
+                    playback.manifests[final_url] = (final_url, body)
+                except ManifestTooLarge:
+                    pass  # Stream the selected playlist through the relay after discovery.
             return Candidate(final_url, kind, playback=playback)
         if mime not in HTML_TYPES and mime not in GENERIC_TYPES:
             raise ValueError(f"Unsupported response type: {mime}.")
@@ -325,6 +338,8 @@ class MediaMarkup(HTMLParser):
         self.anchor = None
         self.anchor_text = []
         self.video_label = ""
+        self.player = None
+        self.players = []
         self.script_type = None
 
     def handle_starttag(self, tag, attrs):
@@ -337,9 +352,13 @@ class MediaMarkup(HTMLParser):
             self.anchor = (attributes.get("href"), attributes.get("type") or "", label)
         if tag == "video":
             self.video_label = label
+            self.player = []
+            self.players.append(self.player)
         if tag in {"video", "source", "iframe", "embed"}:
             if tag == "source" and not label:
                 label = self.video_label
+            if tag in {"video", "source"} and self.player is not None:
+                self.player.append(len(self.sources))
             self.sources.append((attributes.get("src"), attributes.get("type") or "", label))
         if tag == "link":
             self.sources.append((attributes.get("href"), attributes.get("type") or "", label))
@@ -349,7 +368,7 @@ class MediaMarkup(HTMLParser):
             self.script_type = (attributes.get("type") or "").partition(";")[0].strip().lower()
         for name in ("data-setup", "data-config"):
             if attributes.get(name):
-                self.add_script_urls(attributes[name], label)
+                self.add_script_urls(attributes[name], label, player=self.player if tag == "video" else None)
 
     def read_meta(self, attributes):
         content = attributes.get("content") or ""
@@ -379,6 +398,7 @@ class MediaMarkup(HTMLParser):
             self.script_type = None
         if tag == "video":
             self.video_label = ""
+            self.player = None
 
     def finish_anchor(self):
         if self.anchor:
@@ -387,8 +407,10 @@ class MediaMarkup(HTMLParser):
             self.anchor = None
             self.anchor_text.clear()
 
-    def add_script_urls(self, script, label):
+    def add_script_urls(self, script, label, player=None):
         for url, mime in script_sources(script):
+            if player is not None:
+                player.append(len(self.sources))
             self.sources.append((url, mime, label))
 
 
@@ -474,15 +496,22 @@ def discover(html: str, final_url: str, *, document_base: str | None = None) -> 
             break
 
     candidates = {}
-    for reference, mime, label in markup.sources:
+    urls = {}
+    for index, (reference, mime, label) in enumerate(markup.sources):
         if not reference or not (url := resolve_url(document_base or base_url, reference)):
             continue
         if kind := media_kind(url, mime):
             url = resource_url(url)
+            urls[index] = url
             previous = candidates.get(url)
             label = display_label(label)
             if previous is None or (not previous.label and label):
                 candidates[url] = Candidate(url, kind, label)
+    for player in markup.players:
+        group = tuple(dict.fromkeys(urls[index] for index in player if index in urls))
+        if len(group) > 1:
+            for url in group:
+                candidates[url] = replace(candidates[url], player_urls=group)
     return list(candidates.values())
 
 
