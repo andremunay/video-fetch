@@ -46,7 +46,7 @@ class GroupingTests(unittest.TestCase):
                 media = ObservedMedia()
                 media.manifest(master, f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{explicit}{path}\n".encode())
                 media.add(Candidate(origin + "/redirected", "HLS"))
-                media.redirects[origin + path] = origin + "/redirected"
+                media.redirect(origin + path, origin + "/redirected")
                 html = (f'<a href="{explicit}/master.m3u8#play">Feature</a>'
                         f'<a href="{origin}:{other}{path}">Other title</a>'
                         f'<a href="{origin}{path}&amp;v=2">Other edition</a>')
@@ -115,6 +115,35 @@ class GroupingTests(unittest.TestCase):
                        b'#EXT-X-MAP:URI="{$folder}/{$file}.mp4"\n#EXTINF:1,\n{$folder}/full.mp4\n')
         self.assertEqual(media.segments, {origin + "assets/full.mp4"})
 
+    def test_rotating_redirects_group_signed_renditions_and_imported_segments(self):
+        origin = "https://media.test/"
+        master, entry, relay = [origin + name for name in ("master", "variant", "relay")]
+        signed = [origin + "variant.m3u8?sig=" + token for token in ("1", "2", "other")]
+        master_body = (b'#EXTM3U\n#EXT-X-DEFINE:NAME="prefix",VALUE="init"\n'
+                       b'#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant\n')
+        child_body = (b'#EXTM3U\n#EXT-X-DEFINE:IMPORT="prefix"\n#EXT-X-DEFINE:QUERYPARAM="sig"\n'
+                      b'#EXT-X-MAP:URI="{$prefix}.mp4?sig={$sig}"\n')
+        for order in ("master-first", "master-last"):
+            with self.subTest(order=order):
+                media = ObservedMedia()
+                if order == "master-first":
+                    media.manifest(master, master_body)
+                for url in signed:
+                    media.manifest(url, child_body)
+                    media.add(Candidate(url.replace("variant.m3u8", "init.mp4"), "MP4"))
+                # Requests observed at different times can create a cycle.
+                media.redirect(relay, signed[0])
+                media.redirect(entry, relay)
+                media.redirect(relay, entry)
+                media.redirect(relay, signed[1])
+                if order == "master-last":
+                    media.manifest(master, master_body)
+                self.assertCountEqual(media.candidates(), [
+                    Candidate(master, "HLS master"), Candidate(signed[2], "HLS"),
+                    Candidate(origin + "init.mp4?sig=other", "MP4"),
+                ])
+                self.assertEqual(media.segments, {origin + "init.mp4?sig=1", origin + "init.mp4?sig=2"})
+
     def test_imports_obey_substitution_budget_and_invalid_declarations(self):
         origin = "https://media.example/"
         master = (b'#EXTM3U\n#EXT-X-DEFINE:NAME="x",VALUE="abcdefgh"\n'
@@ -176,8 +205,8 @@ class GroupingTests(unittest.TestCase):
         origin = "https://media.example/"
         master = origin + "redirect/master?token=A"
         child = origin + "quality/low?token=B"
-        media.redirects[origin + "start"] = master
-        media.redirects[origin + "redirect/low"] = child
+        media.redirect(origin + "start", master)
+        media.redirect(origin + "redirect/low", child)
         media.add(Candidate(origin + "start#t=2", "HLS", "Main feature"))
         media.add(Candidate(origin + "other", "HLS", "Second title"))
         media.manifest(child, b'#EXTM3U\n#EXT-X-MAP:URI="../init.mp4#map"\npart.mp4\n')
@@ -609,6 +638,74 @@ class BrowserPlayerTests(unittest.TestCase):
                          ["/case", "/preview", "/play", self.server.master])
         self.assertCountEqual(candidates, [Candidate(self.origin + "/preview", "MP4"),
                                            Candidate(self.origin + self.server.master, "HLS master")])
+
+    def test_deferred_frame_script_mounts_play_after_preview_settles(self):
+        self.page("""<script>fetch('/preview')</script><iframe src="/feature-frame"></iframe>""")
+        self.page('<script defer src="/player.js"></script><main></main>', "/feature-frame")
+        self.server.routes["/preview"] = ("video/mp4", b"preview")
+        def player_script(handler):
+            sleep(6)
+            with contextlib.suppress(ConnectionError):
+                handler.reply("application/javascript", b"""
+                    const button = document.createElement('button');
+                    button.textContent = 'Play video';
+                    button.onclick = async () => fetch(await (await fetch('/play')).json());
+                    document.querySelector('main').append(button);""")
+        self.server.routes["/player.js"] = player_script
+        candidates = self.scan("/case", timeout=12)
+        self.assertCountEqual(candidates, [Candidate(self.origin + "/preview", "MP4"),
+                                           Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertEqual(self.server.requests.count("/play"), 1)
+        self.assertEqual(self.server.requests.count(self.server.master), 1)
+
+    def test_available_play_runs_during_startup_and_slow_image_does_not_hold_results(self):
+        self.page("""<button onclick="fetch('/active')">Play video</button>
+            <script defer src="/startup.js"></script><img src="/thumbnail">""")
+        played, finished = Event(), Event()
+        def active(handler):
+            played.set()
+            handler.reply("application/vnd.apple.mpegurl", MASTER)
+        def startup(handler):
+            played.wait(12)
+            handler.reply("application/javascript", b"")
+        def thumbnail(handler):
+            finished.wait(15)
+            with contextlib.suppress(ConnectionError):
+                handler.reply("image/png", b"")
+        self.server.routes.update({"/active": active, "/startup.js": startup, "/thumbnail": thumbnail})
+        start = monotonic()
+        try:
+            self.assertEqual(self.scan("/case", timeout=12), [Candidate(self.origin + "/active", "HLS master")])
+            self.assertLess(monotonic() - start, 9)
+            self.assertEqual(self.server.requests.count("/active"), 1)
+        finally:
+            finished.set()
+
+    def test_repeated_variant_fetches_redirect_to_different_signed_playlists(self):
+        self.page(r"""<script>
+            (async () => {
+                const master = await (await fetch('/master')).text();
+                const variant = master.trim().split('\n').pop();
+                await fetch(variant);
+                await fetch(variant);
+                await fetch('/variant.m3u8?sig=independent');
+            })();
+        </script>""")
+        self.server.routes["/master"] = ("application/octet-stream", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/variant\n")
+        def variant(handler):
+            handler.send_response(302)
+            handler.send_header("Location", "/variant.m3u8?sig=" + str(self.server.requests.count("/variant")))
+            handler.end_headers()
+        self.server.routes["/variant"] = variant
+        for token in ("1", "2", "independent"):
+            self.server.routes["/variant.m3u8?sig=" + token] = ("application/vnd.apple.mpegurl", b"#EXTM3U\npart.ts\n")
+        candidates = self.scan("/case")
+        self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"], [
+            "/case", "/master", "/variant", "/variant.m3u8?sig=1", "/variant", "/variant.m3u8?sig=2",
+            "/variant.m3u8?sig=independent",
+        ])
+        self.assertCountEqual(candidates, [Candidate(self.origin + "/master", "HLS master"),
+                                           Candidate(self.origin + "/variant.m3u8?sig=independent", "HLS")])
 
     def test_defined_variant_requested_by_player_groups_under_master(self):
         self.page("""<script>

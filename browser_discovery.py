@@ -94,6 +94,7 @@ class ObservedMedia:
         self.members = set()
         self.segments = set()
         self.redirects = {}
+        self.final_urls = {}
         self.parent_variables = {}
         self.importing_playlists = {}
 
@@ -114,8 +115,8 @@ class ObservedMedia:
             return
         variables, children = parsed
         if children and variables.values:
-            for child in children:
-                self._bind_parent(self.redirects.get(child, child), url, variables.values)
+            for child in self._redirected_urls(children):
+                self._bind_parent(child, url, variables.values)
         elif variables.imports and url not in self.masters:
             # Either playlist may arrive first. Only importing media playlists
             # need their bounded body again when a referencing master appears.
@@ -130,10 +131,32 @@ class ObservedMedia:
             if child in self.importing_playlists:
                 self._read_members(child, self.importing_playlists[child], values)
 
-    def redirect(self, previous, final):
-        self.redirects[previous] = final
-        for master, values in self.parent_variables.get(previous, {}).items():
-            self._bind_parent(final, master, values)
+    def _redirected_urls(self, urls):
+        reached = set(urls)
+        pending = list(reached)
+        while pending:
+            for target in self.redirects.get(pending.pop(), ()):
+                if target not in reached:
+                    reached.add(target)
+                    pending.append(target)
+        return reached
+
+    def redirect(self, previous, target, final=None):
+        # Display a rendered link at its latest successful response URL. For
+        # playlist membership, every observed hop can lead to another rendition URL.
+        self.final_urls[previous] = final or target
+        targets = self.redirects.setdefault(previous, set())
+        if target in targets:
+            return
+        targets.add(target)
+        if previous in self.members:
+            destinations = self._redirected_urls([target])
+            self.members.update(destinations)
+            if previous in self.segments:
+                self.segments.update(destinations)
+            for master, values in self.parent_variables.get(previous, {}).items():
+                for destination in destinations:
+                    self._bind_parent(destination, master, values)
 
     def _read_members(self, url, body, parent):
         variables = PlaylistVariables(url, parent)
@@ -175,19 +198,17 @@ class ObservedMedia:
                 members.add(member)
                 if segment:
                     segments.add(member)
-                    segments.add(self.redirects.get(member, member))
         if master:
             self.masters.add(url)
-        self.members.update(members)
-        self.segments.update(segments)
+        self.members.update(self._redirected_urls(members))
+        self.segments.update(self._redirected_urls(segments))
         return variables, members - segments if master else set()
 
     def candidates(self):
-        members = {self.redirects.get(url, url) for url in self.members}
         roots = {}
         for url, source in self.sources.items():
-            url = self.redirects.get(url, url)
-            if url in members:
+            url = self.final_urls.get(url, url)
+            if url in self.members:
                 continue
             if url not in roots or (source.label and not roots[url].label):
                 roots[url] = Candidate(url, "HLS master" if url in self.masters else source.kind, source.label)
@@ -202,15 +223,14 @@ async def inspect_response(response, media, probe=None):
     except ValueError:
         return
     request = response.request
-    segment = url in media.segments
+    target = url
     previous = request.redirected_from
     while previous is not None:
         previous_url = resource_url(previous.url)
-        media.redirect(previous_url, url)
-        segment |= previous_url in media.segments
+        media.redirect(previous_url, target, final=url)
+        target = previous_url
         previous = previous.redirected_from
-    if segment:
-        media.segments.add(url)
+    if url in media.segments:
         return
     mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     kind = MEDIA_TYPES.get(mime)
@@ -682,11 +702,19 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
         last_candidates = []
         last_html = {}
         while True:
+            documents_ready = True
             for frame in page.frames:
                 try:
                     # document.baseURI also covers srcdoc/about:blank frames
                     # which inherit their parent's resolution base.
-                    html, base = await frame.evaluate("() => [document.documentElement.outerHTML, document.baseURI]")
+                    # readyState can be interactive while deferred player scripts
+                    # are still loading. Keep scanning and activating Play meanwhile.
+                    html, base, ready = await frame.evaluate("""() => [
+                        document.documentElement.outerHTML, document.baseURI,
+                        document.readyState === 'complete' ||
+                            performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd > 0
+                    ]""")
+                    documents_ready &= ready
                     if frame == page.main_frame and frame.url != "about:blank":
                         rendered_html = html
                     if (html, base) == last_html.get(frame):
@@ -694,7 +722,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     last_html[frame] = (html, base)
                     for candidate in discover(html, frame.url, document_base=base):
                         media.add(candidate)
-                except (browser_error, ValueError, AssertionError):
+                except browser_error:
+                    # A navigation can replace the document during this poll.
+                    documents_ready = False
+                    continue
+                except (ValueError, AssertionError):
                     continue
             candidates = media.candidates()
             now = monotonic()
@@ -704,7 +736,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api):
                     click_after = monotonic() + PLAY_RETRY
                     settled_since = monotonic()
             if candidates:
-                if candidates != last_candidates:
+                if not documents_ready or candidates != last_candidates:
                     settled_since = monotonic()
                 now = monotonic()
                 awaiting_media = any(deadline > now for deadline in request_deadlines.values())
