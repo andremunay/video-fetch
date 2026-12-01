@@ -71,15 +71,21 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     class PlayerPromise extends Promise {
         get then() {
             const activation = owner();
-            const notify = callback => typeof callback !== "function" ? callback : value => {
-                // A native await resolver queues the continuation. Bracket the
-                // work queued by this subscriber, after already-pending jobs.
-                let previous;
-                queueMicrotask(() => { previous = active; active = activation; });
-                try { return runAs(activation, () => callback(value)); }
-                finally { queueMicrotask(() => { active = previous; }); }
-            };
+            // An explicit .then subscribes synchronously. Native await reads
+            // this getter now and calls the method in a thenable job later.
+            // Only that job's native resolver queues the await continuation.
+            let immediate = true;
+            queueMicrotask(() => { immediate = false; });
             return function (fulfilled, rejected) {
+                const assimilation = !immediate && [fulfilled, rejected].every(fn =>
+                    typeof fn === "function" && Function.prototype.toString.call(fn) === "function () { [native code] }");
+                const notify = callback => typeof callback !== "function" ? callback : value => {
+                    if (!assimilation) return runAs(activation, () => callback(value));
+                    let previous;
+                    queueMicrotask(() => { previous = active; active = activation; });
+                    try { return callback(value); }
+                    finally { queueMicrotask(() => { active = previous; }); }
+                };
                 return Promise.prototype.then.call(this, notify(fulfilled), notify(rejected));
             };
         }

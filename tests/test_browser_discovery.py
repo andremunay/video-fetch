@@ -7,6 +7,7 @@ import gzip
 from importlib.util import find_spec
 from io import StringIO
 import json
+import sys
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
@@ -23,6 +24,23 @@ import video_fetch
 
 
 class GroupingTests(unittest.TestCase):
+    def test_image_stream_is_a_master_member_in_either_observation_order(self):
+        origin = "https://media.example/"
+        master, entry, image, trailer = [origin + name for name in ("master", "images", "signed", "trailer")]
+        for master_first in (True, False):
+            with self.subTest(master_first=master_first):
+                media = ObservedMedia()
+                media.manifest(trailer, b"#EXTM3U\n#EXTINF:1,\ntrailer.ts\n")
+                body = (b'#EXTM3U\n#EXT-X-DEFINE:NAME="tiles",VALUE="images"\n'
+                        b'#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=15000,URI="{$tiles}"\n')
+                if master_first:
+                    media.manifest(master, body)
+                media.redirect(entry, image)
+                media.manifest(image, b"#EXTM3U\n#EXT-X-IMAGES-ONLY\n#EXTINF:2,\ntile.jpg\n")
+                if not master_first:
+                    media.manifest(master, body)
+                self.assertCountEqual(media.candidates(), [Candidate(master, "HLS master"), Candidate(trailer, "HLS")])
+
     def test_hls_relative_paths_preserve_empty_segments(self):
         base = "https://example.test/folder/root"
         media = ObservedMedia()
@@ -328,6 +346,99 @@ class RegressionHandler(PlayerHandler):
         self.wfile.write(body)
 
 
+@unittest.skipUnless(sys.platform == "win32" and find_spec("playwright"), "Requires Windows and Playwright")
+class DriverOwnershipTests(unittest.TestCase):
+    def test_late_spawn_is_reaped_and_an_unrelated_driver_survives(self):
+        from playwright import async_api
+        async def check():
+            loop = asyncio.get_running_loop()
+            spawn = loop.subprocess_exec
+            entered, release = asyncio.Event(), asyncio.Event()
+            late = None
+            async def delay_driver(factory, program, *args, **kwargs):
+                nonlocal late
+                if "run-driver" not in args or program == sys.executable:
+                    return await spawn(factory, program, *args, **kwargs)
+                async def launch():
+                    await release.wait()
+                    return await spawn(factory, program, *args, **kwargs)
+                late = asyncio.create_task(launch())
+                entered.set()
+                await asyncio.wait([late])
+                return late.result()
+            # Hold a real driver spawn below the observer. Its protocol will
+            # connect only after its cancelled startup has left the scan.
+            with patch.object(loop, "subprocess_exec", delay_driver):
+                scan = asyncio.create_task(browser_discovery.browser_session(
+                    "http://127.0.0.1/", Path("unused.dump"), 10, async_api))
+                await asyncio.wait_for(entered.wait(), 2)
+                unrelated = await asyncio.create_subprocess_exec(sys.executable, "-c",
+                    "import sys; sys.stdin.read()", "run-driver", stdin=asyncio.subprocess.PIPE)
+                try:
+                    scan.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await scan
+                    self.assertIs(loop.subprocess_exec, delay_driver)
+                    release.set()
+                    transport, protocol = await asyncio.wait_for(late, 2)
+                    process = asyncio.subprocess.Process(transport, protocol, loop)
+                    try:
+                        await asyncio.wait_for(process.wait(), 2)
+                        self.assertIsNone(unrelated.returncode)
+                    finally:
+                        transport.close()
+                finally:
+                    unrelated.stdin.close()
+                    await asyncio.wait_for(unrelated.wait(), 2)
+        asyncio.run(check())
+
+    def test_cancel_or_timeout_during_stalled_handshake_terminates_real_driver(self):
+        import ctypes
+        from ctypes import wintypes
+        from playwright import async_api
+        windows = ctypes.WinDLL("kernel32", use_last_error=True)
+        windows.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        windows.OpenProcess.restype = wintypes.HANDLE
+        windows.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        windows.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+        async def check(cancel):
+            spawn = asyncio.create_subprocess_exec
+            started = asyncio.Event()
+            handle = None
+            async def withhold_handshake(*args, **kwargs):
+                nonlocal handle
+                proc = await spawn(*args, **kwargs)
+                if "run-driver" in args:
+                    # Hold the initialization message at the pipe. The real
+                    # Playwright process remains alive, waiting for commands.
+                    proc.stdin.write = lambda data: None
+                    handle = windows.OpenProcess(0x00100000, False, proc.pid)
+                    started.set()
+                return proc
+            with patch.object(asyncio, "create_subprocess_exec", withhold_handshake):
+                task = asyncio.create_task(browser_discovery.browser_session(
+                    "http://127.0.0.1/", Path("unused.dump"), 3, async_api))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    self.assertTrue(handle)
+                    self.assertEqual(windows.WaitForSingleObject(handle, 0), 258)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        with self.assertRaisesRegex(BrowserDiscoveryError, "within 3 seconds"):
+                            await task
+                    self.assertEqual(windows.WaitForSingleObject(handle, 0), 0)
+                finally:
+                    if handle:
+                        windows.CloseHandle(handle)
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                asyncio.run(check(cancel))
+
+
 @unittest.skipUnless(find_spec("playwright") and which("ffmpeg"), "Requires Playwright Chromium and FFmpeg")
 class BrowserPlayerTests(unittest.TestCase):
     @classmethod
@@ -370,6 +481,39 @@ class BrowserPlayerTests(unittest.TestCase):
             ["/watch", "/frame", "/on-load", "/play", self.server.master, "/stream/low/index.m3u8",
              "/stream/low/init.mp4", "/stream/low/index0.m4s"],
         )
+
+    def test_play_keyboard_hint_and_video_titles_with_custom_label_fallback(self):
+        self.page("""<button>Play (k)</button><button>Play video: Big Buck Bunny</button>
+            <div title="Play (K)">Start</div><div aria-label="Play video: Short film">Start</div>
+            <button>Play settings</button><script>
+            document.querySelectorAll('button,div').forEach((control, i) => {
+                control.onclick = () => fetch('/item' + i);
+            });</script>""")
+        for i in range(5):
+            self.server.routes[f"/item{i}"] = ("application/octet-stream", MASTER)
+        self.assertCountEqual(self.scan("/case", timeout=16), [Candidate(self.origin + f"/item{i}", "HLS master")
+                                                               for i in range(4)])
+        self.assertEqual([self.server.requests.count(f"/item{i}") for i in range(5)], [1, 1, 1, 1, 0])
+
+    def test_rendered_redirect_candidates_require_media_at_destination(self):
+        self.page("""<body><script>
+            for (const name of ['blocked', 'empty', 'valid', 'unrequested']) {
+                const a = document.createElement('a');
+                a.href = '/' + name + '.m3u8'; a.textContent = name; document.body.append(a);
+                if (name !== 'unrequested') fetch(a.href);
+            }
+            </script></body>""")
+        for name in ("blocked", "empty", "valid"):
+            def redirect(handler, target="/" + name):
+                handler.send_response(302)
+                handler.send_header("Location", target)
+                handler.end_headers()
+            self.server.routes[f"/{name}.m3u8"] = redirect
+        self.server.routes["/blocked"] = ("text/html", b"<h1>Denied</h1>")
+        self.server.routes["/empty"] = ("application/octet-stream", b"")
+        self.server.routes["/valid"] = ("application/octet-stream", MASTER)
+        self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/valid", "HLS master", "valid"),
+                                                   Candidate(self.origin + "/unrequested.m3u8", "HLS", "unrequested")])
 
     def test_load_time_network_response_and_independent_rendered_frame_link(self):
         self.assertCountEqual(self.scan("/auto"), [
@@ -451,6 +595,26 @@ class BrowserPlayerTests(unittest.TestCase):
         self.server.routes["/preview"] = ("application/octet-stream", MASTER)
         self.assertCountEqual(self.scan("/case", timeout=14), [Candidate(self.origin + "/preview", "HLS master"),
                                                               Candidate(self.origin + self.server.master, "HLS master")])
+
+    def test_preexisting_readiness_subscribers_cannot_claim_play_warmup(self):
+        self.server.routes["/warmup"] = ("text/plain", b"ready")
+        self.server.routes["/preview"] = ("application/octet-stream", MASTER)
+        for subscriber in ("ready.then(() => fetch('/preview'))",
+                           "(async () => { await ready; await fetch('/preview'); })()"):
+            with self.subTest(subscriber=subscriber):
+                self.server.requests.clear()
+                self.page("""<button>Play</button><script>
+                    let signal, tried = false;
+                    const ready = new Promise(resolve => signal = resolve);
+                    SUBSCRIBE;
+                    document.querySelector('button').onclick = () => {
+                        if (!tried) { tried = true; fetch('/warmup').then(signal); }
+                        else fetch('/startup');
+                    };
+                </script>""".replace("SUBSCRIBE", subscriber))
+                self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/preview", "HLS master"),
+                                                           Candidate(self.origin + self.server.master, "HLS master")])
+                self.assertEqual([self.server.requests.count(p) for p in ("/preview", "/warmup", "/startup")], [1, 1, 1])
 
     def test_delayed_canvas_start_finishes_before_any_toggle_or_discovery_deadline(self):
         self.page("""<canvas></canvas><button>Play</button><script>
@@ -1019,6 +1183,19 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertEqual([path for path in self.server.requests if path != "/favicon.ico"],
                          ["/case", "/child", "/slow-master"])
 
+    def test_repeated_slow_json_responses_do_not_hold_settled_media(self):
+        self.page("""<script>fetch('/startup'); fetch('/pulse');
+            setInterval(() => fetch('/pulse'), 650);</script>""")
+        def pulse(handler):
+            sleep(1)
+            with contextlib.suppress(ConnectionError):
+                handler.reply("application/json", b'{"status":"ok"}')
+        self.server.routes["/pulse"] = pulse
+        start = monotonic()
+        self.assertEqual(self.scan("/case", timeout=15), [Candidate(self.origin + self.server.master, "HLS master")])
+        self.assertLess(monotonic() - start, 12)
+        self.assertGreaterEqual(self.server.requests.count("/pulse"), 3)
+
     def test_unfinished_generic_body_does_not_delay_master_to_discovery_timeout(self):
         self.page("""<script>fetch('/unfinished'); fetch('/startup');</script>""")
         release = Event()
@@ -1265,6 +1442,74 @@ class BrowserPlayerTests(unittest.TestCase):
         for sizes in packet_sizes.values():
             self.assertGreater(sum(sizes), 0)
             self.assertLess(sum(sizes), MAX_MANIFEST_BYTES)
+
+    def test_single_use_native_bursts_sample_each_original_and_release_playback(self):
+        from playwright.async_api import CDPSession
+        send = CDPSession.send
+        traffic = {}
+        async def observe_packets(session, method, params=None, **options):
+            if method == "Network.streamResourceContent":
+                request_id = params["requestId"]
+                traffic[request_id] = 0
+                def count(event):
+                    if event["requestId"] == request_id:
+                        traffic[request_id] += len(event.get("data", ""))
+                session.on("Network.dataReceived", count)
+                result = await send(session, method, params, **options)
+                traffic[request_id] += len(result["bufferedData"])
+                return result
+            return await send(session, method, params, **options)
+
+        for media_flags in ([True] * 6, [False, False, True]):
+            with self.subTest(media_flags=media_flags):
+                self.server.requests.clear()
+                traffic.clear()
+                paths = [f"/original{i}" for i in range(len(media_flags))]
+                media_origin = self.origin if all(media_flags) else self.origin.replace("127.0.0.1", "localhost")
+                def single_use(handler):
+                    if self.server.requests.count(handler.path) != 1:
+                        return handler.send_error(403)
+                    movie = self.movie if media_flags[paths.index(handler.path)] else bytes(len(self.movie))
+                    with contextlib.suppress(ConnectionError):
+                        handler.reply("application/octet-stream", movie, **{"Access-Control-Allow-Origin": self.origin})
+                for path in paths:
+                    self.server.routes[path] = single_use
+                self.page("""<body><script>
+                    for (const path of PATHS) {
+                        const v = document.createElement('video');
+                        v.autoplay = v.muted = true;
+                        v.crossOrigin = 'anonymous';
+                        v.onplaying = () => document.body.dataset['p' + path.slice(-1)] = 'yes';
+                        document.body.append(v); v.src = path;
+                    }
+                </script></body>""".replace("PATHS", json.dumps([media_origin + p for p in paths])))
+                with patch.object(CDPSession, "send", observe_packets):
+                    self.assertCountEqual(self.scan("/case"), [Candidate(media_origin + p, "MP4")
+                                          for p, playable in zip(paths, media_flags) if playable])
+                self.assertEqual([self.server.requests.count(p) for p in paths], [1] * len(paths))
+                self.assertEqual(len(traffic), len(paths))
+                for size in traffic.values():
+                    self.assertGreater(size, 0)
+                    self.assertLess(size, MAX_MANIFEST_BYTES)
+                html = self.rendered.read_text(encoding="utf-8")
+                for i, playable in enumerate(media_flags):
+                    if playable:
+                        self.assertIn(f'data-p{i}="yes"', html)
+
+    def test_native_single_use_long_master_groups_member_past_signature(self):
+        self.page("""<video muted autoplay></video><script>
+            document.querySelector('video').src='/original'; fetch('/child');
+        </script>""")
+        body = b'#EXTM3U\n' + b'#padding\n' * 1200 + b'#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n' + b'#pad\n' * 430000
+        def serve(handler):
+            if self.server.requests.count(handler.path) != 1:
+                return handler.send_error(403)
+            with contextlib.suppress(ConnectionError):
+                handler.reply("application/octet-stream", body)
+        self.server.routes["/original"] = serve
+        self.server.routes["/child"] = ("application/octet-stream", b"#EXTM3U\n#EXTINF:1,\ns.ts\n")
+        self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/original", "HLS master")])
+        self.assertEqual(self.server.requests.count("/original"), 1)
 
     def test_native_probe_does_not_follow_redirect_with_original_credentials(self):
         self.page("""<video muted autoplay></video><script>
