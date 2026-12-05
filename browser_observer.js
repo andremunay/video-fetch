@@ -177,9 +177,16 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
             }
             throw error;
         };
-        return deliver(fetchPlayer.apply(this, args).then(response => observeFetch(response, activation), failed), activation);
+        const pending = fetchPlayer.apply(this, args);
+        let request;
+        try {
+            const input = args[0], method = args[1]?.method || (input instanceof Request ? input.method : "GET");
+            const url = new URL(input instanceof Request ? input.url : input, document.baseURI).href;
+            request = ["fetch", method, url];
+        } catch { /* Keep the original fetch result if its input cannot be inspected. */ }
+        return deliver(pending.then(response => observeFetch(response, activation, request), failed), activation);
     };
-    async function observeFetch(response, activation) {
+    async function observeFetch(response, activation, request) {
         try {
             if (activation) {
                 for (const method of ["text", "json", "blob", "arrayBuffer", "formData", "bytes"]) {
@@ -199,7 +206,9 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                     // Clone before returning the original, then release our branch
                     // as soon as its bounded read completes. Never replay a fetch.
                     const sample = sampleStream(response.clone().body, complete);
-                    sample.catch(() => null).then(result => report(response.url, activation || null, token, result)).catch(() => {});
+                    request?.push(response.status, mime);
+                    sample.catch(() => null).then(result =>
+                        report(response.url, activation || null, token, result, request)).catch(() => {});
                 }
             }
         } catch { /* An observer failure must not reject the player's fetch. */ }
@@ -217,7 +226,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
     const open = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url, ...args) {
         const result = open.call(this, method, url, ...args);
-        if (window.__videoFetchFailed) xhrURLs.set(this, new URL(url, document.baseURI).href);
+        xhrURLs.set(this, [method, new URL(url, document.baseURI).href]);
         return result;
     };
     const observedText = new WeakSet();
@@ -255,6 +264,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         let token;
         let result;
         let complete;
+        let request;
         try {
             if (!url || this.status < 200 || this.status >= 300) return;
             const mime = (this.getResponseHeader("Content-Type") || "").split(";")[0].trim().toLowerCase();
@@ -281,6 +291,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
                 result = sampleText(this.responseText);
             }
             if (!blob && !result) return;
+            request = ["xhr", ...xhrURLs.get(this), this.status, mime];
             token = await report(url, activation);
             if (token && blob) {
                 let offset = 0;
@@ -293,7 +304,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
         } catch { /* Observation must not interfere with the player's response. */ }
         finally {
             if (result) result.complete &&= complete;
-            if (token) report(url, activation, token, result || null).catch(() => {});
+            if (token) report(url, activation, token, result || null, request).catch(() => {});
         }
     }
 
@@ -305,7 +316,7 @@ async ({ sniffBytes, manifestBytes, mediaTypes, probeUrl }) => {
             EventTarget.prototype.addEventListener.call(xhr, "load", onXHRLoad);
             if (window.__videoFetchFailed) xhr.addEventListener("error", () => {
                 const activation = xhrOwners.get(xhr);
-                if (activation) window.__videoFetchFailed(xhrURLs.get(xhr), activation).catch(() => {});
+                if (activation) window.__videoFetchFailed(xhrURLs.get(xhr)?.[1], activation).catch(() => {});
             });
             return xhr;
         },

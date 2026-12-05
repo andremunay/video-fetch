@@ -10,7 +10,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
-from download_video import downloader_line, run_downloader
+from download_video import DownloadError, downloader_line, run_downloader
 from progress_events import event_sink
 from video_fetch import run
 
@@ -53,6 +53,19 @@ class ProgressEventsTests(unittest.TestCase):
         self.assertIn("unreadable progress", self.events[0]["message"])
         self.assertEqual(self.events[-1]["message"], "last diagnostic")
 
+    def test_site_denial_preserves_upstream_message_and_reports_the_site(self):
+        command = "print('ERROR: [vimeo] Account authentication is required'); raise SystemExit(1)"
+        with self.assertRaisesRegex(DownloadError, "Vimeo denied signed-out access"):
+            run_downloader([sys.executable, "-c", command], site="Vimeo")
+        self.assertIn("Account authentication is required", self.events[-1]["message"])
+
+    def test_cdn_transfer_errors_preserve_the_diagnostic(self):
+        for status in (401, 403):
+            message = f"ERROR: unable to download video data: HTTP Error {status} from CDN"
+            command = f"print({message!r}); raise SystemExit(1)"
+            self.assertEqual(run_downloader([sys.executable, "-c", command], site="Instagram"), 1)
+            self.assertEqual(self.events[-1]["message"], message)
+
     def test_invalid_input_reports_its_stage(self):
         self.assertEqual(run("not a URL"), 1)
         self.assertEqual(self.events[-1]["stage"], "URL entry")
@@ -78,6 +91,41 @@ class ProgressEventsTests(unittest.TestCase):
                 self.assertEqual(self.events[-1]["message"], "final diagnostic")
             finally:
                 release.touch()
+
+    @unittest.skipUnless(os.name == "nt", "Windows console control event")
+    def test_ctrl_c_cancels_browser_scan_and_joins_discovery_thread(self):
+        script = dedent("""\
+            import asyncio, ctypes, sys, threading, time
+            from browser_download import browser_downloads, discover_in_session
+
+            async def scan(retain):
+                loop = asyncio.get_running_loop()
+                def interrupt():
+                    global started
+                    started = time.monotonic()
+                    print('Ctrl+C', ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0), flush=True)
+                loop.call_later(0.2, interrupt)
+                try:
+                    await asyncio.sleep(30)
+                finally:
+                    print('Browser scan cleaned up', flush=True)
+            try:
+                with browser_downloads():
+                    discover_in_session(scan)
+            except KeyboardInterrupt:
+                assert all(t.name != 'Video Fetch browser' for t in threading.enumerate())
+                assert time.monotonic() - started < 3
+                print('Joined browser thread', flush=True)
+                sys.exit(1)
+            """)
+        start = subprocess.STARTUPINFO()
+        start.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=20,
+                                creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=start)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"Ctrl+C 1", result.stdout)
+        self.assertIn(b"Browser scan cleaned up", result.stdout)
+        self.assertIn(b"Joined browser thread", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "Windows console control event")
     def test_ctrl_c_with_temporarily_blocked_cli_output(self):

@@ -4,12 +4,13 @@ from random import Random
 import unittest
 import zlib
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 from browser_discovery import ObservedMedia
+from browser_download import BrowserResponse
 from download_video import MediaRelay, hls_probe_options, relayed, stream_metadata
 from hls_body import BLOCK, ManifestTooLarge, manifest_body
 from playback import Playback, header_referrer_policy, referrer_for
@@ -121,6 +122,17 @@ https://other.test/variant
 
 
 class RelayTests(unittest.TestCase):
+    def test_browser_mp4_rejects_wrong_range_and_short_response(self):
+        source, reader = Mock(), Mock()
+        with self.assertRaisesRegex(OSError, "unexpected byte range"):
+            BrowserResponse(source, reader, "bytes=7-", 206, "bytes 0-9/10", None, "video/mp4")
+        response = BrowserResponse(source, reader, "bytes=7-", 206, "bytes 7-9/10", None, "video/mp4")
+        self.assertEqual(response.headers["Content-Length"], "3")
+        source.call.side_effect = ["YWI=", None]
+        self.assertEqual(response.read(65536), b"ab")
+        with self.assertRaisesRegex(OSError, "ended early"):
+            response.read(65536)
+
     def test_mislabeled_playlist_rejects_bounded_identity_or_compressed_prefix(self):
         binary = Random(42).randbytes(3 * 1024 * 1024)
         root = "http://origin.test/wrong.m3u8"

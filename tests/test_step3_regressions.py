@@ -2,15 +2,20 @@
 
 import asyncio
 from collections import Counter
+from contextlib import redirect_stdout
+from contextvars import copy_context
+from email.message import Message
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
+from io import StringIO
 import json
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from threading import Event, Thread
 import unittest
 from unittest.mock import patch
@@ -19,10 +24,12 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from browser_discovery import BrowserDiscoveryError, discover_browser
+import download_video
 from download_video import DownloadError, download, group_static_candidates, relayed, stream_metadata
 from hls_body import MAX_MANIFEST_BYTES
 from playback import Playback
 from step3_fixture import SEPARATE, generate
+import video_fetch
 from video_fetch import Candidate, discover, discover_page, fetch, select_candidate
 
 
@@ -127,6 +134,102 @@ class DownloadRegressions(unittest.TestCase):
         streams = json.loads(info)["streams"]
         picture = next(s for s in streams if s["codec_type"] == "video")
         return formats, (picture["width"], picture["height"]), any(s["codec_type"] == "audio" for s in streams)
+
+    def test_mp4_looking_redirect_to_hls_exposes_all_renditions_to_ytdlp(self):
+        generate(self.folder, "low-hls", "128x72")
+        for path in (self.folder / "low-hls").iterdir():
+            self.routes["/low-hls/" + path.name] = (path.read_bytes(), HLS if path.suffix == ".m3u8" else "video/mp4")
+        self.routes["/movie.mp4"] = lambda h: h.redirect("/program/master")
+        self.routes["/program/master"] = (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=140000,RESOLUTION=128x72\n"
+                                          b"/low-hls/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=320x180\n"
+                                          b"/combined/index.m3u8\n", HLS)
+        candidate = self.candidate("/movie.mp4", "MP4")
+        with relayed(candidate) as url:
+            info = json.loads(subprocess.check_output([
+                "yt-dlp", "--ignore-config", "--no-plugin-dirs", "--no-check-formats", "-J", "--", url]))
+            self.assertEqual({f["format_id"] for f in info["formats"]}, {"140", "450"})
+        self.assertEqual(self.output(candidate, "selected"), ("450", (320, 180), True))
+
+    def test_post_attachment_choice_downloads_only_the_exact_entry(self):
+        from progress_window import worker
+
+        plugins = self.folder / "plugins"
+        extractor_dir = plugins / "fixture" / "yt_dlp_plugins" / "extractor"
+        extractor_dir.mkdir(parents=True)
+        fixture = extractor_dir / "post.json"
+        (extractor_dir / "fixture_post.py").write_text(dedent(r"""
+            import json
+            from pathlib import Path
+            from yt_dlp.extractor.common import InfoExtractor
+
+            class FixturePostIE(InfoExtractor):
+                _VALID_URL = r'https://(?:x\.com|www\.instagram\.com)/.+'
+                def _real_extract(self, url):
+                    post = json.loads(Path(__file__).with_name("post.json").read_text(encoding="utf-8"))
+                    if url.endswith("/video/2") and self.get_param("noplaylist"):
+                        return post["entries"][1]
+                    return post
+            """), encoding="utf-8")
+        for site, url, gui in (("X", "https://x.com/example/status/123", False),
+                               ("Instagram", "https://www.instagram.com/p/Fix/", True),
+                               ("X", "https://x.com/example/status/456", False),
+                               ("X", "https://x.com/example/status/123/video/2", False)):
+            changed = url.endswith("/456")
+            explicit = url.endswith("/video/2")
+            with self.subTest(url=url):
+                entries = [
+                    {"id": "101", "title": "Trailer", "url": self.origin + "/low/clip.mp4"},
+                    {"id": "102", "title": "Feature", "url": self.origin + "/high/clip.mp4"},
+                    {"id": "103", "title": "Live", "is_live": True, "url": self.origin + "/live.mp4"},
+                    {"id": "104", "title": "Upcoming", "live_status": "is_upcoming", "url": self.origin + "/next.mp4"},
+                ]
+                metadata = {"_type": "playlist", "id": url.strip("/").split("/")[-1], "title": "Post",
+                            "extractor": site, "webpage_url": url, "entries": entries}
+                fixture.write_text(json.dumps(metadata), encoding="utf-8")
+                run_downloader = download_video.run_downloader
+                def extractor(args, **kwargs):
+                    self.assertEqual(args[-2:], ["--", url])
+                    # Substitute only the extractor response. Real yt-dlp
+                    # performs listing, filtering, selection and transfer.
+                    if changed and "--simulate" not in args:
+                        entries[1].update(id="999", url=self.origin + "/replacement.mp4")
+                        fixture.write_text(json.dumps(metadata), encoding="utf-8")
+                    args = list(args)
+                    args[args.index("--use-extractors") + 1] = "FixturePost"
+                    return run_downloader([*args[:-2], "--plugin-dirs", str(plugins), *args[-2:]], **kwargs)
+                page = video_fetch.FetchedPage(url, Message(), b"<video src='/promo.mp4'></video>")
+                capture = StringIO()
+                self.server.requests.clear()
+                downloads = self.folder / (site + ("-attachment" if explicit else ""))
+                with (patch.object(video_fetch, "downloads_folder", return_value=downloads),
+                      patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+                      patch.object(download_video, "run_downloader", side_effect=extractor), redirect_stdout(capture)):
+                    if gui:
+                        with patch("sys.stdin", StringIO(json.dumps(url) + "\n1\n")):
+                            status = copy_context().run(worker)
+                    else:
+                        with patch("builtins.input", side_effect=[url] if explicit else [url, "2"]):
+                            status = video_fetch.main()
+                log = capture.getvalue()
+                if changed:
+                    self.assertEqual(status, 1, log)
+                    self.assertEqual(set(self.counts()), set())
+                    self.assertIn("Run incomplete", log)
+                    continue
+                self.assertEqual(status, 0, log)
+                if explicit:
+                    self.assertIn("Automatically selected: Feature", log)
+                    self.assertNotIn("Trailer", log)
+                else:
+                    self.assertIn("Trailer", log)
+                self.assertIn("Feature", log)
+                self.assertNotIn("Upcoming", log)
+                self.assertNotIn("Video 3", log)
+                self.assertNotIn("Video 4", log)
+                self.assertEqual(set(self.counts()), {"/high/clip.mp4"})
+                folder, = (downloads / "Video Fetch").iterdir()
+                self.assertEqual((folder / "page.dump").read_bytes(), page.body)
+                self.assertEqual((folder / "video.mp4").read_bytes(), (self.assets / "high/clip.mp4").read_bytes())
 
     def test_r1_chunked_mp4_and_hls_fail_or_retry_the_incomplete_payload(self):
         for kind, path, member in (("MP4", "/chunk.mp4", "/chunk.mp4"),
