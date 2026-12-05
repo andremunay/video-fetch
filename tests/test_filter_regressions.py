@@ -123,6 +123,60 @@ class FilteredPlayerTests(unittest.TestCase):
         self.assertTrue((folder / "rendered.dump").is_file())
         self.assertNotIn("/session/feature", self.paths())
 
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("yt-dlp", "ffprobe", "ffmpeg")), "Needs download tools")
+    def test_sampled_mp4_keeps_its_worker_or_network_transport(self):
+        self.page('<iframe src="/player"></iframe>')
+        generate(self.folder, "origin", "256x144", hls=False)
+        other_movie = (self.folder / "origin" / "clip.mp4").read_bytes()
+        # A valid MP4 free-space box makes the network response too large
+        # for whole-body inspection, so its original fetch must be sampled.
+        padding = browser_discovery.MAX_MANIFEST_BYTES
+        other_movie += (padding + 8).to_bytes(4, "big") + b"free" + bytes(padding)
+        self.assertNotEqual(other_movie, self.movie)
+        self.routes["/opaque"] = other_movie, "application/octet-stream"
+        self.routes["/worker.js"] = (f"""
+            onactivate = e => e.waitUntil(clients.claim());
+            onfetch = e => {{
+                if (new URL(e.request.url).pathname !== '/opaque') return;
+                if (e.request.url.endsWith('#lookup'))
+                    e.respondWith(new Response('player configuration', {{headers: {{'Content-Type':'application/octet-stream'}}}}));
+                if (e.request.url.endsWith('#feature'))
+                    e.respondWith(new Response(Uint8Array.from(atob('{b64encode(self.movie).decode()}'),
+                        c => c.charCodeAt(0)), {{headers: {{'Content-Type':'application/octet-stream'}}}}));
+            }};""".encode(), "text/javascript")
+        self.routes["/dedicated.js"] = (b"fetch('/opaque#feature').then(r => r.arrayBuffer()).then(b => postMessage(b,[b]));",
+                                        "text/javascript")
+        for mode, play in (
+            ("fetch", "play(await (await fetch('/opaque#feature')).blob())"),
+            ("xhr", """const xhr = new XMLHttpRequest(); xhr.open('GET','/opaque#feature');
+                       xhr.responseType = 'blob'; xhr.onload = () => play(xhr.response); xhr.send()"""),
+            ("dedicated", "new Worker('/dedicated.js').onmessage = e => play(new Blob([e.data], {type:'video/mp4'}))"),
+            ("native", "document.querySelector('video').src = '/opaque#feature'"),
+            ("network", """await new Promise(resolve => {
+                    const xhr = new XMLHttpRequest(); xhr.open('GET','/opaque#lookup');
+                    xhr.responseType = 'blob'; xhr.onload = resolve; xhr.send();
+                });
+                play(await (await fetch('/opaque#network')).blob())"""),
+        ):
+            with self.subTest(mode=mode):
+                self.page("""<video muted></video><script>(async () => {
+                    await navigator.serviceWorker.register('/worker.js');
+                    await navigator.serviceWorker.ready;
+                    if (!navigator.serviceWorker.controller) await new Promise(r =>
+                        navigator.serviceWorker.addEventListener('controllerchange', r, {once:true}));
+                    const play = blob => document.querySelector('video').src = URL.createObjectURL(blob);
+                """ + play + "})();</script>", "/player")
+                runs = self.folder / "Video Fetch"
+                previous = set(runs.glob("*"))
+                self.server.requests.clear()
+                status, log = self.run_cli(timeout=browser_discovery.DISCOVERY_TIMEOUT)
+                self.assertEqual(status, 0, log)
+                folder, = set(runs.iterdir()) - previous
+                expected = other_movie if mode == "network" else self.movie
+                self.assertEqual(sha256((folder / "video.mp4").read_bytes()).digest(), sha256(expected).digest(), log)
+                self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
+                self.assertEqual("/opaque" in self.paths(), mode == "network")
+
     def test_stalled_worker_lookups_share_deadline_and_keep_browser_transport(self):
         self.page("""<script>(async () => {
             await navigator.serviceWorker.register('/worker.js');

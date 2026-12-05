@@ -101,13 +101,13 @@ PLAYER = """(url) => {
     if (sources.length > 1) throw Error('The player has several videos at this address.');
     return {document, controller, url: sources[0] || url, label: sources.length ? document.title : ''};
 }"""
-OPEN = """async (player, range) => {
+OPEN = """async (player, [range, sampledURL]) => {
     if (document !== player.document || navigator.serviceWorker.controller !== player.controller)
         throw Error('The player document or its service worker changed.');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 9000);
     try {
-        const response = await fetch(player.url, {headers: {Range: range}, redirect: 'error',
+        const response = await fetch(sampledURL || player.url, {headers: {Range: range}, redirect: 'error',
                                           signal: controller.signal});
         return {reader: response.body?.getReader(), controller, status: response.status,
                 range: response.headers.get('Content-Range'), length: response.headers.get('Content-Length'),
@@ -133,6 +133,7 @@ class BrowserMP4:
     def __init__(self, frame, url):
         self.frame = frame
         self.url = url
+        self.sampled_url = None
         self.loop = asyncio.get_running_loop()
         self.label = ""
         self.ambiguous = False
@@ -142,6 +143,8 @@ class BrowserMP4:
         self.title.add_done_callback(lambda task: None if task.cancelled() else task.exception())
 
     async def capture(self):
+        if self.frame is None:
+            raise OSError("The originating player document could not be identified.")
         return await self.frame.evaluate_handle(PLAYER, self.url)
 
     async def read_title(self):
@@ -157,7 +160,7 @@ class BrowserMP4:
                     and request.frame == self.frame)
         async with self.open_lock:
             async with self.frame.page.expect_response(matches, timeout=9000) as observed:
-                state = await player.evaluate_handle(OPEN, requested)
+                state = await player.evaluate_handle(OPEN, [requested, self.sampled_url])
             if (await observed.value).from_service_worker:
                 return state
             try:
