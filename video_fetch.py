@@ -24,10 +24,10 @@ import zlib
 
 from http_transport import build_opener
 from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy, meta_referrer_policy
-from browser_download import BrowserMP4, browser_downloads
+from browser_download import BrowserMP4, browser_downloads, release_unused_browsers
 from progress_events import report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
-from site_pages import PublishedPlayer, post_site
+from site_pages import POST_EXTRACTORS, PostEntry, PublishedPlayer, post_id, post_site, post_target, vimeo_video_id
 
 
 REQUEST_TIMEOUT = 10
@@ -96,6 +96,7 @@ class Candidate:
     alternatives: tuple = field(default=(), repr=False)
     ad_filter: AdFilter | None = field(default=None, compare=False, repr=False)
     browser_mp4: BrowserMP4 | None = field(default=None, compare=False, repr=False)
+    post_entry: PostEntry | None = None
 
 
 @dataclass(frozen=True)
@@ -362,6 +363,10 @@ def script_sources(script: str):
             following = next_match[0] if next_match else ""
             value = SCRIPT_ESCAPE.sub(decode_escape, token[1:-1])
             if value.strip().lower() in {".mp4", ".m3u8"}:
+                continue
+            # KVS can store this instruction in an object or assign it to a
+            # variable. Its embedded address is not a relative media path.
+            if re.match(r"function/\d+/https?://", value.strip(), re.I):
                 continue
             if operator == ":" and parent and parent.opener == "{" and following in {",", "}"}:
                 key = name.strip("\"'")
@@ -668,6 +673,7 @@ def browser_candidates(url, dump, ad_filter, retry_unfiltered):
         if not decision:
             report("cancelled", f"Download cancelled. Original HTML: {dump}")
             return None
+        release_unused_browsers([])
         report("stage", "Checking the player in Chromium with filtering disabled...", stage="Browser discovery")
         return discover_browser(url, dump.with_name("rendered-retry.dump"))
     except (BrowserDiscoveryError, OSError) as error:
@@ -682,32 +688,38 @@ def page_playback(page):
     return replace(context, page=page.url, referrer_policy=policy or context.referrer_policy)
 
 
-def site_video(site, page, html, dump):
-    parts = urlsplit(page.url)
-    target = page.url
+def site_video(site, page, html, dump, *, target=None):
+    target = target or page.url
+    parts = urlsplit(target)
     playback = None
     if site == "Reddit":
-        post_id = parts.path.split("/comments/", 1)[1].split("/")[0]
-        player = PublishedPlayer(site, post_id)
+        video_id = post_id(site, target)
+        player = PublishedPlayer(site, video_id)
         player.feed(html)
         source_page = page
         if not player.url:
             embed_url = parts._replace(scheme="https", netloc="embed.reddit.com", query="", fragment="").geturl()
             report("note", "Checking Reddit's public embedded player for this post.")
-            embed = fetch_with_deadline(embed_url)
-            if isinstance(embed, FetchedPage) and urlsplit(embed.url).netloc == "embed.reddit.com":
-                body = decode_content(embed.body, ",".join(embed.headers.get_all("Content-Encoding", [])))
-                player = PublishedPlayer(site, post_id)
-                player.feed(decode_html(body, embed.headers.get_content_charset()))
-                source_page = embed
+            try:
+                embed = fetch_with_deadline(embed_url)
+                if isinstance(embed, FetchedPage) and urlsplit(embed.url).netloc == "embed.reddit.com":
+                    body = decode_content(embed.body, ",".join(embed.headers.get_all("Content-Encoding", [])))
+                    player = PublishedPlayer(site, video_id)
+                    player.feed(decode_html(body, embed.headers.get_content_charset()))
+                    source_page = embed
+            except HTTPError as error:
+                error.close()
+                report("note", f"Reddit's embed returned HTTP {error.code}. Checking the post with yt-dlp.")
+            except (OSError, HTTPException, EOFError, zlib.error, AssertionError, ValueError) as error:
+                report("note", f"Could not read Reddit's embed ({error}). Checking the post with yt-dlp.")
         if player.url:
             return Candidate(player.url, "HLS", "Reddit video", playback=page_playback(source_page))
     elif site == "Vimeo":
         from vimeo_player import discover_vimeo
 
         embedded = parts.netloc.lower() == "player.vimeo.com"
-        video_id = parts.path.strip("/").split("/")[1 if embedded else 0]
-        if source := discover_vimeo(page.url, video_id, dump.with_name("rendered.dump")):
+        video_id = vimeo_video_id(target)
+        if source := discover_vimeo(target, video_id, dump.with_name("rendered.dump")):
             return source
         if not embedded:
             player = PublishedPlayer(site, video_id)
@@ -719,7 +731,7 @@ def site_video(site, page, html, dump):
 
 
 def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
-    from download_video import group_static_candidates
+    from download_video import DownloadError, discover_post_entries, group_static_candidates
 
     try:
         body = decode_content(result.body, ",".join(result.headers.get_all("Content-Encoding", [])))
@@ -738,14 +750,18 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
     except (AssertionError, ValueError) as error:
         report("error", f"Could not read the saved HTML: {display_label(str(error))}. Original HTML: {dump}")
         return None
-    if site := post_site(result.url):
+    target = post_target(url, result.url)
+    if site := post_site(target):
         report("stage", f"Looking up the video identified by this {site} page.", stage="Site discovery")
         try:
-            return [site_video(site, result, html, dump)], dump.parent
+            source = site_video(site, result, html, dump, target=target)
+            candidates = (discover_post_entries(source, site)
+                          if source.kind == "Site video" and site in POST_EXTRACTORS else [source])
+            return candidates, dump.parent
         except HTTPError as error:
             error.close()
             report("error", f"{site} player returned HTTP {error.code}. Original HTML: {dump}")
-        except (OSError, HTTPException, EOFError, zlib.error, ValueError, AssertionError) as error:
+        except (DownloadError, OSError, HTTPException, EOFError, zlib.error, ValueError, AssertionError) as error:
             report("error", f"Could not read the {site} player: {error}. Original HTML: {dump}")
         return None
 
@@ -878,6 +894,7 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
                 remaining.append(replace(options[0], label=title.label, alternatives=tuple(options[1:])))
         confirm_single = len(candidates) > 1 or confirm_single
         candidates = remaining
+        release_unused_browsers(candidates)
         if not candidates:
             report("stage", "Checking the player for another source...", stage="Browser discovery")
             candidates = browser_candidates(url, folder / "page.dump", ad_filter, retry_unfiltered)

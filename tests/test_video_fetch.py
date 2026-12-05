@@ -11,6 +11,7 @@ from threading import Thread
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
 
 from browser_discovery import BrowserDiscoveryError
 from step1_fixture import BASED_HTML, EMPTY_HTML, GENERIC_HTML, PLAIN_HTML, FixtureHandler
@@ -91,6 +92,23 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertEqual(tuple(c.url for c in candidates), urls)
         self.assertEqual(candidates[0].players, (("", urls),))
 
+    def test_kvs_encoded_source_falls_through_to_browser_and_relative_files_still_work(self):
+        url = self.origin + "/watch"
+        html = b"""<script>let p = {video_url: 'function/0/https://cdn.example/a.mp4/',
+            video_alt_url2: 'function/0/https://cdn.example/b.mp4/'};
+            p['video_alt_url'] = 'function/0/https://cdn.example/c.mp4/';</script>"""
+        page = video_fetch.FetchedPage(url, Message(), html)
+        with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+              patch.object(video_fetch, "browser_candidates", return_value=[
+                  video_fetch.Candidate(self.origin + "/played", "MP4", "Feature")]) as browser):
+            status, output = self.run_program(url)
+        self.assertEqual(status, 0, output)
+        browser.assert_called_once()
+        self.assertNotIn("cdn.example", output)
+        self.assertEqual(self.read_dump_path(output).read_bytes(), html)
+        self.assertEqual(video_fetch.discover(html.decode().replace("function/0/https://cdn.example/a.mp4/",
+                                                     "clips/a.mp4/"), url)[0].url, self.origin + "/clips/a.mp4/")
+
     def test_youtube_watch_fallback_preserves_html_and_passes_one_video_to_extractor(self):
         watch = "https://www.youtube.com/watch?v=abcdefghijk"
         body = b'<video src="blob:https://www.youtube.com/playback"></video>'
@@ -142,7 +160,8 @@ class LauncherProgramTests(unittest.TestCase):
         for site, url in posts.items():
             with self.subTest(site=site):
                 page = video_fetch.FetchedPage(url, Message(), PLAIN_HTML)
-                with patch.object(video_fetch, "fetch_with_deadline", return_value=page):
+                with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+                      patch("download_video.discover_post_entries", side_effect=lambda candidate, site: [candidate])):
                     status, output = self.run_program(url)
                 self.assertEqual(status, 0)
                 self.assertEqual(self.listed_sources(output), [f"[Site video] {site} video: {url}"])
@@ -155,6 +174,41 @@ class LauncherProgramTests(unittest.TestCase):
                     "https://www.linkedin.com/feed/", "https://www.dailymotion.com/playlist/x123"):
             with self.subTest(url=url):
                 self.assertIsNone(video_fetch.post_site(url))
+
+    def test_video_aliases_route_to_the_same_post_or_selected_attachment(self):
+        cases = [
+            ("https://mobile.x.com/user/status/123/video/2", "https://x.com/user/status/123"),
+            ("https://mobile.twitter.com/user/status/123/video/2", "https://twitter.com/user/status/123"),
+            ("https://m.facebook.com/reel/123", "https://m.facebook.com/reel/123"),
+            ("https://www.bilibili.com/video/BV1gi4y1V7Xx/?p=2", "https://www.bilibili.com/video/BV1gi4y1V7Xx/"),
+        ]
+        for original, final in cases:
+            with self.subTest(original=original):
+                page = video_fetch.FetchedPage(final, Message(), PLAIN_HTML)
+                with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+                      patch("download_video.discover_post_entries", side_effect=lambda c, site: [c]) as extractor):
+                    status, output = self.run_program(original)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(extractor.call_args.args[0].url, original.replace("mobile.", "").replace("//m.", "//"))
+        for url in ("https://mobile.x.com/user/status/123/photo/2", "https://m.facebook.com/profile.php?id=123",
+                    "https://old.reddit.com/r/test/", "https://vimeo.com/groups/example/videos",
+                    "https://mobile.instagram.com/p/abc", "https://vimeo.com/channels/name"):
+            self.assertIsNone(video_fetch.post_site(url))
+
+    def test_post_redirect_to_same_site_login_keeps_input_identity_and_actual_dump(self):
+        for original, login in (("https://m.facebook.com/reel/123", "https://www.facebook.com/login.php?next=x"),
+                                ("https://www.instagram.com/p/A_B/", "https://www.instagram.com/accounts/login/")):
+            with self.subTest(original=original):
+                page = video_fetch.FetchedPage(login, Message(), b"<video src='/promo.mp4'></video>")
+                with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+                      patch("download_video.discover_post_entries", side_effect=lambda c, site: [c]) as extractor):
+                    status, output = self.run_program(original)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(extractor.call_args.args[0].url, original.replace("//m.", "//"))
+                self.assertNotIn("promo.mp4", output)
+                self.assertEqual(self.read_dump_path(output).read_bytes(), page.body)
+                self.assertEqual(video_fetch.post_target(original, "https://other.example/login.php"),
+                                 "https://other.example/login.php")
 
     def test_reddit_embed_uses_only_the_requested_posts_master_and_preserves_original(self):
         url = "https://www.reddit.com/r/test/comments/abc/title/?share=1"
@@ -174,6 +228,27 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertEqual(candidate.playback.page, embed_url)
         self.assertEqual((folder / "page.dump").read_bytes(), original.body)
 
+    def test_reddit_optional_embed_failures_route_the_original_post_to_extractor(self):
+        body = b"<title>Saved post</title>"
+        embed_url = "https://embed.reddit.com/r/test/comments/abc/title/"
+        compressed = Message()
+        compressed["Content-Encoding"] = "deflate"
+        stream = BytesIO()
+        denied = HTTPError(embed_url, 403, "Forbidden", Message(), stream)
+        for alias, error in (("old", denied), ("new", TimeoutError("timeout")),
+                             ("old", video_fetch.FetchedPage(embed_url, compressed, b"bad deflate"))):
+            original = f"https://{alias}.reddit.com/r/test/comments/abc/title/"
+            with self.subTest(alias=alias, error=error):
+                page = video_fetch.FetchedPage(original, Message(), body)
+                with (patch.object(video_fetch, "fetch_with_deadline", side_effect=[page, error]) as fetch,
+                      patch("download_video.discover_post_entries", side_effect=lambda c, site: [c]) as extractor):
+                    status, output = self.run_program(original)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(fetch.call_args.args, (embed_url,))
+                self.assertEqual(extractor.call_args.args[0].url, original.replace(f"//{alias}.", "//"))
+                self.assertEqual(self.read_dump_path(output).read_bytes(), body)
+        self.assertTrue(stream.closed)
+
     def test_vimeo_passes_the_advertised_player_for_the_same_video_with_its_hash(self):
         url = "https://vimeo.com/123"
         body = b"""
@@ -187,6 +262,18 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(self.listed_sources(output), [
             "[Site video] Vimeo video: https://player.vimeo.com/video/123?h=abc&a=1"])
+
+    def test_vimeo_channel_and_group_videos_use_the_numeric_player_id(self):
+        for path in ("channels/fixture/123", "groups/fixture/videos/123"):
+            url = "https://vimeo.com/" + path
+            page = video_fetch.FetchedPage(url, Message(), b'<meta property="og:video:url"'
+                                         b' content="https://player.vimeo.com/video/123?h=keep">')
+            with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+                  patch("vimeo_player.discover_vimeo", return_value=None) as browser):
+                status, output = self.run_program(url)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(browser.call_args.args[:2], (url, "123"))
+            self.assertIn("player.vimeo.com/video/123?h=keep", output)
 
     def test_vimeo_config_uses_the_selected_videos_default_hls_master(self):
         from vimeo_player import config_master

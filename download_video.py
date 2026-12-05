@@ -3,7 +3,6 @@
 from contextlib import ExitStack, contextmanager, suppress
 import codecs
 from collections import deque
-from contextvars import copy_context
 from dataclasses import replace
 from functools import lru_cache
 from http.client import HTTPException
@@ -32,9 +31,9 @@ from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
 from playback import Playback, header_referrer_policy, origin, referrer_for
 from process_output import output_lines
 from progress_events import report
-from site_pages import post_site
+from site_pages import POST_EXTRACTORS, PostEntry, post_id, post_site
 from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT, RETRIEVAL_TIMEOUT, SNIFF_BYTES,
-                         resolve_url, resource_url, sniff_media)
+                         display_label, resolve_url, resource_url, sniff_media)
 
 
 PLAYLIST_ATTRIBUTES = {"#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF", "#EXT-X-RENDITION-REPORT"}
@@ -197,8 +196,6 @@ class MediaRelay(ThreadingHTTPServer):
     def __init__(self, candidate):
         super().__init__(("127.0.0.1", 0), RelayHandler)
         self.browser_mp4 = candidate.browser_mp4
-        self.use_browser = False
-        self.events = copy_context() if candidate.browser_mp4 else None
         self.root = candidate.url
         self.ad_filter = candidate.ad_filter
         self.root_blocked = False
@@ -212,34 +209,21 @@ class MediaRelay(ThreadingHTTPServer):
         self.lock = Lock()
         kind = "HLS" if candidate.kind.startswith("HLS") else candidate.kind
         self.source = self.register(self.root, kind)
+        if self.browser_mp4:
+            report("stage", "Reading the selected MP4 in the player's browser session", stage="Browser download")
 
     @contextmanager
     def open_source(self, url, kind, method, headers, inherited, root_filter):
-        browser_mp4 = self.browser_mp4 if url == self.root and kind == "MP4" else None
-        with ExitStack() as upstream:
-            if not (browser_mp4 and self.use_browser):
-                try:
-                    response = upstream.enter_context(open_media(
-                        self.playback, self.root, url, method=method, headers=headers,
-                        inherited=inherited, ad_filter=root_filter))
-                    mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
-                    if kind == "MP4" and mime not in GENERIC_TYPES and MEDIA_TYPES.get(mime) != "MP4":
-                        raise DownloadError("The source did not return an MP4 response.")
-                except (DownloadError, HTTPException, OSError) as error:
-                    if browser_mp4 is None:
-                        raise
-                    if isinstance(error, HTTPError):
-                        error.close()
-                else:
-                    yield response, mime
-                    return
-        with self.lock:
-            if not self.use_browser:
-                self.use_browser = True
-                self.events.run(report, "stage", "Retrying the MP4 in the player's browser session",
-                                stage="Browser download")
-        with browser_mp4.open((headers or {}).get("Range", "bytes=0-")) as response:
-            yield response, "video/mp4"
+        if self.browser_mp4 and url == self.root and kind == "MP4":
+            with self.browser_mp4.open((headers or {}).get("Range", "bytes=0-")) as response:
+                yield response, "video/mp4"
+        else:
+            with open_media(self.playback, self.root, url, method=method, headers=headers,
+                            inherited=inherited, ad_filter=root_filter) as response:
+                mime = response.headers.get_content_type() if "Content-Type" in response.headers else ""
+                if kind == "MP4" and mime not in GENERIC_TYPES and mime not in MEDIA_TYPES:
+                    raise DownloadError("The source did not return a media response.")
+                yield response, mime
 
     def cached_playlist(self, url):
         with self.lock:
@@ -479,9 +463,10 @@ def run_downloader(args, *, site=None):
         try:
             access_denied = False
             for line in output_lines(process, errors="replace"):
-                if site and line.startswith("ERROR:") and any(marker in line for marker in (
-                        "HTTP Error 401", "HTTP Error 403", "only works when logged-in",
-                        "Account authentication is required")):
+                if site and line.startswith("ERROR:") and any(marker in line.lower() for marker in (
+                        "only works when logged-in", "account authentication is required", "login required",
+                        "login is required", "you need to log in", "only available for registered users",
+                        "redirected to the login page")):
                     access_denied = True
                 try:
                     downloader_line(line)
@@ -498,6 +483,60 @@ def run_downloader(args, *, site=None):
                 except (OSError, subprocess.TimeoutExpired):
                     process.kill()
             raise
+
+
+ON_DEMAND = "!is_live & live_status!=?is_live & live_status!=?is_upcoming"
+
+
+def post_extractor_options(site, url):
+    # Twitter's /video/N indexes the original attachments (including photos).
+    # Its extractor handles that explicit selection before building a playlist.
+    selected = site == "X" and re.search(r"/video/\d+/?$", urlsplit(url).path)
+    return ["--use-extractors", POST_EXTRACTORS[site],
+            "--no-playlist" if selected else "--yes-playlist"]
+
+
+def discover_post_entries(candidate, site):
+    executable = shutil.which("yt-dlp")
+    if not executable:
+        raise DownloadError("Install yt-dlp and make sure it is on PATH.")
+    # Only request the fields needed by the chooser. The actual download
+    # extracts fresh formats from this post, including expiring CDN URLs.
+    with TemporaryDirectory(prefix="video-fetch-") as work:
+        entries = Path(work) / "entries.jsonl"
+        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--quiet", "--no-colors",
+                "--encoding", "utf-8", "--socket-timeout", str(REQUEST_TIMEOUT), "--compat-options", "no-certifi",
+                "--simulate", "--no-check-formats", "--match-filter", ON_DEMAND, *post_extractor_options(site, candidate.url),
+                "--print-to-file", "video:%(.{id,title,playlist_index,playlist_webpage_url})j", str(entries),
+                "--", candidate.url]
+        if status := run_downloader(args, site=site):
+            raise DownloadError(f"yt-dlp exited with status {status} while listing this post's videos.")
+        candidates = []
+        if entries.exists():
+            with entries.open(encoding="utf-8") as rows:
+                for line in rows:
+                    row = json.loads(line)
+                    media_id = row.get("id")
+                    index = row.get("playlist_index")
+                    if index is not None:
+                        parent = row.get("playlist_webpage_url")
+                        if (not isinstance(parent, str) or post_site(parent) != site
+                                or post_id(site, parent) != post_id(site, candidate.url)):
+                            continue
+                    # Native post video IDs use ASCII numbers, letters, hyphens and underscores.
+                    # Only these identifiers can become part of a downloader filter.
+                    if (not isinstance(media_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", media_id)
+                            or (index is not None and (type(index) is not int or index < 1))):
+                        raise DownloadError(f"The {site} extractor returned an invalid video identifier.")
+                    label = display_label(row.get("title") or candidate.label)
+                    if index is not None:
+                        label = f"Video {index} — {label}"
+                    candidates.append(replace(candidate, label=label, post_entry=PostEntry(media_id, index)))
+        if not candidates:
+            raise DownloadError(f"The {site} extractor found no on-demand videos on this post.")
+        if len(candidates) > 1 and any(c.post_entry.index is None for c in candidates):
+            raise DownloadError(f"The {site} extractor returned several videos without attachment positions.")
+        return candidates
 
 
 @lru_cache
@@ -587,7 +626,7 @@ def download(candidate, folder):
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
     with TemporaryDirectory(prefix="video-fetch-") as work, ExitStack() as stack:
         result_path = Path(work) / "result.jsonl"
-        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--no-playlist", "--abort-on-error",
+        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--abort-on-error",
                 "--abort-on-unavailable-fragments", "--no-simulate", "--quiet", "--progress", "--newline",
                 "--progress-template", "download:transfer\t%(info.{format_id,vcodec,acodec})j\t"
                 "%(progress.{downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,status})j",
@@ -596,14 +635,27 @@ def download(candidate, folder):
                 "--socket-timeout", str(REQUEST_TIMEOUT), "--retries", "2", "--fragment-retries", "2",
                 "--no-hls-use-mpegts", "-f", "bv*+ba/b", "-P", str(folder), "-o", "video.%(ext)s",
                 "--print-to-file", "after_move:%(.{format_id,filepath})j", str(result_path)]
+        if candidate.post_entry is None:
+            args.append("--no-playlist")
         if candidate.kind in {"Site video", "YouTube"}:
             # A post may contain recommendations and individual byte ranges.
             # Let the site's extractor identify complete formats for this title.
             match_filter = "live_status!=is_live & live_status!=is_upcoming"
             if candidate.kind == "Site video":
                 # Most post extractors omit live_status for recorded media.
-                match_filter = "!playlist_index & !is_live & live_status!=?is_live & live_status!=?is_upcoming"
-                args.extend(["--playlist-end", "1"])
+                match_filter = ON_DEMAND
+                if entry := candidate.post_entry:
+                    args.extend(post_extractor_options(post_site(candidate.url), candidate.url))
+                    if entry.index is not None:
+                        args.extend(["--playlist-items", str(entry.index)])
+                    else:
+                        match_filter += " & !playlist_index"
+                    # Refuse a replacement title if the post changes between
+                    # discovery and transfer, even when its position is reused.
+                    match_filter += f" & id~='^{entry.id}$'"
+                else:
+                    match_filter += " & !playlist_index"
+                    args.extend(["--playlist-end", "1"])
                 args.extend(["--retry-sleep", "http:exp=1:8", "--retry-sleep", "fragment:exp=1:8"])
                 if post_site(candidate.url) == "Bilibili":
                     # The DASH CDNs serve byte-range requests for the separate tracks.
@@ -631,7 +683,7 @@ def download(candidate, folder):
             if candidate.kind == "YouTube":
                 message += " Check the yt-dlp message above and make sure yt-dlp and Deno are up to date."
             elif candidate.kind == "Site video":
-                message += f" See the {candidate.label} extractor message above. Original HTML: {folder / 'page.dump'}"
+                message += f" See the {post_site(candidate.url)} extractor message above. Original HTML: {folder / 'page.dump'}"
             raise DownloadError(message)
         if candidate.kind == "Site video" and not result_path.is_file():
             raise DownloadError("The site extractor returned no single on-demand video for this post.")

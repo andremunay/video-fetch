@@ -2,8 +2,8 @@
 
 import asyncio
 from base64 import b64decode
-from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, suppress
+from concurrent.futures import Future, wait
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from email.message import Message
 import re
@@ -15,12 +15,29 @@ _run_resources = ContextVar("browser_download_resources", default=None)
 
 @contextmanager
 def browser_downloads():
-    with ExitStack() as resources:
-        token = _run_resources.set(resources)
+    token = _run_resources.set({})
+    try:
+        yield
+    finally:
         try:
-            yield
+            release_unused_browsers([])
         finally:
             _run_resources.reset(token)
+
+
+def _sources(candidates):
+    return {source.browser_mp4 for title in candidates for source in (title, *title.alternatives)
+            if source.browser_mp4 is not None}
+
+
+def release_unused_browsers(candidates):
+    resources = _run_resources.get()
+    if resources is not None:
+        keep = _sources(candidates)
+        for close, sources in list(resources.items()):
+            if sources.isdisjoint(keep):
+                close()
+                del resources[close]
 
 
 def discover_in_session(scan):
@@ -32,10 +49,17 @@ def discover_in_session(scan):
     stopped = Future()
 
     async def run():
+        stop = asyncio.wrap_future(stopped)
+
         async def retain(candidates):
             result.set_result(candidates)
-            await asyncio.wrap_future(stopped)
-        return await scan(retain)
+            await stop
+
+        task = asyncio.create_task(scan(retain))
+        await asyncio.wait((task, stop), return_when=asyncio.FIRST_COMPLETED)
+        if stop.done() and not result.done():
+            task.cancel()
+        return await task
 
     def worker():
         try:
@@ -47,19 +71,43 @@ def discover_in_session(scan):
                 result.set_exception(error)
 
     thread = Thread(target=copy_context().run, args=(worker,), name="Video Fetch browser", daemon=True)
-    thread.start()
-    resources.callback(thread.join)
-    resources.callback(stopped.set_result, None)
-    return result.result()
+    def close():
+        if not stopped.done():
+            stopped.set_result(None)
+        while thread.is_alive():
+            thread.join(timeout=0.1)
+
+    try:
+        thread.start()
+        # Untimed condition waits can ignore console Ctrl+C on Windows.
+        while not wait([result], timeout=0.1).done:
+            pass
+        candidates = result.result()
+        if sources := _sources(candidates):
+            resources[close] = sources
+        return candidates
+    finally:
+        if close not in resources:
+            close()
 
 
 # Keep the reader in the player document and pull bounded blocks. No page
 # binding can write local files, and a navigation invalidates the handle.
-OPEN = """async (doc, [url, range]) => {
+PLAYER = """(url) => {
+    const controller = navigator.serviceWorker?.controller;
+    if (!controller) throw Error('The player document no longer has its service worker.');
+    const sources = [...new Set([...document.querySelectorAll('video')].map(v => v.currentSrc)
+        .filter(src => src.split('#')[0] === url.split('#')[0]))];
+    if (sources.length > 1) throw Error('The player has several videos at this address.');
+    return {document, controller, url: sources[0] || url, label: sources.length ? document.title : ''};
+}"""
+OPEN = """async (player, range) => {
+    if (document !== player.document || navigator.serviceWorker.controller !== player.controller)
+        throw Error('The player document or its service worker changed.');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 9000);
     try {
-        const response = await fetch(url, {headers: {Range: range}, redirect: 'error',
+        const response = await fetch(player.url, {headers: {Range: range}, redirect: 'error',
                                           signal: controller.signal});
         return {reader: response.body?.getReader(), controller, status: response.status,
                 range: response.headers.get('Content-Range'), length: response.headers.get('Content-Length'),
@@ -82,10 +130,41 @@ READ = """async (state, size) => {
 
 
 class BrowserMP4:
-    def __init__(self, document, url):
-        self.document = document
+    def __init__(self, frame, url):
+        self.frame = frame
         self.url = url
         self.loop = asyncio.get_running_loop()
+        self.label = ""
+        self.ambiguous = False
+        self.open_lock = asyncio.Lock()
+        self.player = asyncio.create_task(self.capture())
+        self.title = asyncio.create_task(self.read_title())
+        self.title.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
+    async def capture(self):
+        return await self.frame.evaluate_handle(PLAYER, self.url)
+
+    async def read_title(self):
+        player = await self.player
+        self.label = await player.evaluate("p => p.label")
+
+    async def request(self, requested):
+        player = await asyncio.shield(self.player)
+        def matches(response):
+            request = response.request
+            return (request.service_worker is None and request.resource_type == "fetch" and request.method == "GET"
+                    and response.url.partition("#")[0] == self.url.partition("#")[0]
+                    and request.frame == self.frame)
+        async with self.open_lock:
+            async with self.frame.page.expect_response(matches, timeout=9000) as observed:
+                state = await player.evaluate_handle(OPEN, requested)
+            if (await observed.value).from_service_worker:
+                return state
+            try:
+                await state.evaluate("s => s.controller.abort()")
+            finally:
+                await state.dispose()
+            raise OSError("The original service worker did not provide the selected video.")
 
     def call(self, coroutine):
         try:
@@ -101,7 +180,9 @@ class BrowserMP4:
 
     @contextmanager
     def open(self, requested):
-        state = self.call(self.document.evaluate_handle(OPEN, [self.url, requested]))
+        if self.ambiguous:
+            raise OSError("Several player documents served different possible videos at this address.")
+        state = self.call(self.request(requested))
         try:
             metadata = self.call(state.evaluate("s => [s.status,s.range,s.length,s.type]"))
             yield BrowserResponse(self, state, requested, *metadata)

@@ -1264,7 +1264,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
     driver = AsyncExitStack()
     browser = page = context = None
     pending = set()
-    worker_frames = {}
+    browser_sources = {}
     retained = []
     observations = {}
     media_requests = {}
@@ -1360,7 +1360,12 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
             kind = await inspect_response(response, media, probe)
             if kind:
                 if retain and kind == "MP4" and response.from_service_worker and response.request.method == "GET":
-                    worker_frames.setdefault(resource_url(response.url), set()).add(response.request.frame)
+                    source = resource_url(response.url)
+                    frame = response.request.frame
+                    if source not in browser_sources:
+                        browser_sources[source] = BrowserMP4(frame, response.request.url)
+                    elif browser_sources[source].frame != frame:
+                        browser_sources[source].ambiguous = True
                 capture_headers(response.request)
                 controls.mark_media(response.request.frame, response.url, kind, None)
             return kind
@@ -1587,8 +1592,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
         # Most requests have been captured during observation. Allow pending
         # roots/renditions to finish within the discovery budget; a stalled
         # segment or unrelated page request cannot hold those results.
-        await asyncio.wait({cookies, *(requests[url] for url in essential & requests.keys())},
-                           timeout=max(0.25, min(REQUEST_GRACE, deadline - monotonic())))
+        required = {cookies, *(requests[url] for url in essential & requests.keys())}
+        titles = {browser_sources[url].title for url in options & browser_sources.keys()}
+        await asyncio.wait(required | titles, timeout=max(0, min(REQUEST_GRACE, deadline - monotonic())))
+        if any(not task.done() for task in required):
+            await asyncio.wait(required, timeout=max(0, min(0.25, deadline + 0.25 - monotonic())))
         if cookies.done():
             with suppress(browser_error):
                 playback.browser_cookies(cookies.result())
@@ -1601,28 +1609,6 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
                 report("note", f"Chromium could not capture playback headers for {url}. Reopen the page if access fails.")
         media.playback_context(playback)
 
-        browser_sources = {}
-        player_labels = {}
-        for source in options & worker_frames.keys():
-            frames = worker_frames[source]
-            if len(frames) == 1:
-                frame = next(iter(frames))
-                with suppress(browser_error, asyncio.TimeoutError):
-                    document = await asyncio.wait_for(frame.evaluate_handle("document"), 1)
-                    player = await asyncio.wait_for(document.evaluate("""(d, url) => {
-                        if (!d.defaultView.navigator.serviceWorker?.controller) return null;
-                        // The fragment is invisible to HTTP but can identify the
-                        // stream to the controlling worker when fetch is replayed.
-                        const sources = [...new Set([...d.querySelectorAll('video')]
-                            .map(v => v.currentSrc).filter(src => src.split('#')[0] === url))];
-                        if (sources.length > 1) return null;
-                        return [sources[0] || url, sources.length ? d.title : ''];
-                    }""", source), 1)
-                    if player:
-                        browser_sources[source] = BrowserMP4(document, player[0])
-                        player_labels[source] = display_label(player[1])
-
-
         def with_context(item):
             context = item.playback
             if context is None:
@@ -1634,11 +1620,13 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
                     # An unassigned worker request has no proven frame policy.
                     # Replay exact observations without inventing a referrer.
                     context = replace(playback, page="", referrer_policy="no-referrer")
-            return replace(item, playback=context or playback, browser_mp4=browser_sources.get(item.url),
-                           label=item.label or player_labels.get(item.url, ""),
+            browser_mp4 = browser_sources.get(item.url)
+            label = display_label(browser_mp4.label) if browser_mp4 and not browser_mp4.ambiguous else ""
+            return replace(item, playback=context or playback, browser_mp4=browser_mp4,
+                           label=item.label or label,
                            alternatives=tuple(with_context(option) for option in item.alternatives))
         results = [with_context(item) for item in candidates]
-        if browser_sources:
+        if options & browser_sources.keys():
             # Keep request filtering active while the chooser or yt-dlp owns
             # the session. Discovery has finished collecting its snapshots.
             media.discovery_finished = True
@@ -1657,7 +1645,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
                 if retained:
                     await retain(retained)
             finally:
-                for task in pending | set(header_tasks.values()):
+                player_tasks = {task for source in browser_sources.values() for task in (source.player, source.title)}
+                for task in pending | set(header_tasks.values()) | player_tasks:
                     task.cancel()
                 try:
                     if browser:

@@ -1,17 +1,23 @@
 """Ad filtering through Chromium, the selected media relay, and both prompts."""
 
 from base64 import b64encode
+import asyncio
 from contextlib import redirect_stdout
+from hashlib import sha256
 from http.server import ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread, enumerate as threads
+from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
+from urllib.request import Request, urlopen
 
 import browser_discovery
+from browser_download import BrowserMP4, browser_downloads, discover_in_session
+import download_video
 from step3_fixture import generate
 from test_step3_regressions import FixtureHandler
 import video_fetch
@@ -78,7 +84,7 @@ class FilteredPlayerTests(unittest.TestCase):
                 await navigator.serviceWorker.ready;
                 if (!navigator.serviceWorker.controller) await new Promise(resolve =>
                     navigator.serviceWorker.addEventListener('controllerchange', resolve, {once:true}));
-                document.querySelector('video').src = '/session/' + crypto.randomUUID() + '#fixture';
+                document.querySelector('video').src = '/session/' + 'feature#fixture';
             })();
         </script>""", "/player")
         movie = b64encode(self.movie).decode()
@@ -94,7 +100,20 @@ class FilteredPlayerTests(unittest.TestCase):
                 }}));
             });""".replace("MOVIE", movie)
         self.routes["/worker.js"] = script.encode(), "text/javascript"
-        status, log = self.run_cli()
+        generate(self.folder, "different", "256x144", hls=False)
+        other_movie = (self.folder / "different" / "clip.mp4").read_bytes()
+        self.routes["/session/feature"] = other_movie, "video/mp4"
+        self.assertNotEqual(sha256(other_movie).digest(), sha256(self.movie).digest())
+        download = download_video.download
+        def check_range_then_download(candidate, folder):
+            with download_video.relayed(candidate) as local:
+                with urlopen(Request(local, headers={"Range": "bytes=37-95"})) as partial:
+                    self.assertEqual(partial.status, 206)
+                    self.assertEqual(partial.headers["Content-Range"], f"bytes 37-95/{len(self.movie)}")
+                    self.assertEqual(partial.read(), self.movie[37:96])
+            return download(candidate, folder)
+        with patch.object(download_video, "download", side_effect=check_range_then_download):
+            status, log = self.run_cli()
         self.assertEqual(status, 0, log)
         self.assertIn("Automatically selected: Fixture feature", log)
         self.assertIn("browser session", log)
@@ -102,7 +121,88 @@ class FilteredPlayerTests(unittest.TestCase):
         self.assertEqual((folder / "video.mp4").read_bytes(), self.movie)
         self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
         self.assertTrue((folder / "rendered.dump").is_file())
-        self.assertEqual(sum(path.startswith("/session/") for path in self.paths()), 1)
+        self.assertNotIn("/session/feature", self.paths())
+
+    def test_stalled_worker_lookups_share_deadline_and_keep_browser_transport(self):
+        self.page("""<script>(async () => {
+            await navigator.serviceWorker.register('/worker.js');
+            await navigator.serviceWorker.ready;
+            if (!navigator.serviceWorker.controller) await new Promise(r => navigator.serviceWorker.oncontrollerchange=r);
+            await Promise.all(Array.from({length:5}, (_, i) => fetch('/worker-movie-' + i)));
+        })();</script>""")
+        self.routes["/worker.js"] = (b"""onactivate = e => e.waitUntil(clients.claim());
+            onfetch = e => { if (new URL(e.request.url).pathname.startsWith('/worker-movie-'))
+                e.respondWith(new Response('worker', {headers: {'Content-Type':'video/mp4'}})); };""", "text/javascript")
+        captured, release = [], Event()
+        capture = BrowserMP4.capture
+        async def slow(source):
+            captured.append(source.url)
+            while not release.is_set():
+                await asyncio.sleep(0.05)
+            return await capture(source)
+        timeout = 12
+        with (browser_downloads(), patch.object(BrowserMP4, "capture", slow),
+              patch.object(browser_discovery, "REQUEST_GRACE", timeout)):
+            started = monotonic()
+            candidates = self.scan(timeout=timeout)
+            self.assertLess(monotonic() - started, timeout + 2)
+            self.assertEqual(len(candidates), 5)
+            self.assertCountEqual(captured, [c.url for c in candidates])
+            self.assertTrue(all(c.browser_mp4 for c in candidates))
+            release.set()
+            with download_video.relayed(candidates[-1]) as local, urlopen(local) as response:
+                self.assertEqual(response.read(), b"worker")
+        self.assertFalse(any(t.name == "Video Fetch browser" for t in threads()))
+        self.assertFalse(any(p.startswith("/worker-movie-") for p in self.paths()))
+
+    def test_retry_releases_discarded_browser_before_next_discovery(self):
+        released = Event()
+        candidate = video_fetch.Candidate(self.origin + "/worker", "MP4", browser_mp4=Mock())
+        async def scan(retain):
+            try:
+                await retain([candidate])
+            finally:
+                released.set()
+            return [candidate]
+        def discover(url, path, **opts):
+            if "ad_filter" in opts:
+                opts["ad_filter"].interrupted_play = True
+                return discover_in_session(scan)
+            self.assertTrue(released.is_set())
+            self.assertFalse(any(t.name == "Video Fetch browser" for t in threads()))
+            return [video_fetch.Candidate(self.origin + "/retry", "MP4")]
+        with browser_downloads(), patch.object(browser_discovery, "discover_browser", side_effect=discover):
+            result = video_fetch.browser_candidates(self.origin, self.folder / "page.dump", self.ad_filter,
+                                                    lambda **opts: True)
+            self.assertEqual(result[0].url, self.origin + "/retry")
+
+    def test_ad_redirect_discards_session_only_after_its_last_candidate(self):
+        released = Event()
+        playback = video_fetch.Playback(page=self.origin + "/watch")
+        titles = [video_fetch.Candidate(self.origin + "/" + path, "MP4", path, playback=playback, browser_mp4=Mock(),
+                                        ad_filter=self.ad_filter) for path in ("first", "second")]
+        async def scan(retain):
+            try:
+                await retain(titles)
+            finally:
+                released.set()
+            return titles
+        def download(candidate, folder):
+            if candidate in titles:
+                self.assertFalse(released.is_set())
+                self.ad_filter.reject_root(candidate.url, candidate.playback)
+                raise download_video.DownloadError("Filtered redirect")
+            return "mp4", folder / "video.mp4"
+        def rediscover(*args):
+            self.assertTrue(released.is_set())
+            self.assertFalse(any(t.name == "Video Fetch browser" for t in threads()))
+            return [video_fetch.Candidate(self.origin + "/new", "MP4")]
+        self.page("<title>Worker feature</title>")
+        with (patch.object(video_fetch, "discover_page", side_effect=lambda *args: (discover_in_session(scan), self.folder)),
+              patch.object(video_fetch, "browser_candidates", side_effect=rediscover) as retry,
+              patch.object(download_video, "download", side_effect=download)):
+            self.assertEqual(video_fetch.run(self.origin + "/watch", choose=lambda items, **opts: items[0]), 0)
+            retry.assert_called_once()
 
     def test_native_redirect_chain_and_redirected_script_do_not_reach_ads_or_selection(self):
         self.page("""<body><a href="/feature.mp4">Feature</a><script src="/control"></script>

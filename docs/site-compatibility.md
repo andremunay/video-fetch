@@ -1,6 +1,8 @@
 # Video site compatibility
 
-All eleven linked public videos downloaded automatically on Windows on December 5, 2026. Each file contained video and audio and passed a full FFmpeg decode. These checks cover one signed-out page per site.
+The Windows compatibility run before the title-selection fix downloaded all eleven linked public videos automatically on December 5, 2026. Each file contained video and audio and passed a full FFmpeg decode. These checks cover one signed-out page per site.
+
+After the title-selection fix, the Bilibili page in the table offers two parts. Choose the first for the licensed Big Buck Bunny sample. A link to a specific part selects it automatically.
 
 ## Sites and results
 
