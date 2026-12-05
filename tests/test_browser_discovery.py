@@ -708,6 +708,7 @@ class BrowserPlayerTests(unittest.TestCase):
         )
 
     def test_play_keyboard_hint_and_video_titles_with_custom_label_fallback(self):
+        # Sample title credit: Big Buck Bunny © 2008 Blender Foundation, CC BY 3.0 (docs/product.md).
         self.page("""<button>Play (k)</button><button>Play video: Big Buck Bunny</button>
             <div title="Play (K)">Start</div><div aria-label="Play video: Short film">Start</div>
             <button>Play settings</button><script>
