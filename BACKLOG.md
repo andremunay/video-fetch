@@ -67,3 +67,27 @@ Associate the blocked module load with its unresolved Play action. Verify the us
 Step 5 follow-up review at `789fe61`, `browser_discovery.py:1562`. A Play button started its associated native video while an incidental `/ads/ping` request was blocked. The fixture received `/film.mp4` and the video's playing callback, yet the launcher required input to continue with Film.
 
 Account for successful playback of the associated video when evaluating the Play interruption. Verify Film downloads automatically after the playing event and that an actually stalled player still offers recovery.
+
+## VF-014 · P2 · Keep URL fragments for typed MP4 fetches
+
+Site compatibility review at `a727448`, `browser_discovery.py:1421`. A player fetches `/movie#feature` as `video/mp4` and plays it through a blob URL. Playwright's response request URL omits the fragment, so a service worker that uses it to select a clip can return a different video on replay.
+
+Preserve the original fetch or XHR URL for typed MP4 responses. Verify with two distinct playable clips at the same path and assert that the saved bytes match the clip selected by the fragment.
+
+## VF-015 · P2 · Replay required player request headers
+
+Site compatibility review at `a727448`, `browser_download.py:110`. A public player can supply a page-issued playback token when fetching the MP4. Browser replay sends only `Range`, so a service worker that checks the token rejects the transfer.
+
+Carry replayable headers from the selected request into the same-origin fetch and set the range for each read. Verify that a worker requiring `X-Media-Ticket` serves the selected file and that the ticket stays scoped to its origin.
+
+## VF-016 · P2 · Accept byte-confirmed MP4s with a generic content type on replay
+
+Site compatibility review at `a727448`, `browser_download.py:210`. Discovery recognizes the MP4 signature when the worker omits `Content-Type` or returns `text/plain`. The relay rejects those same responses during download.
+
+Use the MP4 signature to validate replay when the type is inconclusive. Verify exact output bytes for both header cases and rejection of a nonmedia response with the same headers.
+
+## VF-017 · P2 · Continue a download when a service worker caps byte ranges
+
+Site compatibility review at `a727448`, `browser_download.py:223`. A worker answers `bytes=0-` with `bytes 0-65535/131072` and can serve the rest on a second request. The relay rejects the first chunk as an unexpected range.
+
+Accept a valid contiguous prefix and resume at the next offset. Verify the complete file against its expected bytes with a 64 KiB cap, and reject a response that skips or repeats bytes.
