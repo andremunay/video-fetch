@@ -10,7 +10,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
-from download_video import downloader_line, run_downloader
+from download_video import DownloadError, downloader_line, run_downloader
 from progress_events import event_sink
 from video_fetch import run
 
@@ -52,6 +52,12 @@ class ProgressEventsTests(unittest.TestCase):
         self.assertEqual(run_downloader([sys.executable, "-c", command]), 0)
         self.assertIn("unreadable progress", self.events[0]["message"])
         self.assertEqual(self.events[-1]["message"], "last diagnostic")
+
+    def test_site_denial_preserves_upstream_message_and_reports_the_site(self):
+        command = "print('ERROR: [vimeo] HTTP Error 401: Unauthorized'); raise SystemExit(1)"
+        with self.assertRaisesRegex(DownloadError, "Vimeo denied signed-out access"):
+            run_downloader([sys.executable, "-c", command], site="Vimeo")
+        self.assertIn("HTTP Error 401", self.events[-1]["message"])
 
     def test_invalid_input_reports_its_stage(self):
         self.assertEqual(run("not a URL"), 1)

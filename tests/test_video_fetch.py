@@ -81,6 +81,127 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertEqual(sha256(first_dump.read_bytes()).digest(), expected_hash)
         self.assertEqual(sha256(second_dump.read_bytes()).digest(), expected_hash)
 
+    def test_player_config_groups_signed_quality_urls_and_excludes_preview(self):
+        page = """<script>const player = {
+            video_url: '/low.mp4/?sig=a%2Fb', video_alt_url2: '/high.mp4/?sig=c',
+            preview_url: '/preview.mp4', video_url_text: '480p'
+        };</script>"""
+        candidates = video_fetch.discover(page, self.origin)
+        urls = (self.origin + "/low.mp4/?sig=a%2Fb", self.origin + "/high.mp4/?sig=c")
+        self.assertEqual(tuple(c.url for c in candidates), urls)
+        self.assertEqual(candidates[0].players, (("", urls),))
+
+    def test_youtube_watch_fallback_preserves_html_and_passes_one_video_to_extractor(self):
+        watch = "https://www.youtube.com/watch?v=abcdefghijk"
+        body = b'<video src="blob:https://www.youtube.com/playback"></video>'
+        page = video_fetch.FetchedPage(watch + "&list=playlist123", Message(), body)
+        capture = StringIO()
+        with (
+            patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+            patch.object(video_fetch, "downloads_folder", return_value=self.downloads),
+            patch.object(video_fetch, "browser_candidates") as browser,
+            patch("download_video.shutil.which", side_effect=lambda name: name),
+            patch("download_video.run_downloader", return_value=1) as downloader,
+            contextlib.redirect_stdout(capture),
+        ):
+            self.assertEqual(video_fetch.run("https://youtu.be/abcdefghijk"), 1)
+        browser.assert_not_called()
+        args, = downloader.call_args.args
+        self.assertEqual(args[-2:], ["--", watch])
+        self.assertIn("--no-playlist", args)
+        self.assertEqual(args[args.index("-f") + 1], "bv*+ba/b")
+        self.assertEqual(self.read_dump_path(capture.getvalue()).read_bytes(), body)
+        self.assertIn("yt-dlp exited with status 1", capture.getvalue())
+
+    def test_watch_fallback_requires_a_youtube_watch_page_with_one_video_id(self):
+        for url in ("https://www.youtube.com.example/watch?v=abcdefghijk", "https://youtube.com/playlist?list=a",
+                    "https://youtube.com/watch?list=a", "https://youtube.com/watch?v=abc",
+                    "https://youtube.com/watch?v=abcdefghijk&v=12345678901"):
+            with self.subTest(url=url):
+                self.assertIsNone(video_fetch.youtube_watch_url(url))
+
+    def test_static_media_on_a_youtube_watch_page_takes_precedence(self):
+        watch = "https://www.youtube.com/watch?v=abcdefghijk"
+        page = video_fetch.FetchedPage(watch, Message(), PLAIN_HTML)
+        with patch.object(video_fetch, "fetch_with_deadline", return_value=page):
+            status, output = self.run_program(watch)
+        self.assertEqual(status, 0)
+        self.assertIn("[HLS]", output)
+        self.assertNotIn("[YouTube]", output)
+
+    def test_single_post_uses_site_extractor_before_incidental_media(self):
+        posts = {
+            "Facebook": "https://www.facebook.com/reel/123",
+            "Instagram": "https://www.instagram.com/p/Abc_12/",
+            "X": "https://x.com/i/status/123",
+            "TikTok": "https://www.tiktok.com/@example/video/123",
+            "LinkedIn": "https://www.linkedin.com/posts/example_my-post-activity-123-abcd",
+            "Bilibili": "https://www.bilibili.com/video/BV1gi4y1V7Xx/?p=2",
+            "Dailymotion": "https://www.dailymotion.com/video/x123",
+        }
+        for site, url in posts.items():
+            with self.subTest(site=site):
+                page = video_fetch.FetchedPage(url, Message(), PLAIN_HTML)
+                with patch.object(video_fetch, "fetch_with_deadline", return_value=page):
+                    status, output = self.run_program(url)
+                self.assertEqual(status, 0)
+                self.assertEqual(self.listed_sources(output), [f"[Site video] {site} video: {url}"])
+                self.assertEqual(self.read_dump_path(output).read_bytes(), PLAIN_HTML)
+
+    def test_profiles_feeds_and_lookalikes_stay_in_normal_discovery(self):
+        for url in ("https://vimeo.com/showcase/123", "https://www.reddit.com/r/aviation/",
+                    "https://www.facebook.com/watch/?v=1&v=2", "https://www.instagram.com/user/",
+                    "https://x.com.example/user/status/123", "https://www.tiktok.com/@example/live",
+                    "https://www.linkedin.com/feed/", "https://www.dailymotion.com/playlist/x123"):
+            with self.subTest(url=url):
+                self.assertIsNone(video_fetch.post_site(url))
+
+    def test_reddit_embed_uses_only_the_requested_posts_master_and_preserves_original(self):
+        url = "https://www.reddit.com/r/test/comments/abc/title/?share=1"
+        embed_url = "https://embed.reddit.com/r/test/comments/abc/title/"
+        original = video_fetch.FetchedPage(url, Message(), b"<title>Reddit</title>")
+        embed = video_fetch.FetchedPage(embed_url, Message(), b"""
+            <shreddit-player post-id="t3_def" src="https://v.redd.it/other/a.m3u8"></shreddit-player>
+            <shreddit-player post-id="t3_abc" src="https://other.test/a.m3u8"></shreddit-player>
+            <shreddit-player post-id="t3_abc" src="https://v.redd.it/media/master.m3u8?a=1&amp;b=2"></shreddit-player>
+        """)
+        with (patch.object(video_fetch, "downloads_folder", return_value=self.downloads),
+              patch.object(video_fetch, "fetch_with_deadline", return_value=embed) as fetch_embed):
+            candidates, folder = video_fetch.discover_page(url, original)
+        fetch_embed.assert_called_once_with(embed_url)
+        candidate, = candidates
+        self.assertEqual(candidate.url, "https://v.redd.it/media/master.m3u8?a=1&b=2")
+        self.assertEqual(candidate.playback.page, embed_url)
+        self.assertEqual((folder / "page.dump").read_bytes(), original.body)
+
+    def test_vimeo_passes_the_advertised_player_for_the_same_video_with_its_hash(self):
+        url = "https://vimeo.com/123"
+        body = b"""
+            <meta property="og:video:url" content="https://player.vimeo.com/video/321">
+            <meta property="og:video:url" content="https://player.vimeo.com/video/123?h=abc&amp;a=1">
+        """
+        page = video_fetch.FetchedPage(url, Message(), body)
+        with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+              patch("vimeo_player.discover_vimeo", return_value=None)):
+            status, output = self.run_program(url)
+        self.assertEqual(status, 0)
+        self.assertEqual(self.listed_sources(output), [
+            "[Site video] Vimeo video: https://player.vimeo.com/video/123?h=abc&a=1"])
+
+    def test_vimeo_config_uses_the_selected_videos_default_hls_master(self):
+        from vimeo_player import config_master
+
+        master = "https://cdn.example/playlist.m3u8?signature=a%2Fb"
+        hls = {"default_cdn": "preferred", "cdns": {
+            "other": {"url": "https://cdn.example/other.m3u8"},
+            "preferred": {"url": master, "avc_url": "https://cdn.example/avc.m3u8"}}}
+        config = {"video": {"id": 123}, "request": {"files": {"hls": hls}}}
+        self.assertEqual(config_master(config, "123"), master)
+        self.assertIsNone(config_master(config, "456"))
+        hls["cdns"]["preferred"]["url"] = "file:///untrusted"
+        self.assertIsNone(config_master(config, "123"))
+        self.assertIsNone(config_master({"video": {"id": 123}}, "123"))
+
     def test_deflate_page_without_base_uses_the_final_url(self):
         status, output = self.run_program(f"{self.origin}/pages/watch/plain.html")
         self.assertEqual(status, 0)

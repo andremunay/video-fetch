@@ -1,5 +1,6 @@
 """Ad filtering through Chromium, the selected media relay, and both prompts."""
 
+from base64 import b64encode
 from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
 from io import StringIO
@@ -67,6 +68,41 @@ class FilteredPlayerTests(unittest.TestCase):
         if "Install Playwright" in log or "Chromium is missing" in log:
             self.skipTest(log)
         return status, log
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("yt-dlp", "ffprobe", "ffmpeg")), "Needs download tools")
+    def test_embedded_worker_only_mp4_downloads_in_original_session(self):
+        self.page('<iframe src="/player"></iframe>')
+        self.page("""<title>Fixture feature</title><video muted></video><script>
+            (async () => {
+                await navigator.serviceWorker.register('/worker.js');
+                await navigator.serviceWorker.ready;
+                if (!navigator.serviceWorker.controller) await new Promise(resolve =>
+                    navigator.serviceWorker.addEventListener('controllerchange', resolve, {once:true}));
+                document.querySelector('video').src = '/session/' + crypto.randomUUID() + '#fixture';
+            })();
+        </script>""", "/player")
+        movie = b64encode(self.movie).decode()
+        script = """self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+            self.addEventListener('fetch', e => {
+                if (!new URL(e.request.url).pathname.startsWith('/session/')) return;
+                if (!e.request.url.endsWith('#fixture')) return;
+                const bytes = Uint8Array.from(atob('MOVIE'), c => c.charCodeAt(0));
+                const range = /bytes=(\\d+)-(\\d*)/.exec(e.request.headers.get('Range') || 'bytes=0-');
+                const first = Number(range[1]), last = Math.min(Number(range[2] || bytes.length-1), bytes.length-1);
+                e.respondWith(new Response(bytes.slice(first,last+1), {status:206, headers:{
+                    'Content-Type':'video/mp4', 'Content-Range':'bytes '+first+'-'+last+'/'+bytes.length
+                }}));
+            });""".replace("MOVIE", movie)
+        self.routes["/worker.js"] = script.encode(), "text/javascript"
+        status, log = self.run_cli()
+        self.assertEqual(status, 0, log)
+        self.assertIn("Automatically selected: Fixture feature", log)
+        self.assertIn("browser session", log)
+        folder, = (self.folder / "Video Fetch").iterdir()
+        self.assertEqual((folder / "video.mp4").read_bytes(), self.movie)
+        self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
+        self.assertTrue((folder / "rendered.dump").is_file())
+        self.assertEqual(sum(path.startswith("/session/") for path in self.paths()), 1)
 
     def test_native_redirect_chain_and_redirected_script_do_not_reach_ads_or_selection(self):
         self.page("""<body><a href="/feature.mp4">Feature</a><script src="/control"></script>
