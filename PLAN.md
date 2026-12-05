@@ -1,6 +1,6 @@
 # Video Fetch implementation plan
 
-Steps 1 through 5 are verified on Windows. Step 6 is planned. [Release behavior and sample sources](docs/product.md) apply throughout.
+Steps 1 through 5 are verified on Windows. Steps 6 through 12 are planned. For the public release, a visitor will go from the Software section of andremunay.com to a free Microsoft Store listing, install Video Fetch, paste a link and open the saved video. GitHub will host the source. Microsoft will sign and distribute the certified MSIX and deliver updates. [Release behavior and sample sources](docs/product.md) · [Microsoft Store distribution](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/choose-distribution-path)
 
 ## Step 1 - Save the HTML dump and discover static media
 
@@ -173,10 +173,60 @@ All 164 tests passed on Windows with Python 3.14.6 in 751.090 seconds. The nine 
 
 At `http://127.0.0.1:57462/watch`, the reviewed revision blocked the script inserted by Play and automatically downloaded Trailer. Running the same fixture after the fix at `http://127.0.0.1:64828/watch` offered recovery once. Retrying loaded `/preroll/bootstrap.js`, exposed Feature alongside Trailer, and downloaded the selected `/feature.mp4` through yt-dlp. FFmpeg verified the file. The server received no trailer request, and the run retained `page.dump`, `rendered.dump`, and `rendered-retry.dump`.
 
-## Step 6 - Verify the Windows first-run experience
+## Step 6 - Prepare the open-source release and reserve the Store identity
 
-**Depends on** Steps 4 and 5 and network access for the public sample. **Outcome** A new Windows user can set up the dependencies and complete a download from Explorer.
+**Depends on** Steps 1 through 5. **Outcome** A contributor can run the project from a clean checkout, and the package maintainer has a verified Store identity and a redistributable set of dependencies.
 
-**Scope** Document the actual setup, output location and dependency diagnostics. Exercise the full launcher workflow without developer tools or LLM services.
+**Scope** Have the owner choose a license for the project code. Add the license and a README with the app’s purpose, a screenshot, source setup, test command and support route. Review tracked files and history for material that should stay private before publication. Inventory the exact binaries, versions, origins, licenses, notices and corresponding source required for redistribution. Check the chosen Windows yt-dlp and FFmpeg builds specifically. Credit the public sample wherever it appears. [yt-dlp release licensing](https://github.com/yt-dlp/yt-dlp#licensing) · [FFmpeg licensing](https://ffmpeg.org/legal.html) · [Sample attribution](docs/product.md#public-sample)
 
-**Verify** Follow setup on a clean Windows account, double-click the launcher, paste the Mux HTML page and select the adaptive Big Buck Bunny title. Record the master, available formats, chosen formats, output dimensions, duration, audio and paths. Compare against the current master and play the finished file. Repeat with the Step 2 fixture and with a missing required dependency. Confirm actionable feedback and retained dumps where HTML was fetched.
+The publisher completes free Microsoft Store developer registration using the account type that matches the publishing identity, then reserves the app name in Partner Center. Record the assigned package name, publisher and product ID for packaging and website links. Keep account credentials and identity documents private. [Microsoft registration](https://learn.microsoft.com/en-us/windows/apps/publish/partner-center/open-a-developer-account) · [Name reservation and Store signing](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app)
+
+**Verify** Follow the README from a fresh checkout and record the revision, fixture input and observed result. Match every planned redistribution to its upstream release and obligations. Confirm the reserved identity in Partner Center before using it in the manifest.
+
+## Step 7 - Build a self-contained Windows MSIX
+
+**Depends on** Step 6. **Outcome** Opening Video Fetch from Start launches the existing progress window on a standard Windows account without a terminal, developer tools or separate runtime installs.
+
+**Scope** Add a versioned Windows build that produces the Store submission package from pinned inputs. Declare the tested architecture and minimum Windows version, the reserved identity, icons, desktop entry point and required capabilities. Package Python, Tcl/Tk, Python dependencies, Playwright and its matching Chromium shell, yt-dlp, FFmpeg/ffprobe and the supported JavaScript runtime used by the YouTube path. Exercise the existing installed Edge or Chrome path for Vimeo. Resolve bundled tools and the background worker from the installed package. Write downloads to the user’s Downloads/Video Fetch folder and scratch data to a writable location. Ship the notices from Step 6 and distribute tool updates through versioned MSIX releases.
+
+**Verify** Build from a clean checkout and record the command, revision, package identity, version, architecture, size and checksum. Install a development-signed build on a test Windows machine with no developer runtimes, media tools on PATH or Playwright cache. Launch from Start, download the direct MP4 and Play-triggered fixtures, then cancel a second transfer. Record output paths, audio/video results and worker shutdown. Run the source launcher regression suite as well.
+
+## Step 8 - Make the first download understandable and accessible
+
+**Depends on** Step 7. **Outcome** Someone can paste a link, choose a title if prompted, follow progress, play the result and find it again.
+
+**Scope** Give the URL field a plain-language label. Add **Open video** alongside **Open folder** after a successful download and show the actual save location. Keep the original HTML, rendered HTML and format information available under **Details**, including the original on discovery failure. Give common failures a next action. Provide a copyable support summary with the app version and failed stage, omitting full URLs, query tokens, cookies, local account paths and page contents.
+
+**Verify** From the installed app, complete the single-video, two-title and no-media fixtures using only the keyboard. Repeat the main flow with Windows Narrator and enlarged text. Record the announced field, choices, progress and final status, the file opened by each success action, and the available HTML on failure. Use a fixture URL with a recognizable dummy token and verify the copied summary omits it.
+
+## Step 9 - Verify the packaged first run on clean Windows
+
+**Depends on** Steps 7 and 8 and network access for the public sample. **Outcome** A first-time user can complete a real download and recover from a failure with the release candidate.
+
+**Scope** Test each Windows configuration claimed for release. Have someone unfamiliar with the app start from its installed Start menu entry, use the licensed example, play the file with sound, and find it again without coaching. Record where they hesitate and retest any resulting changes.
+
+**Verify** Paste the Mux HTML index, select **Big Buck Bunny - adaptive qualities**, and record the current master, available and selected formats, decoded dimensions, duration, audio and actual video and HTML paths. Compare the file with the current master and play it through **Open video**. Repeat with the short Step 2 player served from a test host so that the clean PC needs no fixture tooling. Check a no-media page, a deliberately missing dependency in a test build, and a repeated download. Record the user-facing recovery action, retained original HTML and preservation of the first run. Triage release-affecting [known issues](BACKLOG.md) against these results and the advertised scope.
+
+## Step 10 - Certify and publish the free Microsoft Store app
+
+**Depends on** Step 9. **Outcome** A new user can install the certified MSIX for free through its Microsoft Store listing.
+
+**Scope** Prepare the listing with the tested Windows requirements, screenshots of the actual app, scope of supported public on-demand links, sample attribution, support contact and a public privacy page explaining network requests, locally saved videos and HTML, and what a user can share for support. Complete the age rating, availability, free pricing and any capability declarations. Give certification reviewers the licensed sample URL, title to select, expected result and the reason for any restricted desktop capability. Validate the package, submit the tested version in Partner Center, and resolve certification findings before publication. Microsoft provides production signing for the approved MSIX. [Store submission and certification](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app) · [Store policies](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies)
+
+**Verify** Record the submission version, certification result and live Store product link. On a fresh standard account, install from that listing, launch the app and play the licensed sample. Record the installed package identity and publisher. Confirm the public install requires no manual certificate trust, shell commands or paid purchase.
+
+## Step 11 - Publish the source and launch on andremunay.com
+
+**Depends on** Steps 6 and 10. **Outcome** Visitors can discover, install and get help with Video Fetch from the Software section. Contributors can find the exact source for the Store release.
+
+**Scope** Publish the reviewed repository, tag the revision used for the certified build, and add release notes with the matching Store version, build instructions and third-party notices. Add a Video Fetch entry and project page to andremunay.com. Make **Get it from Microsoft Store** the primary action. Include a screenshot, a three-step guide, a licensed example, tested site examples and limits, the save location, privacy and help links, and a secondary source link. Link the README back to the public page.
+
+**Verify** Starting at the live home page in a signed-out browser, follow Software → Video Fetch → Microsoft Store. On a clean Windows account, install, paste the example, open the saved video and locate its folder. Record the public URLs, installed version and result. Check the website at mobile width and with keyboard navigation. Open the source tag, privacy page and help link anonymously.
+
+## Step 12 - Verify the first Store update and ongoing support
+
+**Depends on** Step 11. **Outcome** Existing users can receive a tested fix through the Store and keep their saved videos.
+
+**Scope** Document how to refresh pinned downloader or browser components, update their notices, rerun the short fixtures and licensed sample, increment the MSIX version under the same identity, tag the source and submit release notes. Give users plain-language instructions for checking for updates in Microsoft Store and reporting a problem with the support summary.
+
+**Verify** For the first maintenance release, start with the previous Store version installed and a completed run in Downloads. Apply the update through the Store, record both versions, reopen the earlier video and HTML, and complete a new download. Uninstall through Windows Settings and confirm the app is removed and the user’s saved files still open. Record the observed results against the release tag.
