@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 from browser_download import BrowserMP4, discover_in_session
 from hls_body import MAX_MANIFEST_BYTES
+import package_runtime
 from progress_events import report
 from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
 from video_fetch import (AD_FILENAME_STEMS, AD_MEDIA_EXTENSIONS, AD_PATH_COMPONENTS, Candidate, GENERIC_TYPES,
@@ -1271,6 +1272,44 @@ async def playwright_driver(api):
             await asyncio.wait([startup], timeout=0.5)
 
 
+async def launch_browser(chromium, api, deadline):
+    if package_runtime.ROOT:
+        timed_out = []
+        channels = (("msedge", "Microsoft Edge"), ("chrome", "Google Chrome"))
+        for index, (channel, name) in enumerate(channels):
+            # A cold start can take several seconds. Share the remaining discovery
+            # time, returning any unused Edge budget to Chrome.
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            budget_ms = remaining * 1000 / (len(channels) - index)
+            try:
+                browser = await chromium.launch(channel=channel, chromium_sandbox=True, timeout=budget_ms)
+            except api.TimeoutError:
+                timed_out.append(name)
+                continue
+            except api.Error:
+                continue
+            report("note", f"{name} opened")
+            return browser
+        if timed_out:
+            message = f"Timed out starting {' and '.join(timed_out)}. Retry after the browser finishes starting."
+        else:
+            message = "Install or repair Microsoft Edge or Google Chrome, then retry."
+        raise BrowserDiscoveryError(f"{message} Choose View HTML to open the saved original page.")
+
+    try:
+        browser = await chromium.launch()
+    except api.Error as error:
+        if "Executable doesn't exist" in str(error):
+            raise BrowserDiscoveryError(
+                f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell'
+            ) from None
+        raise
+    report("note", "Chromium opened")
+    return browser
+
+
 async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_filter=None, retain=None):
     media = ObservedMedia(ad_filter)
     driver = AsyncExitStack()
@@ -1489,16 +1528,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
     async def scan():
         nonlocal browser, page, context, rendered_html, stage
         playwright = await driver.enter_async_context(playwright_driver(playwright_api))
-        stage = "launching Chromium"
-        try:
-            browser = await playwright.chromium.launch()
-        except browser_error as error:
-            if "Executable doesn't exist" in str(error):
-                raise BrowserDiscoveryError(
-                    f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell'
-                ) from None
-            raise
-        report("note", "Chromium opened")
+        stage = "launching Microsoft Edge or Google Chrome" if package_runtime.ROOT else "launching Chromium"
+        browser = await launch_browser(playwright.chromium, playwright_api, deadline)
         stage = "setting up browser observation"
         context = await browser.new_context()
         await context.expose_binding("__videoFetchBody", player_body)

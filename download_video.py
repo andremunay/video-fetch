@@ -29,6 +29,7 @@ from browser_discovery import HLS_ATTRIBUTE, ObservedMedia, PlaylistVariables, i
 from http_transport import build_opener
 from hls_body import BLOCK, MAX_MANIFEST_BYTES, manifest_body
 from playback import Playback, header_referrer_policy, origin, referrer_for
+import package_runtime
 from process_output import output_lines
 from progress_events import report
 from site_pages import POST_EXTRACTORS, PostEntry, post_id, post_site
@@ -497,14 +498,14 @@ def post_extractor_options(site, url):
 
 
 def discover_post_entries(candidate, site):
-    executable = shutil.which("yt-dlp")
+    executable = package_runtime.tool("yt-dlp")
     if not executable:
         raise DownloadError("Install yt-dlp and make sure it is on PATH.")
     # Only request the fields needed by the chooser. The actual download
     # extracts fresh formats from this post, including expiring CDN URLs.
     with TemporaryDirectory(prefix="video-fetch-") as work:
         entries = Path(work) / "entries.jsonl"
-        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--quiet", "--no-colors",
+        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", *package_runtime.js_options(), "--quiet", "--no-colors",
                 "--encoding", "utf-8", "--socket-timeout", str(REQUEST_TIMEOUT), "--compat-options", "no-certifi",
                 "--simulate", "--no-check-formats", "--match-filter", ON_DEMAND, *post_extractor_options(site, candidate.url),
                 "--print-to-file", "video:%(.{id,title,playlist_index,playlist_webpage_url})j", str(entries),
@@ -587,7 +588,7 @@ def player_formats(candidate, stack, executable, ffprobe):
         option = replace(option, playback=option.playback or candidate.playback)
         url = stack.enter_context(relayed(option))
         if option.kind.startswith("HLS"):
-            probe = subprocess.run([executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--no-playlist",
+            probe = subprocess.run([executable, "--ignore-config", "--no-update", "--no-plugin-dirs", *package_runtime.js_options(), "--no-playlist",
                                     "--proxy", "", "--socket-timeout", str(REQUEST_TIMEOUT), "-J", "--", url],
                                    stdin=subprocess.DEVNULL, capture_output=True)
             if not probe.returncode:
@@ -607,11 +608,11 @@ def player_formats(candidate, stack, executable, ffprobe):
 
 
 def download(candidate, folder):
-    executable = shutil.which("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+    executable = package_runtime.tool("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
     if not executable:
         raise DownloadError("Install yt-dlp.exe and make it available on PATH, then open Video Fetch again.")
-    ffmpeg = shutil.which("ffmpeg")
-    ffprobe = shutil.which("ffprobe")
+    ffmpeg = package_runtime.tool("ffmpeg")
+    ffprobe = package_runtime.tool("ffprobe")
     if not ffmpeg or not ffprobe:
         raise DownloadError("Install FFmpeg and make ffmpeg and ffprobe available on PATH, then open Video Fetch again.")
 
@@ -626,7 +627,8 @@ def download(candidate, folder):
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
     with TemporaryDirectory(prefix="video-fetch-") as work, ExitStack() as stack:
         result_path = Path(work) / "result.jsonl"
-        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", "--abort-on-error",
+        js = package_runtime.js_options(require_node=candidate.kind == "YouTube")
+        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", *js, "--abort-on-error",
                 "--abort-on-unavailable-fragments", "--no-simulate", "--quiet", "--progress", "--newline",
                 "--progress-template", "download:transfer\t%(info.{format_id,vcodec,acodec})j\t"
                 "%(progress.{downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,status})j",
@@ -680,7 +682,9 @@ def download(candidate, folder):
             status = run_downloader(args)
         if status:
             message = f"yt-dlp exited with status {status}."
-            if candidate.kind == "YouTube":
+            if candidate.kind == "YouTube" and package_runtime.ROOT:
+                message += " Check the extractor message above and check the Microsoft Store for Video Fetch updates."
+            elif candidate.kind == "YouTube":
                 message += " Check the yt-dlp message above and make sure yt-dlp and Deno are up to date."
             elif candidate.kind == "Site video":
                 message += f" See the {post_site(candidate.url)} extractor message above. Original HTML: {folder / 'page.dump'}"

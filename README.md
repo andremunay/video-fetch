@@ -26,6 +26,10 @@ Video Fetch saves a playable video and the original page HTML from a public, on-
 
 4. In File Explorer, double-click **Video Fetch.cmd**, paste the link and choose **Download**. After **Verified · Download complete**, choose **Open folder**. Each run gets its own folder under your Windows **Downloads → Video Fetch**. Open the finished video in your media player. For page input, `page.dump` contains the original HTML, including when discovery fails. Browser discovery can also produce `rendered.dump`.
 
+## Build the Windows package
+
+See the [x64 MSIX build and local installation instructions](docs/windows-build.md) for the Store package, development signing and runtime requirements.
+
 ## Verify a checkout
 
 Run `py -3 tests/step5_fixture.py` from the project directory. Paste the printed local URL ending in `/watch` into the launcher. The window should automatically select **Main feature** and verify the download. In its output folder, compare `Get-FileHash page.dump -Algorithm SHA256` with the hash printed by the fixture. Run `ffprobe -v error -show_entries stream=codec_name,width,height -of compact video.mp4` to see 384×216 H.264 video and AAC audio. Stop the fixture with Ctrl+C.

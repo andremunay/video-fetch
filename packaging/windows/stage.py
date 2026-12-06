@@ -1,0 +1,90 @@
+"""Build the MSIX payload from verified inputs with the extracted PSF interpreter."""
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+from zipfile import ZipFile
+
+
+PACKAGING = Path(__file__).resolve().parent
+REPO = PACKAGING.parent.parent
+MEDIA = {
+    "ffmpeg.exe": "b040072ce9cf17735fa348661e2ca8ec7b21cc536e74c581976faf13839b21cd",
+    "ffprobe.exe": "8ffec3fd1e67ce3d98e0b70e882a2f7f549293b87fa932ed83c2ca2564ff782f",
+}
+NODE_SHA256 = "f5109dc868ec38703ad8f305e0aceece717cb60d4889873f434017af4e96cccb"
+NOTICES_SHA256 = "94729b090ada08bd0b02b625c1057d25a06ec475c4f164a95887e81e64aa133f"
+APP_FILES = (
+    "browser_discovery.py", "browser_download.py", "browser_observer.js", "download_video.py",
+    "hls_body.py", "http_transport.py", "package_runtime.py", "playback.py", "process_output.py",
+    "progress_events.py", "progress_window.py", "site_pages.py", "video_fetch.py", "vimeo_player.py",
+    "windows_job.py",
+)
+
+
+def verify(path, expected):
+    with path.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected:
+        raise ValueError(f"{path.name}: expected SHA-256 {expected}, got {actual}")
+
+
+def stage_runtime(image, runtime, inputs):
+    runtime.mkdir()
+    for name in ("python.exe", "pythonw.exe", "python3.dll", "python314.dll",
+                 "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"):
+        shutil.copyfile(image / name, runtime / name)
+
+    def skip(directory, names):
+        omitted = {"__pycache__"}
+        if Path(directory) == image / "Lib":
+            omitted.update({"ensurepip", "site-packages", "idlelib", "venv", "turtledemo", "test"})
+        return omitted
+
+    shutil.copytree(image / "Lib", runtime / "Lib", ignore=skip)
+    (runtime / "DLLs").mkdir()
+    for path in (image / "DLLs").iterdir():
+        if path.suffix in (".dll", ".pyd") and not path.name.startswith(("_test", "_ctypes_test")):
+            shutil.copyfile(path, runtime / "DLLs" / path.name)
+    for name in ("tcl8", "tcl8.6", "tk8.6", "dde1.4", "reg1.3"):
+        shutil.copytree(image / "tcl" / name, runtime / "tcl" / name, ignore=shutil.ignore_patterns("demos"))
+
+    packages = runtime / "Lib" / "site-packages"
+    for name, path in inputs.items():
+        if name.endswith(".whl"):
+            with ZipFile(path) as wheel:
+                for member in wheel.namelist():
+                    if not (member.split("/", 1)[0].endswith(".data") or member.startswith("greenlet/tests/")):
+                        wheel.extract(member, packages)
+    verify(packages / "playwright" / "driver" / "node.exe", NODE_SHA256)
+    (runtime / "python314._pth").write_text("..\\app\nLib\nDLLs\nLib\\site-packages\n", encoding="ascii")
+
+
+def stage(layout, cache, media):
+    pins = json.loads((PACKAGING / "inputs.json").read_text())
+    inputs = {item["name"]: cache / item["sha256"] / item["name"] for item in pins}
+    stage_runtime(Path(sys.executable).parent, layout / "runtime", inputs)
+    (layout / "bin").mkdir()
+    for name, digest in MEDIA.items():
+        destination = layout / "bin" / name
+        shutil.copyfile(media / name, destination)
+        verify(destination, digest)
+    shutil.copyfile(inputs["yt-dlp.exe"], layout / "bin" / "yt-dlp.exe")
+    (layout / "app").mkdir()
+    for name in APP_FILES:
+        shutil.copyfile(REPO / name, layout / "app" / name)
+    shutil.copyfile(PACKAGING / "AppxManifest.xml", layout / "AppxManifest.xml")
+    shutil.copytree(PACKAGING / "Assets", layout / "Assets")
+
+    archive = REPO / "docs" / "windows-notices.zip"
+    verify(archive, NOTICES_SHA256)
+    with ZipFile(archive) as notices:
+        notices.extractall(layout / "Notices")
+    shutil.copyfile(REPO / "LICENSE", layout / "Notices" / "Video-Fetch-LICENSE.txt")
+    shutil.copyfile(REPO / "docs" / "windows-dependencies.md", layout / "Notices" / "windows-dependencies.md")
+
+
+if __name__ == "__main__":
+    stage(*map(Path, sys.argv[1:]))

@@ -1,0 +1,112 @@
+"""Stage or verify the versioned corresponding-source ZIPs from their release pins."""
+
+import argparse
+import csv
+import hashlib
+import subprocess
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+
+REPO = Path(__file__).resolve().parents[1]
+PACKAGING = REPO / "packaging/windows"
+HANDOFF = ("docs/windows-dependencies.md", "docs/windows-notices.zip",
+           "docs/ffmpeg-configuration.txt", "scripts/build-store-ffmpeg.sh")
+
+
+def check(stream, expected, name):
+    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected:
+        raise ValueError(f"{name}: expected SHA-256 {expected}, got {actual}")
+
+
+def acquire(cache, row):
+    path = cache / row["filename"]
+    if path.is_file():
+        with path.open("rb") as source:
+            check(source, row["sha256"], path)
+        return path
+    cache.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=cache, delete=False) as partial:
+        temporary = Path(partial.name)
+    try:
+        subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--output",
+                        str(temporary), row["source"]], check=True)
+        with temporary.open("rb") as source:
+            check(source, row["sha256"], path)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
+
+def verify(path, manifest, rows, observed):
+    with ZipFile(path) as archive:
+        expected = ["SOURCE-INPUTS.tsv", *(r["filename"] for r in rows), *HANDOFF,
+                    *("observed/" + name for name in observed)]
+        if sorted(archive.namelist()) != sorted(expected):
+            raise ValueError(f"Unexpected or missing archive members in {path}")
+        if archive.read("SOURCE-INPUTS.tsv").decode().splitlines() != manifest.splitlines():
+            raise ValueError(f"Source manifest differs from the release pins in {path}")
+        for row in rows:
+            with archive.open(row["filename"]) as source:
+                check(source, row["sha256"], row["filename"])
+        for name in HANDOFF:
+            actual = archive.read(name)
+            reference = (REPO / name).read_bytes()
+            # Git may check out the inventory and configuration with CRLF on Windows.
+            if name.endswith((".md", ".txt")):
+                actual = actual.replace(b"\r\n", b"\n")
+                reference = reference.replace(b"\r\n", b"\n")
+            if actual != reference:
+                raise ValueError(f"{name} differs from the release checkout")
+        # Generated headers, dependencies and maps can vary. Reading checks each ZIP CRC.
+        for name in observed:
+            archive.read("observed/" + name)
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path, help="directory for the two source archives")
+    parser.add_argument("--cache", type=Path, help="input cache containing media-tools/ and yt-dlp/")
+    parser.add_argument("--ffmpeg-build", type=Path, help="configured ffmpeg-9.1 directory from the pinned build")
+    parser.add_argument("--verify-only", action="store_true", help="check existing ZIPs against the release pins")
+    args = parser.parse_args()
+    if not args.verify_only and (args.ffmpeg_build is None or args.cache is None):
+        parser.error("staging requires --cache and --ffmpeg-build")
+    identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
+    release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
+    pins = PACKAGING / "sources" / release
+    for group in ("media-tools", "yt-dlp"):
+        manifest = (pins / f"{group}.tsv").read_text(encoding="utf-8")
+        rows = list(csv.DictReader(manifest.splitlines(), delimiter="\t"))
+        observed = (pins / "media-build-files.txt").read_text().splitlines() if group == "media-tools" else []
+        path = args.output / f"Video-Fetch-{release}-{group}-sources.zip"
+        if args.verify_only:
+            digest = verify(path, manifest, rows, observed)
+        else:
+            args.output.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=args.output, suffix=".part", delete=False) as partial:
+                temporary = Path(partial.name)
+            try:
+                with ZipFile(temporary, "w") as archive:
+                    archive.writestr("SOURCE-INPUTS.tsv", manifest)
+                    for row in rows:
+                        archive.write(acquire(args.cache / group, row), row["filename"])
+                    for name in HANDOFF:
+                        archive.write(REPO / name, name)
+                    for name in observed:
+                        archive.write(args.ffmpeg_build / name, "observed/" + name)
+                digest = verify(temporary, manifest, rows, observed)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        print(f"{path.name}: {len(rows)} pinned inputs verified, {len(observed)} build records, SHA-256 {digest}")
+
+
+if __name__ == "__main__":
+    main()
