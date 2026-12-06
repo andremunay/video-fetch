@@ -1908,13 +1908,16 @@ class BrowserPlayerTests(unittest.TestCase):
     def test_pre_navigation_deadlines_report_stage_and_original_dump_at_entry_point(self):
         from playwright.async_api import Browser, BrowserType, Page
         self.page("<p>Waiting for the player</p>")
-        for target, method, stage in ((BrowserType, "launch", "launching Chromium"),
-                                      (Browser, "new_context", "setting up browser observation"),
-                                      (Page, "goto", "navigating to the video page")):
+        cases = ((None, BrowserType, "launch", "launching Chromium"),
+                 (Path("package"), BrowserType, "launch", "launching Microsoft Edge or Google Chrome"),
+                 (None, Browser, "new_context", "setting up browser observation"),
+                 (None, Page, "goto", "navigating to the video page"))
+        for root, target, method, stage in cases:
             with self.subTest(stage=stage):
                 output = StringIO()
                 with patch("builtins.input", return_value=self.origin + "/case"), contextlib.redirect_stdout(output), \
                      patch.object(video_fetch, "downloads_folder", return_value=self.rendered.parent), \
+                     patch.object(browser_discovery.package_runtime, "ROOT", root), \
                      patch.object(target, method, AsyncMock(side_effect=asyncio.TimeoutError)):
                     self.assertEqual(video_fetch.main(), 1)
                 self.assertIn(stage, output.getvalue())

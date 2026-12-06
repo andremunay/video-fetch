@@ -20,26 +20,11 @@ $cache = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.Get
 $output = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).FullName
 if (@(Get-ChildItem -LiteralPath $output -Force).Count) { throw "Choose an empty output directory: $output" }
 
-function Assert-Digest($Path, $Expected) {
-    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    if ($actual -ne $Expected) { throw "SHA-256 mismatch for $Path (expected $Expected, got $actual)" }
-}
-
+. (Join-Path $packaging 'build-tools.ps1')
 $inputs = Get-Content -LiteralPath (Join-Path $packaging 'inputs.json') -Raw | ConvertFrom-Json
+$paths = @{}
 foreach ($inputFile in $inputs) {
-    $path = Join-Path $cache $inputFile.name
-    if (-not (Test-Path -LiteralPath $path)) {
-        $part = "$path.$([guid]::NewGuid()).part"
-        try {
-            & curl.exe --fail --silent --show-error --location --retry 2 --output $part $inputFile.url
-            if ($LASTEXITCODE -ne 0) { throw "Download failed: $($inputFile.url)" }
-            Assert-Digest $part $inputFile.sha256
-            Move-Item -LiteralPath $part -Destination $path
-        } finally {
-            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part }
-        }
-    }
-    Assert-Digest $path $inputFile.sha256
+    $paths[$inputFile.name] = Get-PinnedInput $cache $inputFile
 }
 
 # /a extracts an administrative image. It neither installs nor registers Python.
@@ -49,7 +34,7 @@ $imagePath = Join-Path $tempRoot $imageName
 $imageDir = (New-Item -ItemType Directory -Path $imagePath).FullName
 try {
     foreach ($msi in $inputs | Where-Object { $_.name.EndsWith('.msi') }) {
-        $argsForMsi = @('/a', ('"' + (Join-Path $cache $msi.name) + '"'), '/qn', ('TARGETDIR="' + $imageDir + '"'))
+        $argsForMsi = @('/a', ('"' + $paths[$msi.name] + '"'), '/qn', ('TARGETDIR="' + $imageDir + '"'))
         $result = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $argsForMsi -WindowStyle Hidden -Wait -PassThru
         if ($result.ExitCode -ne 0) { throw "Extracting $($msi.name) failed with MSI exit code $($result.ExitCode)" }
     }
@@ -77,18 +62,6 @@ Show-Package $package
 
 if ($DevelopmentSign) {
     $development = Join-Path $output "$name-dev.msix"
-    Copy-Item -LiteralPath $package -Destination $development
-    # Sign a copy. Export only the public certificate. Trust belongs to the test machine.
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $identity.Publisher -KeyUsage DigitalSignature `
-        -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable `
-        -NotAfter (Get-Date).AddMonths(2) -CertStoreLocation 'Cert:\CurrentUser\My' `
-        -TextExtension @('2.5.29.19={text}CA=false')
-    try {
-        & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint $development
-        if ($LASTEXITCODE -ne 0) { throw 'Development signing failed.' }
-        Export-Certificate -Cert $cert -FilePath (Join-Path $output "$name-dev.cer") | Out-Null
-    } finally {
-        Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey
-    }
+    Write-DevelopmentPackage $package $development (Join-Path $output "$name-dev.cer") $identity.Publisher $signtool
     Show-Package $development
 }

@@ -22,10 +22,13 @@ def bundled_node():
     return ROOT / "runtime" / "Lib" / "site-packages" / "playwright" / "driver" / "node.exe"
 
 
-def js_options():
+def js_options(*, require_node=False):
     if ROOT is None:
         return []
-    return ["--no-js-runtimes", "--js-runtimes", f"node:{bundled_node()}"]
+    node = bundled_node()
+    if require_node and not node.is_file():
+        raise FileNotFoundError("The packaged node.exe is missing. Repair or reinstall Video Fetch.")
+    return ["--no-js-runtimes", "--js-runtimes", f"node:{node}"]
 
 
 def configure_environment():

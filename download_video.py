@@ -627,7 +627,8 @@ def download(candidate, folder):
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
     with TemporaryDirectory(prefix="video-fetch-") as work, ExitStack() as stack:
         result_path = Path(work) / "result.jsonl"
-        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", *package_runtime.js_options(), "--abort-on-error",
+        js = package_runtime.js_options(require_node=candidate.kind == "YouTube")
+        args = [executable, "--ignore-config", "--no-update", "--no-plugin-dirs", *js, "--abort-on-error",
                 "--abort-on-unavailable-fragments", "--no-simulate", "--quiet", "--progress", "--newline",
                 "--progress-template", "download:transfer\t%(info.{format_id,vcodec,acodec})j\t"
                 "%(progress.{downloaded_bytes,total_bytes,total_bytes_estimate,speed,eta,status})j",

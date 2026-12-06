@@ -11,7 +11,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msix
     -MediaDirectory C:\build\ffmpeg-9.1\bin -OutputDirectory C:\build\video-fetch-1.0.0.0 -DevelopmentSign
 ```
 
-The script verifies each downloaded file by SHA-256 before use. It extracts the four PSF Windows Installer packages as an administrative image and runs its Python to stage the runtime. The four MSIs match the core, executable, standard library and Tcl/Tk payloads inside the [inventoried PSF installer](windows-dependencies.md). Each wheel, the included Node executable, yt-dlp, both media tools and the Step 6 notices have pinned hashes. Supply `-InputCache <directory>` to reuse verified input files. An empty cache needs network access to the pinned URLs.
+The script verifies each downloaded file by SHA-256 before use. It extracts the four PSF Windows Installer packages as an administrative image and runs its Python to stage the runtime. The four MSIs match the core, executable, standard library and Tcl/Tk payloads inside the [inventoried PSF installer](windows-dependencies.md). Each wheel, the included Node executable, yt-dlp, both media tools and the Step 6 notices have pinned hashes. Supply `-InputCache <directory>` to reuse verified input files. The cache stores each filename under its expected SHA-256 so different releases can share the directory. A matching file in an older flat cache can seed the new location offline. An empty cache needs network access to the pinned URLs.
 
 The build retains the unpacked `layout` and an unsigned `Andremunay.VideoFetch_1.0.0.0_x64.msix` for Store submission. The manifest sets the reserved identity and requests `runFullTrust` for the existing desktop window, child processes and reads/writes in the user's Downloads folder. The package version in `packaging/windows/AppxManifest.xml` names the outputs. Update the version, verified inputs, notices and matching sources together when shipping a new tool version.
 
@@ -21,4 +21,17 @@ The build retains the unpacked `layout` and an unsigned `Andremunay.VideoFetch_1
 
 To diagnose the unpacked payload, run `layout\runtime\pythonw.exe -B -m progress_window` from PowerShell. This exercises the packaged runtime paths. Start activation, package identity, deployability and file-system access under an installed identity need an installed test. Use the fixture inputs and browser scenarios in [Step 7](../PLAN.md#step-7---build-a-self-contained-windows-msix). Record the checkout revision and the SHA-256 of each tested package. Development signing uses a fresh certificate per build.
 
-Before distributing binaries, stage and verify the matching versioned source archives and the recipient's source directions listed in the [Windows dependency inventory](windows-dependencies.md#handoff-to-the-package-maintainer).
+## Stage the corresponding-source archives
+
+Use Python 3.11 or later and curl on Windows or Linux. Keep the configured `ffmpeg-9.1` directory produced by `scripts/build-store-ffmpeg.sh`, including its configuration log, headers, linker maps and compiler dependency files. If the build directory was lost, rerun the [pinned media build](windows-dependencies.md#reproduce-the-windows-binaries) to regenerate it. From the checkout for the package version, run the following command. Substitute the media build directory, a source input cache for this version, and the release output directory.
+
+```powershell
+py -3 scripts/stage-windows-sources.py --ffmpeg-build C:\build\media\ffmpeg-9.1 --cache C:\build\source-inputs-1.0.0.0 --output C:\build\release\sources
+py -3 scripts/stage-windows-sources.py --output C:\build\release\sources --verify-only
+```
+
+The stager reads the version and architecture from the package manifest. The [release pins](../packaging/windows/sources/1.0.0.0-x64) list the upstream URLs, filenames and SHA-256 values for all 13 media inputs and 41 yt-dlp inputs, plus the 843 expected files from the configured media build. The first command fetches missing inputs, checks every digest and writes `Video-Fetch-1.0.0.0-x64-{media-tools,yt-dlp}-sources.zip`. Each ZIP includes its manifest, the redistribution inventory, notices, media configuration and build script. A populated cache with `media-tools` and `yt-dlp` subdirectories supports offline staging.
+
+The second command verifies both ZIPs against the checkout's manifests, compares the four handoff files to the checkout, checks the complete member lists and ZIP integrity, and prints the SHA-256 of each finished archive. Record those hashes alongside the matching MSIX. ZIP timestamps, member order and regenerated compiler records can change the whole-file hashes. The original release artifacts and their hashes are recorded in [Step 7](../PLAN.md#step-7---build-a-self-contained-windows-msix).
+
+Before distributing binaries, verify recipient access to the matching source and the directions described in the [Windows dependency inventory](windows-dependencies.md#handoff-to-the-package-maintainer).

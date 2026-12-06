@@ -31,7 +31,7 @@ def verify(path, expected):
         raise ValueError(f"{path.name}: expected SHA-256 {expected}, got {actual}")
 
 
-def stage_runtime(image, runtime, cache):
+def stage_runtime(image, runtime, inputs):
     runtime.mkdir()
     for name in ("python.exe", "pythonw.exe", "python3.dll", "python314.dll",
                  "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"):
@@ -52,9 +52,9 @@ def stage_runtime(image, runtime, cache):
         shutil.copytree(image / "tcl" / name, runtime / "tcl" / name, ignore=shutil.ignore_patterns("demos"))
 
     packages = runtime / "Lib" / "site-packages"
-    for item in json.loads((PACKAGING / "inputs.json").read_text()):
-        if item["name"].endswith(".whl"):
-            with ZipFile(cache / item["name"]) as wheel:
+    for name, path in inputs.items():
+        if name.endswith(".whl"):
+            with ZipFile(path) as wheel:
                 for member in wheel.namelist():
                     if not (member.split("/", 1)[0].endswith(".data") or member.startswith("greenlet/tests/")):
                         wheel.extract(member, packages)
@@ -63,13 +63,15 @@ def stage_runtime(image, runtime, cache):
 
 
 def stage(layout, cache, media):
-    stage_runtime(Path(sys.executable).parent, layout / "runtime", cache)
+    pins = json.loads((PACKAGING / "inputs.json").read_text())
+    inputs = {item["name"]: cache / item["sha256"] / item["name"] for item in pins}
+    stage_runtime(Path(sys.executable).parent, layout / "runtime", inputs)
     (layout / "bin").mkdir()
     for name, digest in MEDIA.items():
         destination = layout / "bin" / name
         shutil.copyfile(media / name, destination)
         verify(destination, digest)
-    shutil.copyfile(cache / "yt-dlp.exe", layout / "bin" / "yt-dlp.exe")
+    shutil.copyfile(inputs["yt-dlp.exe"], layout / "bin" / "yt-dlp.exe")
     (layout / "app").mkdir()
     for name in APP_FILES:
         shutil.copyfile(REPO / name, layout / "app" / name)

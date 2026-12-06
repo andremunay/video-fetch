@@ -262,6 +262,10 @@ Additional checks used `Invoke-CommandInDesktopPackage` to drive the installed w
 
 The clean candidate passed all 211 tests with `py -3 -m unittest discover -s tests -v` in 943.381 s. An earlier run of the original 207 tests timed out once in `test_removed_control_cannot_claim_late_automatic_master`; that test passed alone and in the full clean-candidate run. After removal of the temporary signing-certificate trust, the installed Start entry reopened the Video Fetch window.
 
+**Step 7 review verification.** On Windows 11 x64 build 26200, the revised packaged worker downloaded and decoded the Play fixture (`http://127.0.0.1:58052/watch`, format `450`) and the signed-out Vimeo sample in both Edge and Chrome. Process tracing observed renderers for each run and no `--no-sandbox` argument. Both fixture downloads also passed under the registered package identity using the revised build layout. Removing Node from a disposable layout produced the repair instruction for the YouTube sample, and `http://127.0.0.1:62734/direct.mp4` still downloaded and decoded. These were development-host checks.
+
+The revised Windows build produced both MSIX files. Forced signing and certificate-export failures left no development package or public certificate. Source archive staging from a fresh output directory reproduced the contents of all 861 media archive members and all 46 yt-dlp members. The [build instructions](docs/windows-build.md) include the staging and verification commands.
+
 ## Step 8 - Make the first download understandable and accessible
 
 **Depends on** Step 7. **Outcome** Someone can paste a link, choose a title if prompted, follow progress, play the result and find it again.

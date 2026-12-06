@@ -5,6 +5,7 @@ from contextlib import suppress
 from urllib.parse import urlsplit
 
 from browser_discovery import DISCOVERY_TIMEOUT, playwright_driver, save_rendered
+import package_runtime
 from playback import Playback
 from progress_events import report
 from video_fetch import Candidate, display_label, http_url
@@ -39,9 +40,10 @@ def discover_vimeo(url, video_id, rendered_path):
 
     async def capture():
         async with playwright_driver(api) as driver:
+            options = {"chromium_sandbox": True} if package_runtime.ROOT else {}
             for channel in ("chrome", "msedge"):
                 try:
-                    browser = await driver.chromium.launch(channel=channel, headless=False)
+                    browser = await driver.chromium.launch(channel=channel, headless=False, **options)
                     name = "Google Chrome" if channel == "chrome" else "Microsoft Edge"
                     report("note", f"{name} opened the signed-out Vimeo player window.")
                     break
