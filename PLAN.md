@@ -276,7 +276,7 @@ The revised Windows build produced both MSIX files. Forced signing and certifica
 
 **Implementation status, December 6, 2026**
 
-Implemented at `cb1c5347441e18c65ed78a9ff1a9788ecca8c62a` on Windows 11 x64 build 26200 with Python 3.14.6. The Tk window exposed only 17 unnamed panes to UI Automation, so the progress window now uses standard Win32 controls through ctypes. The worker protocol, job containment and cancellation are unchanged. The checks below ran from source and from the unpacked build layout on the development host. The installed-package checks in **Still pending** have not run.
+Implemented at `cb1c5347441e18c65ed78a9ff1a9788ecca8c62a` on Windows 11 x64 build 26200 with Python 3.14.6. The Tk window exposed only 17 unnamed panes to UI Automation, so the progress window now uses standard Win32 controls through ctypes. The worker protocol, job containment and cancellation are unchanged. The checks below ran from source and from the unpacked build layout on the development host. The installed checks follow.
 
 - **Field and controls.** A native UI Automation dump of the source window (`pyw -3 progress_window.py`, read with `tests/uia_probe.py`) listed the URL field as Edit **Paste the link to a video page or video file**, access key Alt+P, keyboard focusable. It listed named buttons **Download**, **Open video**, **Open folder**, **Copy support summary**, **Show details** and **Cancel**. The ProgressBar was named **Download progress**, and the status Text had LiveSetting 1 (polite). After a title list arrived, the dump showed a focusable ComboBox named **Choose a title** and a **Download title** button.
 - **Announcements.** Dynamic Annotation sets the polite live setting on the status and transfer lines. Each change raises `EVENT_OBJECT_LIVEREGIONCHANGED`. A WinEvent hook recorded two status announcements and four transfer announcements for 101 progress updates. The transfer announcements came at 25, 50, 75 and 100 percent.
@@ -316,10 +316,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msix
 
 - **Regression suite.** `py -3 -m unittest discover -s tests -v` ran 228 tests in 1033.661 s. 227 passed. `test_worker_compressed_text_masters_preserve_bom_and_transcoded_member_uri` returned a child playlist once, the intermittent result recorded in Step 4. It passed three targeted reruns. The new tests cover next-action text for every error code, the token-free support summary and clipboard copy, Open video and Open folder only after verified success, Details keeping `page.dump` after a failure, keyboard Enter, arrow, Tab and retry handling, and the UI Automation names, live setting and throttled announcements.
 
+**Installed verification, December 6, 2026**
+
+An administrator trusted the development certificate above. The Step 7 package was removed, and the development-signed MSIX built from `cb1c534` installed as `Andremunay.VideoFetch_1.0.0.0_x64__q59hts92e5znp` with status **Ok**. Its `progress_window.py` and `win32_ui.py` matched the commit. Each run used the window opened from the installed Start entry. Keyboard input went through the desktop's keyboard input stream. Links were pasted into the field, and every action used access keys, arrows and Enter.
+
+| Input and keys | Observed result | Opened by the action |
+| --- | --- | --- |
+| Alt+P, pasted `http://127.0.0.1:58254/direct.mp4`, Enter | **Verified · Download complete**. Focus moved to **Open video**. | Enter on **Open video** started VLC with `2026-12-06_15-16-27_r827ln6v\video.mp4`. Alt+F opened that run folder in File Explorer. |
+| Alt+P, pasted `http://127.0.0.1:58254/choice`, Enter, Down, Enter | Focus moved to **Choose a title** at **Unused short**. Down selected **Selected feature [HLS master]**, and only `/catalog/` media was requested. **Verified · Download complete**. | **Open video** started VLC with `2026-12-06_15-17-06_c2t_li2m\video.mp4`, 128×72 H.264/AAC, 2.187683 s. |
+| Alt+P, pasted `http://127.0.0.1:58251/no-video?token=VF-DUMMY-TOKEN-8c41`, Enter, Enter, Alt+Y | **Failed · Browser discovery. This page has no downloadable video. Choose View HTML to see what was saved.** Details opened with focus on **View HTML**. | Enter on **View HTML** opened the 63-byte original `page.dump` (`No video here.`) in Notepad. `rendered.dump` was also retained, in `2026-12-06_15-17-57_yyhgaepg`. |
+
+The installed app's copied summary (repeat run `2026-12-06_15-19-39_rbvp_ith`) omitted the token, path, query, port and profile:
+
+```text
+Video Fetch support summary
+App version: 1.0.0.0
+Windows: 10.0.26200
+Outcome: Failed
+Failed stage: Browser discovery
+Error code: no-media
+Input type: page
+Site host: 127.0.0.1
+```
+
+`tests/uia_probe.py --pid` against the installed window listed the named Edit (Alt+P), named buttons with access keys, **Download progress**, and the failure status and **Support summary copied** lines with LiveSetting 1.
+
+With Windows Narrator running and **Text size** at 150%, the installed window reflowed the wrapped status and put **Notices** and **Cancel** on a second button row without clipping. The keyboard run of `http://127.0.0.1:58254/direct.mp4` reached **Verified · Download complete**, and Narrator's focus moved to **Open video**. Enter on it started VLC with `2026-12-06_15-25-23_yrl45sbz\video.mp4`. The listener confirmed that Narrator clearly announced the labeled URL field, the stage and transfer progress, the final status and **Open video**.
+
+The installed failure screen showed stale pixels: buttons that had not moved yet painted over the moved **Run folder** field, cutting its path. Their positions did not overlap. `b4b5221` repaints every control after each layout pass. A source capture of the same failure was clean with the fix and showed the cut path without it. Verify the rebuilt package after the review rounds.
+
 **Still pending**
 
-- From the installed development package, complete the single-video, two-title and no-media fixtures using only the physical keyboard.
-- Repeat the main flow with Windows Narrator running and with **Settings → Accessibility → Text size** enlarged. Record the announced field, choices, progress and final status, the file each success action opens, and the HTML available after failure.
+- Reinstall a package that includes `b4b5221` and recheck the failure screen.
 - Remove the unused Tcl/Tk payload from the package. This is tracked separately.
 
 ## Step 9 - Verify the packaged first run on clean Windows
