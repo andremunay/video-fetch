@@ -343,12 +343,37 @@ Site host: 127.0.0.1
 
 With Windows Narrator running and **Text size** at 150%, the installed window reflowed the wrapped status and put **Notices** and **Cancel** on a second button row without clipping. The keyboard run of `http://127.0.0.1:58254/direct.mp4` reached **Verified · Download complete**, and Narrator's focus moved to **Open video**. Enter on it started VLC with `2026-12-06_15-25-23_yrl45sbz\video.mp4`. The listener confirmed that Narrator clearly announced the labeled URL field, the stage and transfer progress, the final status and **Open video**.
 
-The installed failure screen showed stale pixels: buttons that had not moved yet painted over the moved **Run folder** field, cutting its path. Their positions did not overlap. `b4b5221` repaints every control after each layout pass. A source capture of the same failure was clean with the fix and showed the cut path without it. Verify the rebuilt package after the review rounds.
+The installed failure screen showed stale pixels: buttons that had not moved yet painted over the moved **Run folder** field, cutting its path. Their positions did not overlap. `b4b5221` repaints every control after each layout pass. A source capture of the same failure was clean with the fix and showed the cut path without it.
 
-**Still pending**
+**Review fixes and installed recheck, December 6, 2026**
 
-- Reinstall a package that includes `b4b5221` and recheck the failure screen.
-- Remove the unused Tcl/Tk payload from the package. This is tracked separately.
+Three independent reviews of `121bded` confirmed nine window defects. `6dd6965` fixes them:
+
+- The window now scrolls when enlarged text exceeds the work area, and focus changes bring the focused control and its label into view.
+- Escape in the activity log no longer closes the window.
+- Minimizing no longer inflates the restored size.
+- Focus that the app sets while the window is inactive now survives reactivation.
+- The support summary reports the window's final result, and it is also available when the worker cannot start.
+- Downloads with no known total announce their byte progress about every 10 s.
+- Hidden controls are disabled, so their access keys do nothing.
+- The default tests no longer touch the user's clipboard.
+
+`py -3 -m unittest discover -s tests -v` ran 236 tests in 943.983 s: all passed, with 1 skipped (the opt-in native clipboard round trip). The follow-up review of `6dd6965` found no P0/P1 issues. Its lower-priority findings and the Tcl/Tk removal are tracked in [#16](https://github.com/andremunay/video-fetch/issues/16)–[#22](https://github.com/andremunay/video-fetch/issues/22).
+
+The development-signed package from `6dd6965`, built with the command above into `vf-step8-release-6dd6965`, has these hashes:
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Unsigned Store MSIX | 94,695,933 | `8f436333cf8302e1deaf2d6861c480edf290cb88f4c1e27115c58ddcdd2d831a` |
+| Development-signed MSIX | 94,610,310 | `f7e561e02797c03565780415fab2a8cb09a59aaafc829fa9d14f59af507c07b1` |
+| Development certificate | 832 | `64921fb13179abe835d840018bd7f1e6754b0015e229c70d5b2078a8aaa0b3f9` |
+
+An administrator trusted its certificate and the package was reinstalled (status **Ok**). The following checks used the installed window with **Text size** at 150% and keyboard input only. One title-bar click first brought the window to the front.
+
+- **Single video.** `http://127.0.0.1:58254/direct.mp4` reached **Verified · Download complete** with focus on **Open video**. Enter on it started VLC with `2026-12-06_16-31-12_d2j6e6lo\video.mp4`.
+- **Two titles.** For `/choice`, Down and Enter selected the second title. The run downloaded format `140` to `2026-12-06_16-31-41_97f19pcd\video.mp4` (128×72 H.264/AAC, 2.187683 s). The fixture logged no `/unused` request.
+- **No media.** `http://127.0.0.1:58251/no-video?token=VF-DUMMY-TOKEN-8c41` showed the failure and its next action, the full **Run folder** path, an intact button row, and a fully visible, focused **View HTML**. Alt+H opened the 63-byte `page.dump` in Notepad, and `rendered.dump` was retained in `2026-12-06_16-32-13_x2pvsx97`. Alt+Y copied the same token-free summary as above.
+- **Escape and resizing.** With focus in the activity log, Escape left the window open. Minimizing and restoring kept the window at 736×644 (outer size, in DPI-virtualized units).
 
 ## Step 9 - Verify the packaged first run on clean Windows
 
