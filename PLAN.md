@@ -240,7 +240,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msix
 | --- | ---: | --- |
 | Unsigned Store MSIX | 94,677,421 | `46e76d94450a5c1f6898ea3c08b4c61224a10d4f04a362c813cd9c710c2e2f1d` |
 | Development-signed MSIX | 94,591,832 | `a812a5e5b3af7bf137cb5947e72fe3d9243e037b807b0d76b379fd050163d985` |
-| Versioned media-tool source archive | 304,900,927 | `fa4f4edd6f5ddf3ec545641b468790ea3532966bde7f6616cd2435f66b9c07bd` |
+| Historical media-tool source archive (private, contains raw configure log) | 304,900,927 | `fa4f4edd6f5ddf3ec545641b468790ea3532966bde7f6616cd2435f66b9c07bd` |
 | Versioned yt-dlp source archive | 224,921,145 | `955b6eae8eec0b7845e304a1fd2f5dd172cbe2dde1608502cc0385bbab9b0c1e` |
 
 All 3,269 staged payload files matched both MSIX packages byte for byte. The two source archives passed ZIP integrity checks and all 54 input-manifest digest checks. Windows installed `Andremunay.VideoFetch_1.0.0.0_x64__q59hts92e5znp` with status **Ok** after the administrator trusted its matching development certificate. Shell activation of the registered Start entry `Andremunay.VideoFetch_q59hts92e5znp!VideoFetch` opened the progress window without a terminal. The temporary certificate trust was removed after testing.
@@ -264,7 +264,7 @@ The clean candidate passed all 211 tests with `py -3 -m unittest discover -s tes
 
 **Step 7 review verification.** On Windows 11 x64 build 26200, the revised packaged worker downloaded and decoded the Play fixture (`http://127.0.0.1:58052/watch`, format `450`) and the signed-out Vimeo sample in both Edge and Chrome. Process tracing observed renderers for each run and no `--no-sandbox` argument. Both fixture downloads also passed under the registered package identity using the revised build layout. Removing Node from a disposable layout produced the repair instruction for the YouTube sample, and `http://127.0.0.1:62734/direct.mp4` still downloaded and decoded. These were development-host checks.
 
-The revised Windows build produced both MSIX files. Forced signing and certificate-export failures left no development package or public certificate. Source archive staging from a fresh output directory reproduced the contents of all 861 media archive members and all 46 yt-dlp members. The [build instructions](docs/windows-build.md) include the staging and verification commands.
+The revised Windows build produced both MSIX files. Forced signing and certificate-export failures left no development package or public certificate. At that revision, staging from a fresh output directory reproduced all 861 media archive members and all 46 yt-dlp members. The current media archive excludes the raw configure log and has 860 members. Regenerate both archives for distribution using the [build instructions](docs/windows-build.md).
 
 ## Step 8 - Make the first download understandable and accessible
 

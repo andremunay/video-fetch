@@ -62,7 +62,7 @@ def verify(path, manifest, rows, observed):
                 reference = reference.replace(b"\r\n", b"\n")
             if actual != reference:
                 raise ValueError(f"{name} differs from the release checkout")
-        # Compiler logs may differ between builds. Read each one to check its ZIP CRC.
+        # Generated headers, dependencies and maps can vary. Reading checks each ZIP CRC.
         for name in observed:
             archive.read("observed/" + name)
     with path.open("rb") as source:

@@ -108,7 +108,9 @@ Run the recipe from the checkout in an Ubuntu 26.04 x86_64 shell (native or WSL)
 bash scripts/build-store-ffmpeg.sh "$HOME/video-fetch-ffmpeg-9.1"
 ```
 
-Copy the two files from the resulting `bin/`. Retain the `downloads/` archives, the script, `ffmpeg-9.1/ffbuild/config.log`, `config.h`, `config_components.h`, the object dependencies (`*.d`) and both `*_g.map` linker maps. To rebuild offline, set `STORE_FFMPEG_CACHE` to the absolute path of the retained download directory and pass a new build directory. The recipe obtains GNU Make, NASM, Meson, Ninja, pkgconf and its runtime, and the native compiler’s musl development files from a dated Ubuntu snapshot. These tools run on the Linux host. The target compiler, assembler and build inputs are digest-pinned. [Ubuntu snapshot](https://snapshot.ubuntu.com/)
+Copy the two files from the resulting `bin/`. Retain the `downloads/` archives, the script, `config.h`, `config_components.h`, the object dependencies (`*.d`) and both `*_g.map` linker maps for the source handoff. Keep `ffmpeg-9.1/ffbuild/config.log` private. FFmpeg configure writes shell variables and their values to that log.
+
+To rebuild offline, set `STORE_FFMPEG_CACHE` to the absolute path of the retained download directory and pass a new build directory. The recipe obtains GNU Make, NASM, Meson, Ninja, pkgconf and its runtime, and the native compiler’s musl development files from a dated Ubuntu snapshot. These tools run on the Linux host. The target compiler, assembler and build inputs are digest-pinned. [Ubuntu snapshot](https://snapshot.ubuntu.com/)
 
 ### Source and notices for these hashes
 

@@ -1,7 +1,6 @@
 config.h
 config_components.h
 ffbuild/bin2c_host.d
-ffbuild/config.log
 ffmpeg_g.map
 ffprobe_g.map
 fftools/cmdutils.d
