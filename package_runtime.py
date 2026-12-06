@@ -9,12 +9,16 @@ APP = Path(__file__).resolve().parent
 ROOT = APP.parent if APP.name == "app" and (APP.parent / "AppxManifest.xml").is_file() else None
 
 
+class MissingComponent(FileNotFoundError):
+    failure = "dependency-missing"
+
+
 def tool(name):
     if ROOT is None:
         return shutil.which(name)
     executable = ROOT / "bin" / (name.removesuffix(".exe") + ".exe")
     if not executable.is_file():
-        raise FileNotFoundError(f"The packaged {executable.name} is missing. Repair or reinstall Video Fetch.")
+        raise MissingComponent(f"The packaged {executable.name} is missing. Repair or reinstall Video Fetch.")
     return str(executable)
 
 
@@ -27,7 +31,7 @@ def js_options(*, require_node=False):
         return []
     node = bundled_node()
     if require_node and not node.is_file():
-        raise FileNotFoundError("The packaged node.exe is missing. Repair or reinstall Video Fetch.")
+        raise MissingComponent("The packaged node.exe is missing. Repair or reinstall Video Fetch.")
     return ["--no-js-runtimes", "--js-runtimes", f"node:{node}"]
 
 

@@ -41,11 +41,16 @@ def is_audio_rendition(tag, attributes):
 
 
 class BrowserDiscoveryError(Exception):
-    pass
+    failure = "unexpected"
+
+    def __init__(self, *args, failure=None):
+        super().__init__(*args)
+        if failure:
+            self.failure = failure
 
 
 class NoBrowserMedia(BrowserDiscoveryError):
-    pass
+    failure = "no-media"
 
 
 class PlaylistVariables:
@@ -1296,14 +1301,16 @@ async def launch_browser(chromium, api, deadline):
             message = f"Timed out starting {' and '.join(timed_out)}. Retry after the browser finishes starting."
         else:
             message = "Install or repair Microsoft Edge or Google Chrome, then retry."
-        raise BrowserDiscoveryError(f"{message} Choose View HTML to open the saved original page.")
+        raise BrowserDiscoveryError(f"{message} Choose View HTML to open the saved original page.",
+                                    failure="unexpected" if timed_out else "browser-missing")
 
     try:
         browser = await chromium.launch()
     except api.Error as error:
         if "Executable doesn't exist" in str(error):
             raise BrowserDiscoveryError(
-                f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell'
+                f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell',
+                failure="dependency-missing",
             ) from None
         raise
     report("note", "Chromium opened")
@@ -1776,7 +1783,8 @@ def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT, *
     except ImportError as error:
         raise BrowserDiscoveryError(
             f'Install Playwright with "{sys.executable}" -m pip install playwright\n'
-            f'Then run "{sys.executable}" -m playwright install chromium --only-shell'
+            f'Then run "{sys.executable}" -m playwright install chromium --only-shell',
+            failure="dependency-missing",
         ) from error
     try:
         return discover_in_session(lambda retain: browser_session(

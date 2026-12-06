@@ -6,7 +6,7 @@ Video Fetch saves a playable video and the original page HTML from a public, on-
 
 ## Run from source on Windows x64
 
-1. Install [Git for Windows](https://gitforwindows.org/) and 64-bit [Python for Windows](https://www.python.org/downloads/windows/) with the Python launcher, pip and Tcl/Tk. Use Python 3.10 or newer. The local fixture below was verified with Python 3.14.6.
+1. Install [Git for Windows](https://gitforwindows.org/) and 64-bit [Python for Windows](https://www.python.org/downloads/windows/) with the Python launcher and pip. Use Python 3.10 or newer. The local fixture below was verified with Python 3.14.6.
 2. Install yt-dlp, FFmpeg (including ffprobe), and Deno. In PowerShell with Windows Package Manager, run the following commands. For Vimeo, have Microsoft Edge or Google Chrome installed.
 
    ```powershell
@@ -24,7 +24,9 @@ Video Fetch saves a playable video and the original page HTML from a public, on-
    py -3 -m playwright install chromium --only-shell
    ```
 
-4. In File Explorer, double-click **Video Fetch.cmd**, paste the link and choose **Download**. After **Verified · Download complete**, choose **Open folder**. Each run gets its own folder under your Windows **Downloads → Video Fetch**. Open the finished video in your media player. For page input, `page.dump` contains the original HTML, including when discovery fails. Browser discovery can also produce `rendered.dump`.
+4. In File Explorer, double-click **Video Fetch.cmd**. Paste the link into **Paste the link to a video page or video file** and press Enter or choose **Download**. If the page offers several titles, choose one from the list and press Enter. After **Verified · Download complete**, the window shows where the video was saved. Choose **Open video** to play it or **Open folder** to find it again. Each run gets its own folder under your Windows **Downloads → Video Fetch**.
+
+   **Show details** offers **View HTML** for the original page (`page.dump`), **View rendered HTML** when browser discovery saved `rendered.dump`, and the selected format. The original HTML stays available when discovery fails. A failed run names the stage and a next step. Every control has an access key (hold Alt to see it), and Tab moves between them. The window works with Narrator and follows the Windows **Text size** setting.
 
 ## Build the Windows package
 
@@ -40,6 +42,6 @@ For a public example, paste the [Mux test index](https://test-streams.mux.dev/) 
 
 ## Support and license
 
-Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). Include your Windows and tool versions, the last stage shown, and a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information.
+Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information.
 
 The original Video Fetch code is available under the [MIT License](LICENSE). The [Windows dependency inventory](docs/windows-dependencies.md) identifies the separate terms for upstream components.
