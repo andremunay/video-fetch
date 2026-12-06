@@ -11,6 +11,26 @@ These are the inputs selected on December 5, 2026 for the Step 7 MSIX. The sourc
 | yt-dlp stable 2026.11.23 | [yt-dlp.exe](https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe) · `622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c` |
 | FFmpeg and ffprobe, N-124716-g054dffd133-20260531 | [ffmpeg-N-124716-g054dffd133-win64-gpl.zip](https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-05-31-15-28/ffmpeg-N-124716-g054dffd133-win64-gpl.zip) · `b368f2dd90d460f9a0836dd6faacf9d084a603d99d60ac01cc8d6ff69308cac0` |
 
+## Verified notice bundle
+
+Ship the contents of [windows-notices.zip](windows-notices.zip) with the MSIX and make them accessible to recipients. The archive SHA-256 is `830324837765475c122650ad19787ad8e9c5f52f9a9e33988a2517325fd34d8b`. Its `MANIFEST.tsv` maps each component, source revision or archive digest, upstream file and notice origin to the exact text in `texts/<notice_sha256>.txt`. Search the manifest by component to find the original filenames. Keep upstream notices already present inside the payload as well.
+
+The collection covers the selected Python installer and wheels, Playwright's bundled driver and Node, yt-dlp's executable notice and dependency sources, and the FFmpeg build's Windows GPL recipes and toolchain. For example, the curl-impersonate DLL extracted from yt-dlp matched the 2.3.1 upstream Windows DLL byte for byte (SHA-256 `ae864b926b0a86bfa3b18a664407a1abb71c31a30c317d938f8c88537d044e45`). For FFmpeg, the collection used the 90 enabled recipes, their nested sources and the 270 checksummed source packages in rav1e's Cargo lock. This includes build-time and other-target notices. Identical texts are stored once.
+
+Verification extracted all 985 manifest entries across 413 component records and checked all 521 distinct text digests. From the checkout root, repeat the check in PowerShell with a new temporary directory:
+
+```powershell
+$archive = Get-Item docs/windows-notices.zip
+if ((Get-FileHash $archive.FullName).Hash -ne '830324837765475c122650ad19787ad8e9c5f52f9a9e33988a2517325fd34d8b') { throw 'Notice archive hash mismatch' }
+$destination = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination
+$rows = Import-Csv (Join-Path $destination MANIFEST.tsv) -Delimiter "`t"
+foreach ($digest in ($rows.notice_sha256 | Sort-Object -Unique)) {
+    $actual = (Get-FileHash (Join-Path $destination "texts/$digest.txt") -ErrorAction Stop).Hash
+    if ($actual -ne $digest) { throw "Notice hash mismatch for $digest" }
+}
+```
+
 ## Python runtime and packages
 
 Start with a clean install of the PSF's signed x64 installer, selecting the normal CPython interpreter, standard library, DLLs, Tcl/Tk DLLs and script libraries. Include `python.exe` and `pythonw.exe` for the worker and window. Add only the wheels in the table to that runtime. The Python embeddable zip omits Tcl/Tk. The installer verified with a valid Python Software Foundation Authenticode signature. Its [corresponding CPython source archive](https://www.python.org/ftp/python/3.14.6/Python-3.14.6.tar.xz) has SHA-256 `143b1dddefaec3bd2e21e3b839b34a2b7fb9842272883c576420d605e9f30c63`. [Windows build source and configuration](https://github.com/python/cpython/tree/v3.14.6/PCbuild)
@@ -50,4 +70,4 @@ The source inventory for linked libraries is the builder's pinned `scripts.d` tr
 
 ## Handoff to the package maintainer
 
-When building Step 7, hash the downloaded inputs again, retain each upstream license/notice with its component, and collect the corresponding source and build scripts described above into versioned source archives. Make the complete matching source for the GPL programs available from a durable, no-charge download alongside directions accessible to everyone receiving the Store binary. Preserve notices and recipients' rights to copy, modify and redistribute the covered programs in the package and Store terms. Record the archive URLs and hashes with the specific MSIX release and keep them available for the required distribution period. The Step 6 checkout contains original project source and inventory records. Step 7 stages the payload and verifies the shipped notices and source archives, and Step 11 publishes the release sources. [GPLv3 sections 1, 4–6 and 10](https://www.gnu.org/licenses/gpl-3.0.html)
+In Step 7, compare the payload with the input hashes, ship the verified notices and stage the corresponding source and build scripts described above in versioned archives. If an input changes, update its provenance and notices and check its corresponding source again. Preserve recipients' rights to copy, modify and redistribute the covered programs in the package and Store terms. Make the complete matching source for the GPL programs available by the time the binaries are distributed, with durable, no-charge download directions accessible to each recipient. Verify those downloads when submitting the Store release and record the source URLs and hashes with that MSIX version. Step 11 publishes the project's source and launch page. [GPLv3 sections 1, 4–6 and 10](https://www.gnu.org/licenses/gpl-3.0.html)
