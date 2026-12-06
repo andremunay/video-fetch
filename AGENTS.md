@@ -6,4 +6,4 @@ All runtime decisions must work without an LLM, API key or manual developer tool
 
 A step is done when its outcome works through its specified entry point and the verification evidence includes actual inputs and observed results. Use short local fixtures for repeatable checks and the licensed public sample for interoperability.
 
-The user selects a numbered step in a separate implementation request, then runs `/review`. Use `$consolidate-code-reviews` for initial findings and `$remediate-review-findings` for confirmed fixes. The user runs the follow-up `/review` and invokes `$triage-follow-up-review`. Repeat until the review is clean or the user accepts the remaining deferrals. The user may then select `$complete-pr-lifecycle`.
+The user selects a numbered step in a separate implementation request. Follow `$implement-plan-step` for the initial and follow-up review rounds. Use `$consolidate-code-reviews` for initial findings, `$remediate-review-findings` for confirmed fixes, and `$triage-follow-up-review` for follow-up findings. Repeat until the review is clean or the user accepts the remaining deferrals. The user may then select `$complete-pr-lifecycle`.
