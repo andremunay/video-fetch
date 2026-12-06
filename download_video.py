@@ -42,7 +42,9 @@ MIME_HLS = "application/vnd.apple.mpegurl"
 
 
 class DownloadError(Exception):
-    pass
+    def __init__(self, *args, failure="download-failed"):
+        super().__init__(*args)
+        self.failure = failure
 
 
 class FilteredAdRedirect(Exception):
@@ -500,7 +502,7 @@ def post_extractor_options(site, url):
 def discover_post_entries(candidate, site):
     executable = package_runtime.tool("yt-dlp")
     if not executable:
-        raise DownloadError("Install yt-dlp and make sure it is on PATH.")
+        raise DownloadError("Install yt-dlp and make sure it is on PATH.", failure="dependency-missing")
     # Only request the fields needed by the chooser. The actual download
     # extracts fresh formats from this post, including expiring CDN URLs.
     with TemporaryDirectory(prefix="video-fetch-") as work:
@@ -534,7 +536,7 @@ def discover_post_entries(candidate, site):
                         label = f"Video {index} — {label}"
                     candidates.append(replace(candidate, label=label, post_entry=PostEntry(media_id, index)))
         if not candidates:
-            raise DownloadError(f"The {site} extractor found no on-demand videos on this post.")
+            raise DownloadError(f"The {site} extractor found no on-demand videos on this post.", failure="no-media")
         if len(candidates) > 1 and any(c.post_entry.index is None for c in candidates):
             raise DownloadError(f"The {site} extractor returned several videos without attachment positions.")
         return candidates
@@ -610,11 +612,11 @@ def player_formats(candidate, stack, executable, ffprobe):
 def download(candidate, folder):
     executable = package_runtime.tool("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
     if not executable:
-        raise DownloadError("Install yt-dlp.exe and make it available on PATH, then open Video Fetch again.")
+        raise DownloadError("Install yt-dlp.exe and make it available on PATH, then open Video Fetch again.", failure="dependency-missing")
     ffmpeg = package_runtime.tool("ffmpeg")
     ffprobe = package_runtime.tool("ffprobe")
     if not ffmpeg or not ffprobe:
-        raise DownloadError("Install FFmpeg and make ffmpeg and ffprobe available on PATH, then open Video Fetch again.")
+        raise DownloadError("Install FFmpeg and make ffmpeg and ffprobe available on PATH, then open Video Fetch again.", failure="dependency-missing")
 
     # On Windows even direct downloads use the relay so every redirect uses
     # the same native certificate verifier as the initial page request.
@@ -690,7 +692,7 @@ def download(candidate, folder):
                 message += f" See the {post_site(candidate.url)} extractor message above. Original HTML: {folder / 'page.dump'}"
             raise DownloadError(message)
         if candidate.kind == "Site video" and not result_path.is_file():
-            raise DownloadError("The site extractor returned no single on-demand video for this post.")
+            raise DownloadError("The site extractor returned no single on-demand video for this post.", failure="no-media")
         try:
             metadata = json.loads(result_path.read_text(encoding="utf-8"))
             formats = metadata["format_id"]

@@ -19,7 +19,7 @@ NOTICES_SHA256 = "94729b090ada08bd0b02b625c1057d25a06ec475c4f164a95887e81e64aa13
 APP_FILES = (
     "browser_discovery.py", "browser_download.py", "browser_observer.js", "download_video.py",
     "hls_body.py", "http_transport.py", "package_runtime.py", "playback.py", "process_output.py",
-    "progress_events.py", "progress_window.py", "site_pages.py", "video_fetch.py", "vimeo_player.py",
+    "progress_events.py", "progress_window.py", "site_pages.py", "video_fetch.py", "vimeo_player.py", "win32_ui.py",
     "windows_job.py",
 )
 

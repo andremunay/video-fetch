@@ -25,7 +25,7 @@ import zlib
 from http_transport import build_opener
 from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_policy, meta_referrer_policy
 from browser_download import BrowserMP4, browser_downloads, release_unused_browsers
-from progress_events import report
+from progress_events import failure_code, report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
 from site_pages import POST_EXTRACTORS, PostEntry, PublishedPlayer, post_id, post_site, post_target, vimeo_video_id
 
@@ -677,7 +677,7 @@ def browser_candidates(url, dump, ad_filter, retry_unfiltered):
         report("stage", "Checking the player in Chromium with filtering disabled...", stage="Browser discovery")
         return discover_browser(url, dump.with_name("rendered-retry.dump"))
     except (BrowserDiscoveryError, OSError) as error:
-        report("error", f"Browser discovery failed: {error}")
+        report("error", f"Browser discovery failed: {error}", code=failure_code(error, "unexpected"))
         report("note", f"Original HTML: {dump}")
         return None
 
@@ -736,19 +736,20 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
     try:
         body = decode_content(result.body, ",".join(result.headers.get_all("Content-Encoding", [])))
     except (OSError, EOFError, ValueError, zlib.error) as error:
-        report("error", f"HTTP content decoding failed: {error}")
+        report("error", f"HTTP content decoding failed: {error}", code="http-error")
         return None
     try:
         dump = save_dump(body)
     except OSError as error:
-        report("error", f"Could not save page.dump: {error}", stage="Saving original HTML")
+        report("error", f"Could not save page.dump: {error}", stage="Saving original HTML", code="output-folder")
         return None
 
     report("html", f"Saved HTML: {dump}", path=str(dump))
     try:
         html = decode_html(body, result.headers.get_content_charset())
     except (AssertionError, ValueError) as error:
-        report("error", f"Could not read the saved HTML: {display_label(str(error))}. Original HTML: {dump}")
+        report("error", f"Could not read the saved HTML: {display_label(str(error))}. Original HTML: {dump}",
+               code="unexpected")
         return None
     target = post_target(url, result.url)
     if site := post_site(target):
@@ -760,9 +761,11 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
             return candidates, dump.parent
         except HTTPError as error:
             error.close()
-            report("error", f"{site} player returned HTTP {error.code}. Original HTML: {dump}")
+            report("error", f"{site} player returned HTTP {error.code}. Original HTML: {dump}", code="http-error")
         except (DownloadError, OSError, HTTPException, EOFError, zlib.error, ValueError, AssertionError) as error:
-            report("error", f"Could not read the {site} player: {error}. Original HTML: {dump}")
+            default = "network" if isinstance(error, (OSError, HTTPException)) else "unexpected"
+            report("error", f"Could not read the {site} player: {error}. Original HTML: {dump}",
+                   code=failure_code(error, default))
         return None
 
     report("stage", "Inspecting the page for media", stage="Static discovery")
@@ -771,7 +774,8 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
         playback = page_playback(result)
         candidates = discover(html, result.url, playback=playback, ad_filter=ad_filter)
     except (AssertionError, ValueError) as error:
-        report("error", f"Static discovery failed while reading the page: {display_label(str(error))}")
+        report("error", f"Static discovery failed while reading the page: {display_label(str(error))}",
+               code="unexpected")
         return None
     if candidates:
         candidates = group_static_candidates(candidates, playback, ad_filter=ad_filter)
@@ -827,7 +831,7 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
     try:
         url = http_url(url.strip())
     except ValueError:
-        report("error", "Input error: Enter a complete HTTP or HTTPS URL.", stage="URL entry")
+        report("error", "Input error: Enter a complete HTTP or HTTPS URL.", stage="URL entry", code="invalid-url")
         return 1
 
     report("stage", f"Fetching {url}", stage="Page retrieval")
@@ -835,23 +839,25 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
         result = fetch_with_deadline(url)
     except HTTPError as error:
         error.close()
-        report("error", f"Page retrieval failed: HTTP {error.code} returned for {error.url}")
+        report("error", f"Page retrieval failed: HTTP {error.code} returned for {error.url}", code="http-error")
         return 1
     except zlib.error as error:
-        report("error", f"HTTP content decoding failed: {error}")
+        report("error", f"HTTP content decoding failed: {error}", code="http-error")
         return 1
     except (OSError, HTTPException, ValueError) as error:
-        report("error", f"Page retrieval failed: {error}")
+        # A ValueError here means the server answered with something other
+        # than a usable page or media response.
+        report("error", f"Page retrieval failed: {error}", code="http-error" if isinstance(error, ValueError) else "network")
         return 1
 
     report("note", f"Final URL: {result.url}")
     if isinstance(result, Candidate):
-        report("note", f"Direct media ({result.kind}): {result.url}")
+        report("note", f"Direct media ({result.kind}): {result.url}", input="direct media")
         selected = result
         try:
             folder = create_run_folder()
         except OSError as error:
-            report("error", f"Could not create the download folder: {error}", stage="Output folder")
+            report("error", f"Could not create the download folder: {error}", stage="Output folder", code="output-folder")
             return 1
     else:
         discovery = discover_page(url, result, retry_unfiltered)
@@ -862,7 +868,7 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
     while True:
         if not isinstance(result, Candidate):
             if not candidates:
-                report("error", f"No downloadable title found. Run folder: {folder}")
+                report("error", f"No downloadable title found. Run folder: {folder}", code="no-media")
                 return 1
             report("stage", f"Stream found ({len(candidates)} title{'s' if len(candidates) != 1 else ''})",
                    stage="Title selection")
@@ -883,7 +889,8 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
             ad_filter = selected.ad_filter
             if not ad_filter or not any(ad_filter.rejected_root(option.url, option.playback)
                                         for option in (selected, *selected.alternatives)):
-                report("error", f"Download failed: {error}\nRun incomplete. Run folder: {folder}")
+                report("error", f"Download failed: {error}\nRun incomplete. Run folder: {folder}",
+                       code=failure_code(error, "download-failed"))
                 return 1
         report("note", "The selected source redirected to a likely ad.")
         remaining = []

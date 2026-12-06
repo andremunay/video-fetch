@@ -1,6 +1,6 @@
 # Build Video Fetch for Windows x64
 
-The package targets Windows 11 x64 build 26200 or later. Start opens the Tk progress window under the current user's account. Each run writes to the Windows Downloads known folder and uses the user's temporary directory for the worker, browser profile and downloader metadata. Generic scripted discovery uses installed Edge first, then Chrome. Vimeo uses a fresh signed-out Chrome window first, then Edge. Choose **Notices** in the installed window to open the component notices, project license and source inventory.
+The package targets Windows 11 x64 build 26200 or later. Start opens the progress window, built from standard Windows controls, under the current user's account. Each run writes to the Windows Downloads known folder and uses the user's temporary directory for the worker, browser profile and downloader metadata. Generic scripted discovery uses installed Edge first, then Chrome. Vimeo uses a fresh signed-out Chrome window first, then Edge. Choose **Notices** in the installed window to open the component notices, project license and source inventory.
 
 ## Build a version
 

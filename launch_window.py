@@ -22,12 +22,12 @@ def window():
         startup.reconfigure(encoding="utf-8", errors="backslashreplace")
         try:
             from progress_window import create_window
-            root = create_window()
+            app = create_window()
         except Exception as error:
             print(f"{type(error).__name__}: {error}", file=startup)
             return 1
         print("READY", file=startup)
-    root.mainloop()
+    app.mainloop()
     return 0
 
 
