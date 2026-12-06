@@ -1,0 +1,41 @@
+# Video Fetch
+
+Video Fetch saves a playable video and the original page HTML from a public, on-demand video link on Windows. Paste a page or direct media URL. For a scripted player, Video Fetch can open a temporary browser and press Play. When a page offers several titles, choose one. The app gives the master playlist to yt-dlp when available so it can select the best available video and audio. See the [release scope](docs/product.md) and [tested sites](docs/site-compatibility.md).
+
+![Video Fetch on Windows after it selected Main feature and verified a local fixture download.](docs/windows-fixture.png)
+
+## Run from source on Windows x64
+
+1. Install [Git for Windows](https://gitforwindows.org/) and 64-bit [Python for Windows](https://www.python.org/downloads/windows/) with the Python launcher, pip and Tcl/Tk. Use Python 3.10 or newer. The local fixture below was verified with Python 3.14.6.
+2. Install yt-dlp, FFmpeg (including ffprobe), and Deno. In PowerShell with Windows Package Manager, run the following commands. For Vimeo, have Microsoft Edge or Google Chrome installed.
+
+   ```powershell
+   winget install --exact --id yt-dlp.yt-dlp
+   winget install --exact --id yt-dlp.FFmpeg
+   winget install --exact --id DenoLand.Deno
+   ```
+
+3. Open a new PowerShell window so the tools are on PATH. Clone the project and install its Python dependencies and matching browser shell for the same interpreter the launcher uses.
+
+   ```powershell
+   git clone https://github.com/andremunay/video-fetch.git
+   cd video-fetch
+   py -3 -m pip install -r requirements.txt
+   py -3 -m playwright install chromium --only-shell
+   ```
+
+4. In File Explorer, double-click **Video Fetch.cmd**, paste the link and choose **Download**. After **Verified · Download complete**, choose **Open folder**. Each run gets its own folder under your Windows **Downloads → Video Fetch**. Open the finished video in your media player. For page input, `page.dump` contains the original HTML, including when discovery fails. Browser discovery can also produce `rendered.dump`.
+
+## Verify a checkout
+
+Run `py -3 tests/step5_fixture.py` from the project directory. Paste the printed local URL ending in `/watch` into the launcher. The window should automatically select **Main feature** and verify the download. In its output folder, compare `Get-FileHash page.dump -Algorithm SHA256` with the hash printed by the fixture. Run `ffprobe -v error -show_entries stream=codec_name,width,height -of compact video.mp4` to see 384×216 H.264 video and AAC audio. Stop the fixture with Ctrl+C.
+
+Run the full suite from the project directory with `py -3 -m unittest discover -s tests -v`.
+
+For a public example, paste the [Mux test index](https://test-streams.mux.dev/) and select **Big Buck Bunny - adaptive qualities**. *Big Buck Bunny* © 2008 Blender Foundation, www.bigbuckbunny.org, licensed under CC BY 3.0. Preserve the credits when sharing the complete film. [Film credit instructions](https://peach.blender.org/about/) · [License](https://creativecommons.org/licenses/by/3.0/)
+
+## Support and license
+
+Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). Include your Windows and tool versions, the last stage shown, and a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information.
+
+The original Video Fetch code is available under the [MIT License](LICENSE). The [Windows dependency inventory](docs/windows-dependencies.md) identifies the separate terms for upstream components.
