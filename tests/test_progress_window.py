@@ -545,11 +545,14 @@ class FirstDownloadWindowTests(unittest.TestCase):
             window.open_folder()
         self.assertEqual(start.call_args_list, [((video,),), ((folder,),)])
 
-        for status, events in ((1, [{"kind": "error", "message": "Download failed", "code": "download-failed"}]),
-                               (7, [{"kind": "success", "message": "", "path": str(video)}])):
+        for status, stage, events in (
+                (1, "Page retrieval", [{"kind": "error", "message": "Download failed", "code": "download-failed"}]),
+                (7, "FFmpeg verification", [{"kind": "stage", "message": "", "stage": "FFmpeg verification"},
+                                            {"kind": "success", "message": "", "path": str(video)}])):
             with self.subTest(status=status):
                 window = self.window()
-                window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump")})
+                window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump"),
+                             "stage": "Page retrieval"})
                 for event in events:
                     window.show(event)
                 window.finish(status)
@@ -557,6 +560,11 @@ class FirstDownloadWindowTests(unittest.TestCase):
                 self.assertTrue(window.open.enabled())
                 self.assertEqual(window.location_label.text(), "Run folder")
                 self.assertEqual(window.location.text(), str(folder))
+                # The summary reports the same result as the window.
+                self.assertTrue(window.status.text().startswith(f"Failed · {stage}."))
+                summary = window.support_text()
+                self.assertIn("Outcome: Failed", summary)
+                self.assertIn(f"Failed stage: {stage}", summary)
 
     def test_details_keep_the_original_html_after_discovery_failure(self):
         folder = self.run_folder("page.dump", "rendered.dump")
@@ -638,30 +646,47 @@ class FirstDownloadWindowTests(unittest.TestCase):
                 (root / "AppxManifest.xml").write_text("<broken", encoding="utf-8")
                 self.assertEqual(app_version(), "package (version unavailable)")
 
-    def test_copy_support_summary_places_unicode_text_on_the_clipboard(self):
-        import win32_ui
-
+    def failed_direct_media_window(self):
         window = self.window()
-        window.copy_support_summary()  # Ignored before any run finishes.
         window.submitted = f"https://example.com/clip.mp4?token={self.TOKEN}"
         window.show({"kind": "note", "message": "Direct media", "input": "direct media"})
         window.show({"kind": "error", "message": "Download failed", "stage": "Media transfer (mp4)",
                      "code": "download-failed"})
         window.finish(1)
-        try:
-            previous = win32_ui.get_clipboard_text()
-        except OSError:
-            self.skipTest("The clipboard is in use by another application")
-        try:
+        return window
+
+    def test_copy_support_summary_hands_the_summary_to_the_clipboard(self):
+        import ctypes
+        import win32_ui
+
+        # The user's clipboard is never touched. The native round trip is opt-in below.
+        sequence = ctypes.windll.user32.GetClipboardSequenceNumber
+        before = sequence()
+        with patch.object(win32_ui, "set_clipboard_text") as clipboard:
+            window = self.window()
+            window.copy_support_summary()  # Ignored before any run finishes.
+            clipboard.assert_not_called()
+            window = self.failed_direct_media_window()
             window.copy_support_summary()
-            copied = win32_ui.get_clipboard_text()
-        finally:
-            if previous is not None:
-                win32_ui.set_clipboard_text(None, previous)
-        self.assertEqual(copied, window.support_text())
+        clipboard.assert_called_once_with(window.hwnd, window.support_text())
+        copied = clipboard.call_args.args[1]
         self.assertIn("Input type: direct media", copied)
         self.assertIn("Site host: example.com", copied)
         self.assertIn("Failed stage: Media transfer", copied)
+        self.assertNotIn(self.TOKEN, copied)
+        self.assertEqual(window.detail.text(), "Support summary copied")
+        self.assertEqual(sequence(), before)
+
+    @unittest.skipUnless(os.environ.get("VIDEO_FETCH_NATIVE_CLIPBOARD") == "1",
+                         "Replaces the clipboard contents. Set VIDEO_FETCH_NATIVE_CLIPBOARD=1 to run it "
+                         "in an isolated session.")
+    def test_copy_support_summary_places_unicode_text_on_the_native_clipboard(self):
+        import win32_ui
+
+        window = self.failed_direct_media_window()
+        window.copy_support_summary()
+        copied = win32_ui.get_clipboard_text()
+        self.assertEqual(copied, window.support_text())
         self.assertNotIn(self.TOKEN, copied)
         self.assertEqual(window.detail.text(), "Support summary copied")
 
@@ -744,6 +769,237 @@ class FirstDownloadWindowTests(unittest.TestCase):
             self.assertEqual(window.html.name, "page.dump")
             self.assertFalse(window.continue_titles.visible())
             self.assertTrue(window.url.focused())
+
+    @staticmethod
+    def client_span(window, control):
+        import ctypes
+        import win32_ui
+
+        rect = win32_ui.w.RECT()
+        win32_ui.user32.GetWindowRect(control.hwnd, ctypes.byref(rect))
+        points = (win32_ui.w.POINT * 2)(win32_ui.w.POINT(rect.left, rect.top),
+                                        win32_ui.w.POINT(rect.right, rect.bottom))
+        ctypes.windll.user32.MapWindowPoints(None, win32_ui.w.HWND(window.hwnd), points, 2)
+        return points[0].y, points[1].y
+
+    @staticmethod
+    def post_key(window, vk, char=None):
+        import win32_ui
+
+        focus = win32_ui.user32.GetFocus()
+        win32_ui.user32.PostMessageW(focus, 0x0100, vk, 1)
+        if char:
+            win32_ui.user32.PostMessageW(focus, 0x0102, ord(char), 1)
+        win32_ui.user32.PostMessageW(focus, 0x0101, vk, 0xC0000001)
+        for _ in range(5):
+            window.pump()
+
+    @staticmethod
+    def alt_key(window, char):
+        import win32_ui
+
+        message = win32_ui.w.MSG()
+        message.hWnd = win32_ui.user32.GetFocus() or window.hwnd
+        message.message, message.wParam, message.lParam = win32_ui.WM_SYSCHAR, ord(char), (1 << 29) | 1
+        win32_ui.dispatch(window.hwnd, message)
+        for _ in range(3):
+            window.pump()
+
+    def test_enlarged_text_scrolls_failure_actions_and_activity_into_view(self):
+        import win32_ui
+
+        def vertical_scroll_bar(window):
+            return bool(win32_ui.user32.GetWindowLongW(window.hwnd, -16) & win32_ui.WS_VSCROLL)
+
+        self.assertFalse(vertical_scroll_bar(self.window()))
+        original = win32_ui.message_font
+
+        def enlarged(dpi, *, bold=False, scale=1.0):
+            return original(dpi, bold=bold, scale=scale * 1.5)
+
+        folder = self.run_folder("page.dump")
+        # 150% Text size on a 1366x768 screen at 144 DPI, with a 708-pixel work area.
+        with patch.object(win32_ui, "message_font", enlarged), \
+                patch.object(win32_ui, "work_area", return_value=win32_ui.w.RECT(0, 0, 1366, 708)):
+            window = self.window(show=True)
+            window.dpi = 144
+            window.apply_fonts(resize=False)
+            window.initial_size()
+            window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump")})
+            window.show({"kind": "stage", "message": "", "stage": "Browser discovery"})
+            window.show({"kind": "error", "message": "No video", "code": "no-media"})
+            window.finish(1)
+            _, client_height = win32_ui.client_size(window.hwnd)
+            self.assertGreater(window.required_height, client_height)
+            self.assertTrue(vertical_scroll_bar(window))
+            self.assertTrue(window.view.focused())
+            top, bottom = self.client_span(window, window.view)
+            self.assertGreaterEqual(top, 0)
+            self.assertLessEqual(bottom, client_height)
+
+            # Activity is reachable with the scroll bar, and Tab scrolls the next control into view.
+            win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_VSCROLL, win32_ui.SB_BOTTOM, 0)
+            top, bottom = self.client_span(window, window.history)
+            self.assertGreater(window.scroll_y, 0)
+            self.assertGreaterEqual(top, 0)
+            self.assertLessEqual(bottom, client_height)
+            window.focus_control(window.url)
+            self.assertGreaterEqual(self.client_span(window, window.url_label)[0], 0)
+            window.focus_control(window.view)
+            win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_VSCROLL, win32_ui.SB_TOP, 0)
+            self.assertEqual(window.scroll_y, 0)
+            self.assertGreater(self.client_span(window, window.history)[1], client_height)
+            self.post_key(window, 0x09)
+            self.assertTrue(window.history.focused())
+            top, bottom = self.client_span(window, window.history)
+            self.assertGreaterEqual(top, 0)
+            self.assertLessEqual(bottom, client_height)
+            win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_VSCROLL, win32_ui.SB_TOP, 0)
+            win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_MOUSEWHEEL, (-120 & 0xFFFF) << 16, 0)
+            self.assertGreater(window.scroll_y, 0)
+
+            # Once everything fits again, the scroll bar goes away.
+            window.toggle_details(open_=False)
+            self.assertLessEqual(window.required_height, win32_ui.client_size(window.hwnd)[1])
+            self.assertFalse(vertical_scroll_bar(window))
+            self.assertEqual(window.scroll_y, 0)
+
+    def test_escape_in_activity_keeps_the_window_and_the_run(self):
+        import win32_ui
+
+        window = self.window(show=True)
+        window.history.focus()
+        self.post_key(window, 0x1B, "\x1b")
+        self.assertTrue(win32_ui.user32.IsWindow(window.hwnd))
+        window.active.stop.assert_not_called()
+        self.assertTrue(window.history.focused())
+
+    def test_minimize_and_restore_keep_the_window_size(self):
+        import ctypes
+        import win32_ui
+
+        def outer():
+            rect = win32_ui.w.RECT()
+            win32_ui.user32.GetWindowRect(window.hwnd, ctypes.byref(rect))
+            return rect.right - rect.left, rect.bottom - rect.top
+
+        window = self.window(show=True)
+        window.pump()
+        before, required = outer(), window.required_height
+        win32_ui.user32.ShowWindow(window.hwnd, 7)  # SW_SHOWMINNOACTIVE
+        window.pump()
+        self.assertTrue(win32_ui.user32.IsIconic(window.hwnd))
+        window.set_status("Page retrieval")
+        for received in range(1, 4):
+            window.set_detail(f"{received * 1024:,} bytes received")
+        self.assertEqual(window.required_height, required)
+        win32_ui.user32.ShowWindow(window.hwnd, win32_ui.SW_SHOWNOACTIVATE)  # Restores without activating.
+        window.pump()
+        self.assertFalse(win32_ui.user32.IsIconic(window.hwnd))
+        self.assertEqual(outer(), before)
+        self.assertEqual(window.detail.text(), "3,072 bytes received")
+
+    def test_focus_set_while_inactive_returns_with_the_window(self):
+        import win32_ui
+
+        folder = self.run_folder("video.mp4")
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                window = self.window(show=True)
+                window.url.focus()
+                win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_ACTIVATE, win32_ui.WA_INACTIVE, 0)
+                window.show_choices(["A", "B"])
+                expected = window.choice
+                if finished:
+                    window.show({"kind": "success", "message": "", "path": str(folder / "video.mp4")})
+                    window.finish(0)
+                    expected = window.open_video
+                # Reactivation focuses the frame, which restores the saved control.
+                win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_ACTIVATE, 1, 0)
+                window.pump()
+                self.assertTrue(expected.focused())
+
+    def test_unknown_total_transfers_are_announced_now_and_then(self):
+        import progress_window
+        import win32_ui
+
+        window = self.window()
+        clock = [100.0]
+        with patch.object(win32_ui, "announce") as announce, \
+                patch.object(progress_window, "monotonic", lambda: clock[0]):
+            window.show({"kind": "stage", "message": "", "stage": "Media transfer (mp4)"})
+            announce.reset_mock()
+            for tick in range(60):  # 30 seconds at two updates a second.
+                clock[0] = 100.0 + tick / 2
+                window.show({"kind": "transfer", "message": f"{tick * 4096:,} bytes received",
+                             "stage": "Media transfer (mp4)", "percent": None, "finished": tick == 59})
+            self.assertEqual([call.args for call in announce.call_args_list], [(window.detail.hwnd,)] * 3)
+            self.assertEqual(window.detail.text(), f"{59 * 4096:,} bytes received")
+
+            window.show({"kind": "stage", "message": "", "stage": "Video transfer (1)"})
+            announce.reset_mock()
+            for percent in range(101):
+                window.show({"kind": "transfer", "message": f"{percent}%", "stage": "Video transfer (1)",
+                             "percent": percent, "finished": percent == 100})
+            self.assertEqual(announce.call_count, 4)
+
+    def test_worker_start_failure_offers_the_support_summary(self):
+        import win32_ui
+
+        window = self.window()
+        window.active = None
+        window.url.set_text("https://example.com/watch")
+        private = r"C:\Users\fixture-user\python.exe"
+        with patch("progress_window.RunWorker", side_effect=OSError(f"Cannot start {private}")), \
+                patch.object(win32_ui, "announce") as announce:
+            window.start()
+        self.assertIsNone(window.active)
+        self.assertEqual(window.status.text(), "Failed · Could not start the run. Try again. If it fails again, "
+                                               "choose Copy support summary and report the problem.")
+        announce.assert_any_call(window.status.hwnd)
+        self.assertTrue(window.copy_summary.enabled())
+        self.assertTrue(window.url.focused())
+        self.assertTrue(window.start_button.enabled())
+        summary = window.support_text()
+        self.assertIn("Outcome: Failed", summary)
+        self.assertIn("Error code: unexpected", summary)
+        self.assertIn("Failed stage: URL entry", summary)
+        self.assertNotIn("fixture-user", summary)
+        with patch.object(win32_ui, "set_clipboard_text") as clipboard:
+            window.copy_support_summary()
+        clipboard.assert_called_once_with(window.hwnd, summary)
+
+    def test_access_keys_of_hidden_controls_do_nothing(self):
+        import package_runtime
+
+        self.assertIsNone(package_runtime.ROOT)  # A source checkout has no Notices button.
+        window = self.window(show=True)
+        self.assertIsNone(window.notices)
+        folder = self.run_folder("page.dump")
+        window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump")})
+        window.show({"kind": "retry", "message": "No video was found after filtering", "allow_continue": False})
+        self.assertTrue(window.view.enabled() and not window.view.visible())
+        with patch("subprocess.Popen") as popen, patch("os.startfile") as startfile:
+            for char in "iothn":  # Notices, Continue, title list, View HTML, View rendered HTML.
+                with self.subTest(key=f"Alt+{char.upper()}"):
+                    self.alt_key(window, char)
+                    self.assertEqual(window.callback_errors, [])
+                    window.active.send.assert_not_called()
+                    self.assertFalse(window.details_open)
+            window.retry_unfiltered(answer="continue")  # Not offered for this retry.
+            window.active.send.assert_not_called()
+            popen.assert_not_called()
+            startfile.assert_not_called()
+            self.assertTrue(window.awaiting_retry)
+            # Shown controls still answer their keys.
+            self.alt_key(window, "e")
+            self.assertTrue(window.details_open)
+            self.alt_key(window, "h")
+            popen.assert_called_once_with(["notepad.exe", str(folder / "page.dump")])
+
+        with patch.object(package_runtime, "ROOT", Path(folder)):
+            packaged = self.window(show=True)
+        self.assertTrue(packaged.notices.visible() and packaged.notices.enabled())
 
 
 @unittest.skipUnless(os.name == "nt", "Windows UI Automation")

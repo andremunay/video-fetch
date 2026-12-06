@@ -266,6 +266,7 @@ def windows_build():
 
 TIMER_ID = 1
 POLL_MS = 75
+UNKNOWN_TOTAL_ANNOUNCE_SECONDS = 10
 URL_LABEL = "&Paste the link to a video page or video file"
 
 
@@ -282,8 +283,13 @@ class ProgressWindow:
         self.font = self.bold = None
         self.saved_focus = None
         self.laying_out = False
+        self.grow_pending = False
         self.required_height = self.minimum_width = self.detail_height = 0
         self.detail_width = 1
+        # Vertical scroll offset, and each control's top and height in the
+        # scrolled content, for windows too short for enlarged text.
+        self.scroll_y = self.line = 0
+        self.positions = {}
         self.hwnd = ui.create_top_level(self, self.CLASS_NAME, "Video Fetch", 0, 0)
         self.dpi = ui.window_dpi(self.hwnd)
         with ui.activated():
@@ -302,7 +308,8 @@ class ProgressWindow:
         self.submitted = ""
         self.stopping = False
         self.last_transfer = None
-        self.announced_bucket = None
+        self.announced_bucket = self.announced_at = None
+        self.result = None
         self.awaiting_retry = False
         self.choosing = False
         self.details_open = False
@@ -314,7 +321,7 @@ class ProgressWindow:
             # Honor the launcher's requested show state, as Start and shortcuts expect.
             ui.user32.ShowWindow(self.hwnd, ui.SW_SHOWDEFAULT)
             ui.user32.UpdateWindow(self.hwnd)
-        self.url.focus()
+        self.focus_control(self.url)
 
     # Controls are created in tab order. Each label precedes the field it names.
     def create_controls(self):
@@ -357,7 +364,8 @@ class ProgressWindow:
         self.open = button("Open &folder", self.open_folder, enabled=False)
         self.copy_summary = button("Cop&y support summary", self.copy_support_summary, enabled=False)
         self.details = button("Show d&etails", self.toggle_details)
-        self.notices = button("Not&ices", self.open_notices, visible=package_runtime.ROOT is not None)
+        # Notices ship only in the package. A source checkout has no button.
+        self.notices = button("Not&ices", self.open_notices) if package_runtime.ROOT is not None else None
         self.cancel = button("&Cancel", self.interrupt, enabled=False)
         self.format_label = ui.Control(child, "STATIC", "Selected format", ui.SS_LEFT | ui.SS_NOPREFIX)
         self.format = field(ui.ES_READONLY, visible=False)
@@ -369,18 +377,25 @@ class ProgressWindow:
                                   ui.ES_AUTOVSCROLL | ui.ES_READONLY, ui.WS_EX_CLIENTEDGE)
         self.history.send(0x00C5, 0x7FFFFFFE)  # EM_SETLIMITTEXT
         ui.tab_through.add(self.history.hwnd)
+        self.labels = {self.url.hwnd: self.url_label.hwnd, self.choice.hwnd: self.choice_label.hwnd,
+                       self.location.hwnd: self.location_label.hwnd, self.format.hwnd: self.format_label.hwnd,
+                       self.history.hwnd: self.history_label.hwnd}
         self.text_controls = [self.url_label, self.url, self.start_button, self.progress, self.detail, self.elapsed,
                               self.choice_label, self.choice, self.select_button, self.retry, self.continue_titles,
                               self.location_label, self.location, self.open_video, self.open, self.copy_summary,
-                              self.details, self.notices, self.cancel, self.format_label, self.format, self.view,
+                              self.details, self.cancel, self.format_label, self.format, self.view,
                               self.rendered_view, self.history_label, self.history]
+        if self.notices:
+            self.text_controls.append(self.notices)
 
     # Window procedure ------------------------------------------------------
     def handle_message(self, message, wparam, lparam):
         if message == ui.WM_COMMAND:
             ident, notification = wparam & 0xFFFF, (wparam >> 16) & 0xFFFF
             if lparam and notification == ui.BN_CLICKED and ident in self.handlers:
-                self.handlers[ident]()
+                # Only a shown button acts, whatever routed the click to it.
+                if ui.user32.GetWindowLongW(lparam, -16) & ui.WS_VISIBLE and ui.user32.IsWindowEnabled(lparam):
+                    self.handlers[ident]()
                 return 0
             if not lparam and ident == ui.IDOK and self.ready:
                 # Enter activates the focused button, starts from the URL and
@@ -400,12 +415,24 @@ class ProgressWindow:
                 self.poll()
             return 0
         if message == ui.WM_SIZE and self.ready:
-            self.layout()
+            # A minimized window has no client area. Keep the last layout for restore.
+            if wparam != ui.SIZE_MINIMIZED:
+                self.layout(grow=self.grow_pending)
             return 0
         if message == ui.WM_GETMINMAXINFO and self.ready:
             info = ui.MINMAXINFO.from_address(lparam)
             width, height = ui.outer_size(self.hwnd, self.minimum_width, self.required_height)
-            info.ptMinTrackSize.x, info.ptMinTrackSize.y = width, min(height, info.ptMaxTrackSize.y or height)
+            # Content taller than the work area scrolls instead of leaving the screen.
+            area = ui.work_area(self.hwnd)
+            height = min(height, area.bottom - area.top, info.ptMaxTrackSize.y or height)
+            info.ptMinTrackSize.x, info.ptMinTrackSize.y = width, height
+            return 0
+        if message == ui.WM_VSCROLL and not lparam:
+            self.handle_scroll(wparam & 0xFFFF)
+            return 0
+        if message == ui.WM_MOUSEWHEEL and self.scrollable():
+            delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
+            self.scroll_to(self.scroll_y - round(delta * 3 * self.line / 120))
             return 0
         if message == ui.WM_DPICHANGED:
             self.dpi = wparam & 0xFFFF
@@ -437,6 +464,7 @@ class ProgressWindow:
                     and ui.user32.IsWindowEnabled(target)):
                 target = self.url.hwnd
             ui.user32.SetFocus(target)
+            self.ensure_visible(target)
             return 0
         if message == ui.WM_CLOSE:
             self.close()
@@ -487,14 +515,24 @@ class ProgressWindow:
         height = self.required_height + line * 6
         outer_width, outer_height = ui.outer_size(self.hwnd, width, height)
         outer_height = min(outer_height, area.bottom - area.top - self.scaled(20))
-        ui.user32.SetWindowPos(self.hwnd, None, area.left + self.scaled(60), area.top + self.scaled(40),
-                               outer_width, outer_height, ui.SWP_NOZORDER | ui.SWP_NOACTIVATE)
+        self.laying_out = True
+        try:
+            ui.user32.SetWindowPos(self.hwnd, None, area.left + self.scaled(60), area.top + self.scaled(40),
+                                   outer_width, outer_height, ui.SWP_NOZORDER | ui.SWP_NOACTIVATE)
+            self.fit_in_work_area()
+        finally:
+            self.laying_out = False
         self.layout()
 
-    def layout(self, *, apply=True, width=None, grow=False):
+    def layout(self, *, apply=True, width=None, grow=False, _depth=0):
         if self.laying_out or not self.font:
             return
         client_width, client_height = ui.client_size(self.hwnd)
+        if apply and (ui.user32.IsIconic(self.hwnd) or client_width <= 0 or client_height <= 0):
+            # Measuring a minimized window's empty client would replace the
+            # minimum size with a huge one. Lay out again when it is restored.
+            self.grow_pending = self.grow_pending or grow
+            return
         width = width or client_width
         pad, gap, small = self.scaled(12), self.scaled(8), self.scaled(4)
         inner = max(width - 2 * pad, 1)
@@ -567,7 +605,7 @@ class ProgressWindow:
             if self.location.visible():
                 y = field_row(self.location_label, self.location, None, y) + gap
             actions = [self.open_video, self.open, self.copy_summary, self.details]
-            if package_runtime.ROOT is not None:
+            if self.notices:
                 actions.append(self.notices)
             y = flow(actions + [self.cancel], y) + gap
             if self.details_open:
@@ -581,28 +619,128 @@ class ProgressWindow:
             self.minimum_width = max(self.scaled(260), max(button_width(c) for c in actions) + 2 * pad)
             history_height = max(client_height - y - pad, minimum_history)
             places.append((self.history, pad, y, inner, history_height))
+        self.line = line
         if not apply:
             return
+        self.grow_pending = False
+        if _depth < 3:
+            # Growing the window or showing or hiding the scroll bar changes the
+            # client size. Lay out again at the new size.
+            if grow and self.required_height > client_height and self.grow_window(client_width):
+                return self.layout(_depth=_depth + 1)
+            if self.update_scroll(client_height) != (client_width, client_height):
+                return self.layout(_depth=_depth + 1)
+        self.positions = {control.hwnd: (top, height) for control, _, top, _, height in places}
         self.laying_out = True
         try:
             for control, x, top, size, height in places:
                 if control is self.choice:
                     height += line * 10  # Room for the dropped list.
-                control.place(x, top, size, height)
+                control.place(x, top - self.scroll_y, size, height)
         finally:
             self.laying_out = False
         # Sibling controls do not clip each other, so a control moved over a
         # sibling that has not moved yet can keep stale pixels. Repaint them all.
         ui.user32.RedrawWindow(self.hwnd, None, None, ui.RDW_INVALIDATE | ui.RDW_ERASE | ui.RDW_ALLCHILDREN)
-        if grow and self.required_height > client_height:
-            area = ui.work_area(self.hwnd)
-            rect = ui.w.RECT()
-            ui.user32.GetWindowRect(self.hwnd, ctypes.byref(rect))
-            _, outer_height = ui.outer_size(self.hwnd, client_width, self.required_height)
-            outer_height = min(outer_height, area.bottom - rect.top)
-            if outer_height > rect.bottom - rect.top:
-                ui.user32.SetWindowPos(self.hwnd, None, 0, 0, rect.right - rect.left, outer_height,
-                                       ui.SWP_NOZORDER | ui.SWP_NOACTIVATE | ui.SWP_NOMOVE)
+
+    def grow_window(self, client_width):
+        """Grow toward the required height within the work area. Return whether the size changed."""
+        if ui.user32.IsZoomed(self.hwnd):
+            return False
+        area = ui.work_area(self.hwnd)
+        rect = ui.w.RECT()
+        ui.user32.GetWindowRect(self.hwnd, ctypes.byref(rect))
+        _, outer_height = ui.outer_size(self.hwnd, client_width, self.required_height)
+        outer_height = min(outer_height, area.bottom - area.top)
+        if outer_height <= rect.bottom - rect.top:
+            return False
+        self.laying_out = True
+        try:
+            ui.user32.SetWindowPos(self.hwnd, None, 0, 0, rect.right - rect.left, outer_height,
+                                   ui.SWP_NOZORDER | ui.SWP_NOACTIVATE | ui.SWP_NOMOVE)
+            self.fit_in_work_area()
+        finally:
+            self.laying_out = False
+        return True
+
+    def fit_in_work_area(self):
+        # Move up just enough that the bottom edge, and the controls there, stay on screen.
+        area = ui.work_area(self.hwnd)
+        rect = ui.w.RECT()
+        ui.user32.GetWindowRect(self.hwnd, ctypes.byref(rect))
+        top = max(min(rect.top, area.bottom - (rect.bottom - rect.top)), area.top)
+        if top != rect.top:
+            ui.user32.SetWindowPos(self.hwnd, None, rect.left, top, 0, 0,
+                                   ui.SWP_NOZORDER | ui.SWP_NOACTIVATE | ui.SWP_NOSIZE)
+
+    def update_scroll(self, client_height):
+        """Show a scroll bar only when the content is taller than the client. Return the new client size."""
+        self.scroll_y = min(max(self.scroll_y, 0), max(self.required_height - client_height, 0))
+        info = ui.SCROLLINFO(cbSize=ctypes.sizeof(ui.SCROLLINFO), fMask=ui.SIF_RANGE | ui.SIF_PAGE | ui.SIF_POS,
+                             nMin=0, nMax=max(self.required_height - 1, 0), nPage=client_height, nPos=self.scroll_y)
+        self.laying_out = True
+        try:
+            # Without SIF_DISABLENOSCROLL the bar hides when the page covers the range.
+            ui.user32.SetScrollInfo(self.hwnd, ui.SB_VERT, ctypes.byref(info), True)
+        finally:
+            self.laying_out = False
+        return ui.client_size(self.hwnd)
+
+    def scrollable(self):
+        return self.required_height > ui.client_size(self.hwnd)[1]
+
+    def scroll_to(self, y):
+        limit = max(self.required_height - ui.client_size(self.hwnd)[1], 0)
+        y = min(max(int(y), 0), limit)
+        if y != self.scroll_y:
+            self.scroll_y = y
+            self.layout()
+
+    def handle_scroll(self, request):
+        _, client_height = ui.client_size(self.hwnd)
+        line = self.line or self.scaled(16)
+        if request in (ui.SB_THUMBTRACK, ui.SB_THUMBPOSITION):
+            info = ui.SCROLLINFO(cbSize=ctypes.sizeof(ui.SCROLLINFO), fMask=ui.SIF_TRACKPOS)
+            ui.user32.GetScrollInfo(self.hwnd, ui.SB_VERT, ctypes.byref(info))
+            self.scroll_to(info.nTrackPos)
+            return
+        targets = {ui.SB_LINEUP: self.scroll_y - line, ui.SB_LINEDOWN: self.scroll_y + line,
+                   ui.SB_PAGEUP: self.scroll_y - client_height + line,
+                   ui.SB_PAGEDOWN: self.scroll_y + client_height - line,
+                   ui.SB_TOP: 0, ui.SB_BOTTOM: self.required_height}
+        if request in targets:
+            self.scroll_to(targets[request])
+
+    def ensure_visible(self, hwnd):
+        """Scroll the focused control fully into view."""
+        while hwnd and hwnd not in self.positions and ui.user32.IsChild(self.hwnd, hwnd):
+            hwnd = ui.user32.GetAncestor(hwnd, 1)  # GA_PARENT, for a control's own child window
+        if hwnd not in self.positions:
+            return
+        top, height = self.positions[hwnd]
+        label = self.labels.get(hwnd)
+        _, client_height = ui.client_size(self.hwnd)
+        margin = self.scaled(4)
+        if label in self.positions and top + height - self.positions[label][0] + 2 * margin <= client_height:
+            # Show the field's label with it when both fit.
+            height += top - self.positions[label][0]
+            top = self.positions[label][0]
+        if top - margin < self.scroll_y or height + 2 * margin > client_height:
+            self.scroll_to(top - margin)
+        elif top + height + margin > self.scroll_y + client_height:
+            self.scroll_to(top + height + margin - client_height)
+
+    def focus_moved(self, hwnd):
+        # Called after a key moved focus, such as Tab or an access key.
+        if ui.user32.IsChild(self.hwnd, hwnd):
+            self.saved_focus = hwnd
+            self.ensure_visible(hwnd)
+
+    def focus_control(self, control):
+        """Focus a control, remember it for reactivation and bring it into view."""
+        control.focus()
+        self.saved_focus = control.hwnd
+        self.ensure_visible(control.hwnd)
 
     def refresh_layout(self):
         self.layout(grow=True)
@@ -615,11 +753,14 @@ class ProgressWindow:
 
     def set_detail(self, text, *, announce=False):
         if self.detail.set_text(text) and self.font:
-            with ui.Measure(self.hwnd) as measure:
-                measure.use(self.font)
-                height = max(measure.wrapped_height(text, self.detail_width), measure.line_height())
-            if height != self.detail_height:
-                self.refresh_layout()
+            if ui.user32.IsIconic(self.hwnd):
+                self.grow_pending = True  # Measure and lay out when the window is restored.
+            else:
+                with ui.Measure(self.hwnd) as measure:
+                    measure.use(self.font)
+                    height = max(measure.wrapped_height(text, self.detail_width), measure.line_height())
+                if height != self.detail_height:
+                    self.refresh_layout()
         if announce:
             ui.announce(self.detail.hwnd)
 
@@ -632,7 +773,7 @@ class ProgressWindow:
     def keep_focus(self, *controls, fallback=None):
         focus = ui.user32.GetFocus()
         if any(focus == control.hwnd for control in controls):
-            (fallback or self.url).focus()
+            self.focus_control(fallback or self.url)
 
     def set_enabled(self, control, flag, *, fallback=None):
         if not flag:
@@ -661,9 +802,9 @@ class ProgressWindow:
             return
         self.history.set_text("")
         self.folder = self.html = self.rendered = self.video = None
-        self.last_transfer = self.outcome = self.code = self.formats = self.input_kind = None
+        self.last_transfer = self.outcome = self.code = self.formats = self.input_kind = self.result = None
         self.discovering_since = None
-        self.announced_bucket = None
+        self.announced_bucket = self.announced_at = None
         self.elapsed.set_text("")
         self.set_detail("")
         self.set_progress(0)
@@ -680,8 +821,14 @@ class ProgressWindow:
         try:
             self.active = RunWorker(self.submitted)
         except OSError as error:
-            self.set_status("Could not start the run")
-            self.log(str(error))
+            # A terminal failure like any other, so the summary can be copied.
+            # Only the structured outcome reaches the summary, not this error text.
+            self.log(f"Could not start the run: {error}")
+            self.outcome, self.code, self.result = "error", "unexpected", "Failed"
+            self.finished_once = True
+            self.copy_summary.enable(True)
+            self.set_status(f"Failed · Could not start the run. {next_action(self.code)}")
+            self.focus_control(self.url)
             return
         self.url.send(ui.EM_SETREADONLY, 1)
         self.cancel.enable(True)
@@ -699,7 +846,7 @@ class ProgressWindow:
         for control in (self.choice_label, self.choice, self.select_button):
             control.show(True)
         self.refresh_layout()
-        self.choice.focus()
+        self.focus_control(self.choice)
 
     def hide_choices(self):
         self.choosing = False
@@ -724,6 +871,8 @@ class ProgressWindow:
         self.refresh_layout()
 
     def retry_unfiltered(self, *, answer=True):
+        if answer == "continue" and not self.continue_titles.visible():
+            return  # Continuing was not offered for this retry.
         if self.awaiting_retry and self.active and not self.stopping:
             self.hide_retry()
             try:
@@ -764,7 +913,7 @@ class ProgressWindow:
             self.input_kind = "direct media"
         if stage := event.get("stage"):
             if stage != self.stage:
-                self.announced_bucket = None
+                self.announced_bucket = self.announced_at = None
             self.stage = stage
             if stage in {"Static discovery", "Browser discovery"}:
                 if self.discovering_since is None:
@@ -777,10 +926,19 @@ class ProgressWindow:
             percent = event["percent"]
             self.set_progress(percent)
             # Announce transfers only at coarse quarter steps, never per tick.
-            bucket = None if percent is None else int(percent // 25)
-            announce = bucket is not None and bucket > (self.announced_bucket or 0)
-            if announce:
-                self.announced_bucket = bucket
+            # Without a known total, announce the byte count now and then.
+            if percent is None:
+                now = monotonic()
+                if self.announced_at is None:
+                    self.announced_at = now
+                announce = event["finished"] or now - self.announced_at >= UNKNOWN_TOTAL_ANNOUNCE_SECONDS
+                if announce:
+                    self.announced_at = now
+            else:
+                bucket = int(percent // 25)
+                announce = bucket > (self.announced_bucket or 0)
+                if announce:
+                    self.announced_bucket = bucket
             self.set_detail(message, announce=announce)
             if self.last_transfer != self.stage or event["finished"]:
                 self.log(message)
@@ -799,7 +957,7 @@ class ProgressWindow:
             self.retry.show(True)
             self.continue_titles.show(bool(event.get("allow_continue")))
             self.refresh_layout()
-            self.retry.focus()
+            self.focus_control(self.retry)
         if kind in {"error", "cancelled", "success"}:
             self.outcome = kind
             self.set_enabled(self.cancel, False)
@@ -838,6 +996,9 @@ class ProgressWindow:
         self.finished_once = True
         focus = self.url
         succeeded = self.outcome == "success" and code == 0
+        cancelled = not succeeded and (self.stopping or self.outcome == "cancelled")
+        # The window and the support summary report this one result.
+        self.result = "Completed" if succeeded else "Cancelled" if cancelled else "Failed"
         if succeeded:
             self.set_progress(100)
             self.format.set_text(self.formats or "")
@@ -848,8 +1009,7 @@ class ProgressWindow:
                     focus = self.open_video
             self.set_status("Verified · Download complete")
         else:
-            cancelled = self.stopping or self.outcome == "cancelled"
-            result = "Cancelled" if cancelled else "Failed"
+            result = self.result
             self.log(f"{result} during {self.stage}. Run incomplete.")
             if self.outcome is None and not cancelled:
                 self.log(f"The worker stopped with exit code {code}.")
@@ -880,7 +1040,7 @@ class ProgressWindow:
                 self.show_location("Run folder", self.folder)
         self.copy_summary.enable(True)
         self.refresh_layout()
-        focus.focus()
+        self.focus_control(focus)
 
     def interrupt(self):
         if self.active and not self.stopping:
@@ -914,12 +1074,7 @@ class ProgressWindow:
         self.refresh_layout()
 
     def support_text(self):
-        if self.outcome == "success" and self.video:
-            outcome = "Completed"
-        elif self.stopping or self.outcome == "cancelled":
-            outcome = "Cancelled"
-        else:
-            outcome = "Failed"
+        outcome = self.result or ("Cancelled" if self.stopping or self.outcome == "cancelled" else "Failed")
         if self.code == "invalid-url":
             input_kind = "invalid"
         else:
@@ -949,6 +1104,8 @@ class ProgressWindow:
             self.log(f"Could not open HTML: {error}")
 
     def open_notices(self):
+        if package_runtime.ROOT is None:
+            return
         try:
             os.startfile(package_runtime.ROOT / "Notices")
         except OSError as error:

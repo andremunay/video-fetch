@@ -26,6 +26,7 @@ WM_SETTEXT, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETFONT = 0x000C, 0x000D, 0x000E, 0
 WM_SETTINGCHANGE, WM_GETMINMAXINFO, WM_COMMAND, WM_TIMER = 0x001A, 0x0024, 0x0111, 0x0113
 WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_QUIT = 0x0133, 0x0138, 0x02E0, 0x0012
 WM_THEMECHANGED, WM_SYSCOLORCHANGE, WM_KEYDOWN, WM_NEXTDLGCTL = 0x031A, 0x0015, 0x0100, 0x0028
+WM_CHAR, WM_SYSKEYDOWN, WM_SYSCHAR, WM_VSCROLL, WM_MOUSEWHEEL = 0x0102, 0x0104, 0x0106, 0x0115, 0x020A
 WS_OVERLAPPEDWINDOW, WS_CHILD, WS_VISIBLE, WS_TABSTOP = 0x00CF0000, 0x40000000, 0x10000000, 0x00010000
 WS_VSCROLL, WS_BORDER, WS_DISABLED, WS_CLIPCHILDREN, WS_GROUP = 0x00200000, 0x00800000, 0x08000000, 0x02000000, 0x00020000
 WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT = 0x00000200, 0x00010000
@@ -37,10 +38,13 @@ CBS_DROPDOWNLIST = 0x0003
 CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL = 0x0143, 0x0147, 0x014B, 0x014E
 CB_SETMINVISIBLE, CB_GETDROPPEDSTATE = 0x1701, 0x0157
 PBM_SETRANGE32, PBM_SETPOS = 0x0406, 0x0402
+SB_VERT, SIF_RANGE, SIF_PAGE, SIF_POS, SIF_TRACKPOS = 1, 0x0001, 0x0002, 0x0004, 0x0010
+SB_LINEUP, SB_LINEDOWN, SB_PAGEUP, SB_PAGEDOWN, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_BOTTOM = range(8)
+SIZE_MINIMIZED = 1
 BN_CLICKED = 0
 IDOK = 1
 SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SW_SHOWDEFAULT = 0, 5, 1, 4, 10
-SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOMOVE = 0x0004, 0x0010, 0x0002
+SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOMOVE = 0x0001, 0x0004, 0x0010, 0x0002
 COLOR_WINDOW, COLOR_WINDOWTEXT = 5, 8
 RDW_INVALIDATE, RDW_ERASE, RDW_ALLCHILDREN = 0x0001, 0x0004, 0x0080
 SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA = 0x0029, 0x0030
@@ -95,6 +99,11 @@ class MINMAXINFO(ctypes.Structure):
                 ("ptMinTrackSize", w.POINT), ("ptMaxTrackSize", w.POINT)]
 
 
+class SCROLLINFO(ctypes.Structure):
+    _fields_ = [("cbSize", w.UINT), ("fMask", w.UINT), ("nMin", ctypes.c_int), ("nMax", ctypes.c_int),
+                ("nPage", w.UINT), ("nPos", ctypes.c_int), ("nTrackPos", ctypes.c_int)]
+
+
 class MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
 
@@ -139,6 +148,10 @@ _signature(user32.UpdateWindow, w.BOOL, w.HWND)
 _signature(user32.IsWindow, w.BOOL, w.HWND)
 _signature(user32.IsWindowVisible, w.BOOL, w.HWND)
 _signature(user32.IsWindowEnabled, w.BOOL, w.HWND)
+_signature(user32.IsIconic, w.BOOL, w.HWND)
+_signature(user32.IsZoomed, w.BOOL, w.HWND)
+_signature(user32.SetScrollInfo, ctypes.c_int, w.HWND, ctypes.c_int, ctypes.POINTER(SCROLLINFO), w.BOOL)
+_signature(user32.GetScrollInfo, w.BOOL, w.HWND, ctypes.c_int, ctypes.POINTER(SCROLLINFO))
 _signature(user32.EnableWindow, w.BOOL, w.HWND, w.BOOL)
 _signature(user32.SetWindowTextW, w.BOOL, w.HWND, w.LPCWSTR)
 _signature(user32.GetWindowTextW, ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
@@ -227,7 +240,8 @@ _creating = threading.local()
 # Read-only multiline edits keep Tab for themselves. Move focus past them so
 # keyboard users are never trapped in the activity log.
 tab_through = set()
-VK_TAB, VK_SHIFT = 0x09, 0x10
+VK_TAB, VK_SHIFT, VK_ESCAPE = 0x09, 0x10, 0x1B
+KEYBOARD_MESSAGES = {WM_KEYDOWN, WM_CHAR, WM_SYSKEYDOWN, WM_SYSCHAR}
 
 
 def set_dpi_awareness():
@@ -398,6 +412,11 @@ class Control:
                                            w.HMENU(ident), HINSTANCE, None)
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
+        # Hidden controls are also disabled, so the dialog manager never routes
+        # an access key or Enter to them. This is the state to restore on show.
+        self.wanted_enabled = not style & WS_DISABLED
+        if not style & WS_VISIBLE:
+            user32.EnableWindow(self.hwnd, False)
 
     def text(self):
         length = user32.GetWindowTextLengthW(self.hwnd)
@@ -412,17 +431,24 @@ class Control:
         return False
 
     def enabled(self):
-        return bool(user32.IsWindowEnabled(self.hwnd))
+        # Whether the control is available when shown. A hidden control is
+        # also disabled in Windows until it is shown again.
+        return self.wanted_enabled
 
     def enable(self, flag=True):
-        user32.EnableWindow(self.hwnd, bool(flag))
+        self.wanted_enabled = bool(flag)
+        user32.EnableWindow(self.hwnd, self.wanted_enabled and self.visible())
 
     def visible(self):
         # The control's own state, even while its top-level window is hidden.
         return bool(user32.GetWindowLongW(self.hwnd, -16) & WS_VISIBLE)
 
     def show(self, flag=True):
+        if not flag:
+            user32.EnableWindow(self.hwnd, False)
         user32.ShowWindow(self.hwnd, SW_SHOW if flag else SW_HIDE)
+        if flag:
+            user32.EnableWindow(self.hwnd, self.wanted_enabled)
 
     def focus(self):
         user32.SetFocus(self.hwnd)
@@ -594,13 +620,36 @@ def pump(hwnd):
 
 
 def dispatch(hwnd, message):
-    if message.message == WM_KEYDOWN and message.wParam == VK_TAB and message.hWnd in tab_through:
-        parent = user32.GetAncestor(message.hWnd, 1)  # GA_PARENT
-        backward = user32.GetKeyState(VK_SHIFT) < 0
-        target = user32.GetNextDlgTabItem(parent, message.hWnd, backward)
-        if target:
-            user32.SetFocus(target)
-        return
+    keyboard = message.message in KEYBOARD_MESSAGES
+    before = user32.GetFocus() if keyboard else None
+    _dispatch(hwnd, message)
+    if keyboard:
+        # Tab, Shift+Tab and access keys move focus inside the dialog manager.
+        # Let the window bring the newly focused control into view.
+        after = user32.GetFocus()
+        window = _windows.get(hwnd)
+        if after and after != before and window is not None and hasattr(window, "focus_moved"):
+            try:
+                window.focus_moved(after)
+            except Exception:
+                window.callback_errors.append(traceback.format_exc())
+                if sys.stderr:
+                    traceback.print_exc()
+
+
+def _dispatch(hwnd, message):
+    if message.hWnd in tab_through:
+        if message.message == WM_KEYDOWN and message.wParam == VK_TAB:
+            parent = user32.GetAncestor(message.hWnd, 1)  # GA_PARENT
+            backward = user32.GetKeyState(VK_SHIFT) < 0
+            target = user32.GetNextDlgTabItem(parent, message.hWnd, backward)
+            if target:
+                user32.SetFocus(target)
+            return
+        if message.message in (WM_KEYDOWN, WM_CHAR) and message.wParam == VK_ESCAPE:
+            # A multiline edit sends WM_CLOSE to its dialog on Escape. In the
+            # activity log that would end a running download, so ignore it.
+            return
     if hwnd and user32.IsWindow(hwnd) and user32.IsDialogMessageW(hwnd, ctypes.byref(message)):
         return
     user32.TranslateMessage(ctypes.byref(message))
