@@ -42,6 +42,8 @@ def discover_vimeo(url, video_id, rendered_path):
             for channel in ("chrome", "msedge"):
                 try:
                     browser = await driver.chromium.launch(channel=channel, headless=False)
+                    name = "Google Chrome" if channel == "chrome" else "Microsoft Edge"
+                    report("note", f"{name} opened the signed-out Vimeo player window.")
                     break
                 except api.Error:
                     continue

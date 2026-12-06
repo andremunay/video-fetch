@@ -1,0 +1,42 @@
+[
+  {
+    "name": "core.msi",
+    "sha256": "17015d877ea07d71f2da6a57dd3c2f94f737dee503f28c87f35f700251896e94",
+    "url": "https://www.python.org/ftp/python/3.14.6/amd64/core.msi"
+  },
+  {
+    "name": "exe.msi",
+    "sha256": "7b582d761fa0bd491d46bf143164ecf50ed090b657c9b28e9fb97b42993e4ed4",
+    "url": "https://www.python.org/ftp/python/3.14.6/amd64/exe.msi"
+  },
+  {
+    "name": "lib.msi",
+    "sha256": "2ef284bcad45387e63f98e23ad057604af146d02f71d99157003f6c8dec9b5cb",
+    "url": "https://www.python.org/ftp/python/3.14.6/amd64/lib.msi"
+  },
+  {
+    "name": "tcltk.msi",
+    "sha256": "dab0df06908825a607867acc0f79223263b00677149accfb44554678cb8b9378",
+    "url": "https://www.python.org/ftp/python/3.14.6/amd64/tcltk.msi"
+  },
+  {
+    "name": "playwright-1.65.2-py3-none-win_amd64.whl",
+    "sha256": "d0aec9e1c97b6f497f3d9f2ad6e1b7f299968e61239d71f100298b0690f3c776",
+    "url": "https://files.pythonhosted.org/packages/51/9b/f071a3f3250017941a9d0ae27b8fe4deb141ce37b6b9fa176ff5bf8f34df/playwright-1.65.2-py3-none-win_amd64.whl"
+  },
+  {
+    "name": "greenlet-3.5.6-cp314-cp314-win_amd64.whl",
+    "sha256": "f8f0bd690e1a41294ac87905e8121c81a3761ec2583c768f13467428606c8c7a",
+    "url": "https://files.pythonhosted.org/packages/c9/9e/019642432e6ae283301df1361227d47610709d2dc69a38f95edef266d713/greenlet-3.5.6-cp314-cp314-win_amd64.whl"
+  },
+  {
+    "name": "truststore-0.10.5-py3-none-any.whl",
+    "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c",
+    "url": "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl"
+  },
+  {
+    "name": "yt-dlp.exe",
+    "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe"
+  }
+]

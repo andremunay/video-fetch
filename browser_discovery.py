@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 from browser_download import BrowserMP4, discover_in_session
 from hls_body import MAX_MANIFEST_BYTES
+import package_runtime
 from progress_events import report
 from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
 from video_fetch import (AD_FILENAME_STEMS, AD_MEDIA_EXTENSIONS, AD_PATH_COMPONENTS, Candidate, GENERIC_TYPES,
@@ -1271,6 +1272,31 @@ async def playwright_driver(api):
             await asyncio.wait([startup], timeout=0.5)
 
 
+async def launch_browser(chromium, browser_error, timeout):
+    if package_runtime.ROOT:
+        for channel, name in (("msedge", "Microsoft Edge"), ("chrome", "Google Chrome")):
+            try:
+                # Leave time for the other channel and discovery if startup stalls.
+                browser = await chromium.launch(channel=channel, timeout=min(5000, timeout * 250))
+            except browser_error:
+                continue
+            report("note", f"{name} opened")
+            return browser
+        raise BrowserDiscoveryError("Install or repair Microsoft Edge or Google Chrome, then retry. "
+                                   "Choose View HTML to open the saved original page.")
+
+    try:
+        browser = await chromium.launch()
+    except browser_error as error:
+        if "Executable doesn't exist" in str(error):
+            raise BrowserDiscoveryError(
+                f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell'
+            ) from None
+        raise
+    report("note", "Chromium opened")
+    return browser
+
+
 async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_filter=None, retain=None):
     media = ObservedMedia(ad_filter)
     driver = AsyncExitStack()
@@ -1490,15 +1516,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
         nonlocal browser, page, context, rendered_html, stage
         playwright = await driver.enter_async_context(playwright_driver(playwright_api))
         stage = "launching Chromium"
-        try:
-            browser = await playwright.chromium.launch()
-        except browser_error as error:
-            if "Executable doesn't exist" in str(error):
-                raise BrowserDiscoveryError(
-                    f'Chromium is missing. Run "{sys.executable}" -m playwright install chromium --only-shell'
-                ) from None
-            raise
-        report("note", "Chromium opened")
+        browser = await launch_browser(playwright.chromium, browser_error, timeout)
         stage = "setting up browser observation"
         context = await browser.new_context()
         await context.expose_binding("__videoFetchBody", player_body)

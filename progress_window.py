@@ -14,6 +14,7 @@ import tkinter as tk
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
+import package_runtime
 from process_output import output_lines
 from progress_events import event_sink, report
 from video_fetch import candidate_label, run
@@ -93,7 +94,7 @@ class RunWorker:
         env = {**os.environ, **dict.fromkeys(("TMP", "TEMP", "TMPDIR"), self.scratch.name),
                "PYTHONIOENCODING": "utf-8"}
         try:
-            self.process = subprocess.Popen([python, "-u", __file__, "--worker"], stdin=subprocess.PIPE,
+            self.process = subprocess.Popen([python, "-B", "-u", str(Path(__file__).resolve()), "--worker"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
                                             env=env, creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError:
@@ -207,6 +208,8 @@ class ProgressWindow:
         self.rendered_view.grid(row=0, column=1, padx=(6, 0))
         self.open = ttk.Button(actions, text="Open folder", command=self.open_folder, state="disabled")
         self.open.grid(row=0, column=2, padx=6)
+        if package_runtime.ROOT:
+            ttk.Button(actions, text="Notices", command=self.open_notices).grid(row=0, column=3, sticky="w")
         self.cancel = ttk.Button(actions, text="Cancel", command=self.interrupt, state="disabled")
         self.cancel.grid(row=0, column=4)
         self.active = None
@@ -397,6 +400,12 @@ class ProgressWindow:
         except OSError as error:
             self.log(f"Could not open HTML: {error}")
 
+    def open_notices(self):
+        try:
+            os.startfile(package_runtime.ROOT / "Notices")
+        except OSError as error:
+            self.log(f"Could not open notices: {error}")
+
     def open_folder(self):
         try:
             os.startfile(self.folder)
@@ -411,6 +420,7 @@ def create_window():
 
 
 if __name__ == "__main__":
+    package_runtime.configure_environment()
     if sys.argv[1:] == ["--worker"]:
         sys.exit(worker())
     create_window().mainloop()
