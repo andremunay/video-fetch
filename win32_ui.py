@@ -42,6 +42,7 @@ IDOK = 1
 SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SW_SHOWDEFAULT = 0, 5, 1, 4, 10
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOMOVE = 0x0004, 0x0010, 0x0002
 COLOR_WINDOW, COLOR_WINDOWTEXT = 5, 8
+RDW_INVALIDATE, RDW_ERASE, RDW_ALLCHILDREN = 0x0001, 0x0004, 0x0080
 SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA = 0x0029, 0x0030
 CW_USEDEFAULT = -0x80000000
 PM_REMOVE = 0x0001
@@ -147,6 +148,7 @@ _signature(user32.PostMessageW, w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 _signature(user32.SetWindowPos, w.BOOL, w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
            w.UINT)
 _signature(user32.MoveWindow, w.BOOL, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.BOOL)
+_signature(user32.RedrawWindow, w.BOOL, w.HWND, ctypes.c_void_p, ctypes.c_void_p, w.UINT)
 _signature(user32.GetClientRect, w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
 _signature(user32.GetWindowRect, w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
 _signature(user32.SetFocus, w.HWND, w.HWND)

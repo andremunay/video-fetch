@@ -591,6 +591,9 @@ class ProgressWindow:
                 control.place(x, top, size, height)
         finally:
             self.laying_out = False
+        # Sibling controls do not clip each other, so a control moved over a
+        # sibling that has not moved yet can keep stale pixels. Repaint them all.
+        ui.user32.RedrawWindow(self.hwnd, None, None, ui.RDW_INVALIDATE | ui.RDW_ERASE | ui.RDW_ALLCHILDREN)
         if grow and self.required_height > client_height:
             area = ui.work_area(self.hwnd)
             rect = ui.w.RECT()
