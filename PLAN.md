@@ -274,6 +274,54 @@ The revised Windows build produced both MSIX files. Forced signing and certifica
 
 **Verify** From the installed app, complete the single-video, two-title and no-media fixtures using only the keyboard. Repeat the main flow with Windows Narrator and enlarged text. Record the announced field, choices, progress and final status, the file opened by each success action, and the available HTML on failure. Use a fixture URL with a recognizable dummy token and verify the copied summary omits it.
 
+**Implementation status, December 6, 2026**
+
+Implemented at `cb1c5347441e18c65ed78a9ff1a9788ecca8c62a` on Windows 11 x64 build 26200 with Python 3.14.6. The Tk window exposed only 17 unnamed panes to UI Automation, so the progress window now uses standard Win32 controls through ctypes. The worker protocol, job containment and cancellation are unchanged. The checks below ran from source and from the unpacked build layout on the development host. The installed-package checks in **Still pending** have not run.
+
+- **Field and controls.** A native UI Automation dump of the source window (`pyw -3 progress_window.py`, read with `tests/uia_probe.py`) listed the URL field as Edit **Paste the link to a video page or video file**, access key Alt+P, keyboard focusable. It listed named buttons **Download**, **Open video**, **Open folder**, **Copy support summary**, **Show details** and **Cancel**. The ProgressBar was named **Download progress**, and the status Text had LiveSetting 1 (polite). After a title list arrived, the dump showed a focusable ComboBox named **Choose a title** and a **Download title** button.
+- **Announcements.** Dynamic Annotation sets the polite live setting on the status and transfer lines. Each change raises `EVENT_OBJECT_LIVEREGIONCHANGED`. A WinEvent hook recorded two status announcements and four transfer announcements for 101 progress updates. The transfer announcements came at 25, 50, 75 and 100 percent.
+- **Keyboard runs from source.** The source window started without taking the foreground. The driver posted access-key, character, Enter and arrow messages to the window's focused control, and the window's own `IsDialogMessage` loop processed them. Run folders are under `D:\Libraries\Downloads\Video Fetch`.
+
+| Input and keys | Announced status and focus | Result |
+| --- | --- | --- |
+| Alt+P, typed `http://127.0.0.1:55978/direct.mp4`, Enter | **Starting**, **Page retrieval**, **Preparing download**, **Media transfer (mp4)**, its 100% line, **FFmpeg verification**, **Verified · Download complete**. Focus moved to **Open video**. | **Saved video** showed `2026-12-06_14-30-05_b1ayogcb\video.mp4`, the path **Open video** opens. 256×144 H.264/AAC, 2.000 s. |
+| Alt+P, typed `/choice`, Enter, Down, Enter | **Title selection**, then **Choose a title** with focus on the ComboBox at **Unused short**. Down selected **Selected feature [HLS master]**. Focus went to **Cancel**, then to **Open video** after **Verified · Download complete**. | `2026-12-06_14-30-12_531lfw3t\video.mp4`, 128×72 H.264/AAC, 2.187683 s. The 184-byte `page.dump` matched fixture SHA-256 `97fc64d6217f537881004522659929270657dfe45348e5e215672ccf198f9a15`. The fixture logged no request for `/unused.mp4`. |
+| Alt+P, typed `http://127.0.0.1:55977/no-video?token=VF-DUMMY-TOKEN-8c41`, Enter, then Alt+Y | **Browser discovery**, then **Failed · Browser discovery. This page has no downloadable video. Choose View HTML to see what was saved.** Details opened, focus moved to **View HTML**, and **Support summary copied** was announced. | **Run folder** showed `2026-12-06_14-30-20_2bhcajjm`, with the 63-byte original `page.dump` (`No video here.`) and `rendered.dump`. **View HTML** and **View rendered HTML** were enabled. |
+
+The copied summary omitted the token, path, query, port and profile path:
+
+```text
+Video Fetch support summary
+App version: source 18dfc3748aff-dirty
+Windows: 10.0.26200
+Outcome: Failed
+Failed stage: Browser discovery
+Error code: no-media
+Input type: page
+Site host: 127.0.0.1
+```
+
+- **Larger text.** Fonts come from the system message font at the window's DPI and are recreated on `WM_SETTINGCHANGE` and `WM_DPICHANGED`. Layout wraps rows and grows the window. Renders with the font scaled to 225% kept every control unclipped at full width and at a 760-pixel-wide window. The Windows **Text size** setting itself was not changed.
+- **Packaged layout.** Running the build command from the clean commit produced the packages below. The 16 staged app files matched the commit apart from line endings. `layout\runtime\pythonw.exe -B -m progress_window` showed the same UI Automation names plus **Notices** (Alt+I). It downloaded `http://127.0.0.1:55978/direct.mp4` to `2026-12-06_14-58-11_3z86nmyi\video.mp4`, which the bundled ffprobe read as 256×144 H.264/AAC, 2.000 s. Focus ended on **Open video**.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msix.ps1 -MediaDirectory "$env:TEMP\video-fetch-store-build\bin" -OutputDirectory "$env:TEMP\vf-step8-release-cb1c534" -InputCache "$env:TEMP\vf-step7-inputs" -DevelopmentSign
+```
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Unsigned Store MSIX | 94,692,804 | `51bfb6538e457c91f4fc8a4e018629c90d138a27cbdf06785c698cc6c6fdd96a` |
+| Development-signed MSIX | 94,607,190 | `028112c4179359fbdfb7cb3b5d88a20b95b54d4a75bf4f93a91eba69888fb2e9` |
+| Development certificate | 832 | `7f01bb878199eb8ea459820c8ac13af2320ca15b40dc1feed529654cfac1f501` |
+
+- **Regression suite.** `py -3 -m unittest discover -s tests -v` ran 228 tests in 1033.661 s. 227 passed. `test_worker_compressed_text_masters_preserve_bom_and_transcoded_member_uri` returned a child playlist once, the intermittent result recorded in Step 4. It passed three targeted reruns. The new tests cover next-action text for every error code, the token-free support summary and clipboard copy, Open video and Open folder only after verified success, Details keeping `page.dump` after a failure, keyboard Enter, arrow, Tab and retry handling, and the UI Automation names, live setting and throttled announcements.
+
+**Still pending**
+
+- From the installed development package, complete the single-video, two-title and no-media fixtures using only the physical keyboard.
+- Repeat the main flow with Windows Narrator running and with **Settings → Accessibility → Text size** enlarged. Record the announced field, choices, progress and final status, the file each success action opens, and the HTML available after failure.
+- Remove the unused Tcl/Tk payload from the package. This is tracked separately.
+
 ## Step 9 - Verify the packaged first run on clean Windows
 
 **Depends on** Steps 7 and 8 and network access for the public sample. **Outcome** A first-time user can complete a real download and recover from a failure with the release candidate.
