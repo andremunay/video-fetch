@@ -25,6 +25,9 @@ class WindowsBuildTests(unittest.TestCase):
     def test_failed_signing_and_export(self):
         self.check_case("signing")
 
+    def test_missing_component_test_package_is_signed_and_leaves_release_outputs(self):
+        self.check_case("missing")
+
 
 class SourceArchiveTests(unittest.TestCase):
     def test_staging_keeps_configure_log_private_and_rejects_legacy_archive(self):

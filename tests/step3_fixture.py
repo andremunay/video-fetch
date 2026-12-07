@@ -78,15 +78,22 @@ def generate(directory, name, resolution=None, *, audio=True, hls=True):
     subprocess.run(command, cwd=destination, check=True)
 
 
+def alternate_host(host):
+    """Return a second name for the same server: localhost on loopback, otherwise the same host."""
+    return "localhost" if host == "127.0.0.1" else host
+
+
 class Step3Server(ThreadingHTTPServer):
-    def __init__(self, directory, port):
+    def __init__(self, directory, port=0, host="127.0.0.1"):
         self.directory = Path(directory)
         generate(self.directory, "low", "128x72")
         generate(self.directory, "high", "384x216")
         generate(self.directory, "direct", "256x144", hls=False)
         generate(self.directory, "picture", "320x180", audio=False)
         generate(self.directory, "audio")
-        super().__init__(("127.0.0.1", port), Step3Handler)
+        super().__init__((host, port), Step3Handler)
+        self.origin = f"http://{host}:{self.server_port}"
+        self.mirror_host = alternate_host(host)
 
 
 class Step3Handler(BaseHTTPRequestHandler):
@@ -102,13 +109,13 @@ class Step3Handler(BaseHTTPRequestHandler):
         cookies = self.headers.get("Cookie", "")
         referer = self.headers.get("Referer", "")
         ticket = self.headers.get("X-Media-Ticket", "")
-        origin = f"http://127.0.0.1:{self.server.server_port}"
+        origin = self.server.origin
         if path.startswith("/stream/") and (
                 cookies != "viewer=allowed" or referer != f"{origin}/frame" or ticket != "ticket=step3"
                 or "Chrome/" not in self.headers.get("User-Agent", "")):
             self.send_error(403)
             return
-        if path == "/mirror/packed.bin" and (host.split(":")[0] != "localhost" or cookies or ticket or
+        if path == "/mirror/packed.bin" and (host.rsplit(":", 1)[0] != self.server.mirror_host or cookies or ticket or
                                              self.path != "/mirror/packed.bin?sig=m%2F%2b&key=two"):
             self.send_error(403)
             return
@@ -139,7 +146,7 @@ class Step3Handler(BaseHTTPRequestHandler):
                     f'packed.bin\n#EXT-X-ENDLIST\n').encode()
             mime = "application/vnd.apple.mpegurl"
         elif path == "/stream/high/packed.bin":
-            child = f"http://localhost:{self.server.server_port}/mirror/packed.bin?sig=m%2F%2b&key=two"
+            child = f"http://{self.server.mirror_host}:{self.server.server_port}/mirror/packed.bin?sig=m%2F%2b&key=two"
             return self.redirect(child)
         elif path == "/mirror/packed.bin":
             return self.packed(send_body)
@@ -248,19 +255,29 @@ class Step3Handler(BaseHTTPRequestHandler):
             print(message % args, json.dumps(context), flush=True)
 
 
-if __name__ == "__main__":
+PATHS = ("/direct.mp4", "/watch", "/separate", "/choice", "/interrupt", "/invalid", "/truncated", "/unknown.mp4")
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
-    options = parser.parse_args()
-    with TemporaryDirectory() as directory, Step3Server(directory, options.port) as server:
-        base = f"http://127.0.0.1:{server.server_port}"
-        for path in ("/direct.mp4", "/watch", "/separate", "/choice", "/interrupt", "/invalid", "/truncated",
-                     "/unknown.mp4"):
-            print(base + path)
-        for name, html in (("/watch", WATCH_HTML), ("/choice", CHOICE), ("/interrupt", SLOW), ("/invalid", BROKEN),
-                           ("/truncated", TRUNCATED)):
-            print(f"{name} page.dump SHA-256: {sha256(html).hexdigest()}")
-        print("Ready", flush=True)
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="address to bind and print, such as this PC's LAN address for a separate test PC")
+    return parser.parse_args(argv)
+
+
+def describe(server):
+    lines = [server.origin + path for path in PATHS]
+    for name, html in (("/watch", WATCH_HTML), ("/choice", CHOICE), ("/interrupt", SLOW), ("/invalid", BROKEN),
+                       ("/truncated", TRUNCATED)):
+        lines.append(f"{name} page.dump SHA-256: {sha256(html).hexdigest()}")
+    return lines + ["Ready"]
+
+
+if __name__ == "__main__":
+    options = parse_args()
+    with TemporaryDirectory() as directory, Step3Server(directory, options.port, options.host) as server:
+        print(*describe(server), sep="\n", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
