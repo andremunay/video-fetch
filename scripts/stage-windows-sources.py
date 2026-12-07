@@ -54,6 +54,10 @@ def check_build_tree(build):
             check(source, digest, path)
 
 
+# Top-level names the stager itself writes in each archive.
+RESERVED = {"source-inputs.tsv", "observed", *(name.split("/", 1)[0] for name in HANDOFF), "packaging"}
+
+
 def read_pins(group, manifest):
     lines = manifest.splitlines()
     if not lines or lines[0] != "sha256\tfilename\tsource":
@@ -63,10 +67,11 @@ def read_pins(group, manifest):
         if not line.strip():
             continue
         fields = line.split("\t")
-        # Inputs sit at the top of the ZIP, beside the manifest; release files live under folders.
+        # Inputs sit at the top of the ZIP, beside the manifest and the release folders, so a name
+        # must not become one of those when Windows ignores case.
         if (len(fields) != 3 or re.fullmatch("[0-9a-f]{64}", fields[0]) is None
-                or re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*", fields[1]) is None
-                or fields[1] == "SOURCE-INPUTS.tsv" or not fields[2].startswith("https://")):
+                or re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*[A-Za-z0-9_+-]", fields[1]) is None
+                or fields[1].lower() in RESERVED or not fields[2].startswith("https://")):
             raise ValueError(f"{group}.tsv line {number}: expected lowercase SHA-256, plain file name and HTTPS source")
         if fields[1].lower() in names:
             raise ValueError(f"{group}.tsv line {number}: {fields[1]} is listed twice")
@@ -129,9 +134,12 @@ def stage_or_verify(args, release, pins):
     # checkout paths. Host-only build tools are listed with their download URLs, not redistributed.
     records = [(pins / name).relative_to(REPO).as_posix()
                for name in ("build-tools.tsv", "yt-dlp-microsoft-runtime.tsv")]
+    # Read both pin lists first so a damaged one stops the run before either archive is written.
+    groups = {}
     for group in ("media-tools", "yt-dlp"):
         manifest = (pins / f"{group}.tsv").read_text(encoding="utf-8")
-        rows = read_pins(group, manifest)
+        groups[group] = manifest, read_pins(group, manifest)
+    for group, (manifest, rows) in groups.items():
         media = group == "media-tools"
         observed = (pins / "media-build-files.txt").read_text().splitlines() if media else []
         path = args.output / f"Video-Fetch-{release}-{group}-sources.zip"

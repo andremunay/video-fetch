@@ -96,9 +96,9 @@ def runtime_inventory():
     return path
 
 
-# Microsoft's Universal CRT, Visual C++, C++ AMP, OpenMP and MFC redistributable families, including debug builds.
+# Microsoft's Universal CRT, Visual C++, C++ AMP, OpenMP, MFC and ATL redistributable families, including debug builds.
 MICROSOFT_RUNTIME_PREFIXES = ("ucrtbase", "api-ms-win-", "vcruntime", "msvcp", "msvcr", "concrt",
-                              "vcomp", "vccorlib", "vcamp", "libomp", "mfc")
+                              "vcomp", "vccorlib", "vcamp", "libomp", "mfc", "atl")
 
 
 def is_microsoft_runtime(name):

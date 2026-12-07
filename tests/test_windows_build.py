@@ -109,6 +109,9 @@ class SourceArchiveTests(unittest.TestCase):
                                   (f"sha256\tfilename\tsource\n{row.replace('fixture.src', 'SOURCE-INPUTS.tsv', 1)}\n",
                                    "line 2: expected lowercase SHA-256, plain file name"),
                                   (f"sha256\tfilename\tsource\n{row.replace('https:', 'http:')}\n", "HTTPS source"),
+                                  *((f"sha256\tfilename\tsource\n{row.replace('fixture.src', name, 1)}\n",
+                                     "line 2: expected lowercase SHA-256, plain file name")
+                                    for name in ("source-inputs.tsv", "Docs", "observed", "fixture.src.")),
                                   (f"sha256\tfilename\tsource\n{row}\n\n{row.replace('fixture', 'FIXTURE', 1)}\n",
                                    "line 4: FIXTURE.src is listed twice")):
                 pin_list.write_text(text)
@@ -116,8 +119,9 @@ class SourceArchiveTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+                # Both lists are checked before either archive is written.
+                self.assertFalse(output.exists())
             pin_list.write_bytes(good_pins)
-            shutil.rmtree(output, ignore_errors=True)
 
             subprocess.run(stage_command, check=True, capture_output=True, env=env)
             subprocess.run([*command, "--verify-only"], check=True, capture_output=True)
@@ -226,6 +230,7 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
                             {**files, "vcomp140.dll": b"openmp"},
                             {**files, "vccorlib140.dll": b"winrt library"},
                             {**files, "mfc140u.dll": b"mfc"},
+                            {**files, "atl110.dll": b"atl"},
                             {**files, "vcamp140.dll": b"c++ amp"},
                             {**files, "libomp140.x86_64.dll": b"llvm openmp"},
                             {**files, "sub/ucrtbase.dll. ": b"trailing dot crt"},
