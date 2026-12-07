@@ -60,27 +60,42 @@ def bundled_files(path):
     return entries
 
 
-def ucrt_inventory():
+RUNTIME_LIST = "yt-dlp-microsoft-runtime.tsv"
+
+
+def runtime_inventory():
     identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
     release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
-    return PACKAGING / "sources" / release / "yt-dlp-ucrt.tsv"
+    return PACKAGING / "sources" / release / RUNTIME_LIST
 
 
-def is_ucrt(name):
+def is_microsoft_runtime(name):
     # Match by file name so a copy in an archive subdirectory cannot bypass the inventory.
     base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return base == "ucrtbase.dll" or base.startswith("api-ms-win-")
+    return base == "ucrtbase.dll" or base.startswith(("api-ms-win-", "vcruntime", "msvcp", "concrt"))
 
 
-def verify_ucrt(yt_dlp):
-    """Match the Universal CRT inside yt-dlp to the release's redistribution inventory."""
-    pins = [row for row in ucrt_inventory().read_text(encoding="utf-8").splitlines()[1:] if row]
-    expected = {name: (digest, int(size)) for digest, size, name in (row.split("\t") for row in pins)}
+def read_runtime_inventory():
+    lines = runtime_inventory().read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0] != "sha256\tbytes\tfilename":
+        raise ValueError(f"{RUNTIME_LIST}: expected the tab-separated header sha256, bytes, filename")
+    expected = {}
+    for number, row in enumerate(lines[1:], start=2):
+        fields = row.split("\t")
+        if len(fields) != 3 or len(fields[0]) != 64 or not fields[1].isdigit() or not fields[2]:
+            raise ValueError(f"{RUNTIME_LIST} line {number}: expected SHA-256, byte count and file name")
+        expected[fields[2]] = (fields[0], int(fields[1]))
+    return expected
+
+
+def verify_microsoft_runtime(yt_dlp):
+    """Match the Microsoft runtime DLLs inside yt-dlp to the release's redistribution inventory."""
+    expected = read_runtime_inventory()
     bundled = {name: (hashlib.sha256(body).hexdigest(), len(body))
-               for name, body in bundled_files(yt_dlp).items() if is_ucrt(name)}
+               for name, body in bundled_files(yt_dlp).items() if is_microsoft_runtime(name)}
     if bundled != expected:
         changed = sorted(set(bundled.items()) ^ set(expected.items()))
-        raise ValueError(f"{yt_dlp.name}: Universal CRT files differ from yt-dlp-ucrt.tsv: {changed}")
+        raise ValueError(f"{yt_dlp.name}: Microsoft runtime files differ from {RUNTIME_LIST}: {changed}")
 
 
 def stage_runtime(image, runtime, inputs):
@@ -118,7 +133,7 @@ def stage(layout, cache, media):
     pins = json.loads((PACKAGING / "inputs.json").read_text())
     inputs = {item["name"]: cache / item["sha256"] / item["name"] for item in pins}
     # Check the downloader's bundled Microsoft runtime before writing any of the layout.
-    verify_ucrt(inputs["yt-dlp.exe"])
+    verify_microsoft_runtime(inputs["yt-dlp.exe"])
     stage_runtime(Path(sys.executable).parent, layout / "runtime", inputs)
     (layout / "bin").mkdir()
     for name, digest in MEDIA.items():
@@ -138,7 +153,7 @@ def stage(layout, cache, media):
         notices.extractall(layout / "Notices")
     shutil.copyfile(REPO / "LICENSE", layout / "Notices" / "Video-Fetch-LICENSE.txt")
     shutil.copyfile(REPO / "docs" / "windows-dependencies.md", layout / "Notices" / "windows-dependencies.md")
-    shutil.copyfile(ucrt_inventory(), layout / "Notices" / "yt-dlp-ucrt.tsv")
+    shutil.copyfile(runtime_inventory(), layout / "Notices" / RUNTIME_LIST)
 
 
 if __name__ == "__main__":

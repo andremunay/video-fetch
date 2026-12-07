@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -91,19 +91,28 @@ def main():
         parser.error("staging requires --cache and --ffmpeg-build")
     identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
     release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
-    pins = PACKAGING / "sources" / release
+    try:
+        stage_or_verify(args, release, PACKAGING / "sources" / release)
+    except (ValueError, BadZipFile) as error:
+        parser.exit(1, f"{parser.prog}: error: {error}\n")
+
+
+def stage_or_verify(args, release, pins):
     if not args.verify_only:
         check_build_tree(args.ffmpeg_build)
+    # Both archives carry the inventory, so both carry the release lists it links to, at their
+    # checkout paths. Host-only build tools are listed with their download URLs, not redistributed.
+    records = [(pins / name).relative_to(REPO).as_posix()
+               for name in ("build-tools.tsv", "yt-dlp-microsoft-runtime.tsv")]
     for group in ("media-tools", "yt-dlp"):
         manifest = (pins / f"{group}.tsv").read_text(encoding="utf-8")
         rows = list(csv.DictReader(manifest.splitlines(), delimiter="\t"))
         media = group == "media-tools"
         observed = (pins / "media-build-files.txt").read_text().splitlines() if media else []
-        # Keep the release lists at their checkout paths so the inventory's relative links resolve.
-        # Host-only build tools are listed with their download URLs, not redistributed.
-        records = [(pins / ("build-tools.tsv" if media else "yt-dlp-ucrt.tsv")).relative_to(REPO).as_posix()]
         path = args.output / f"Video-Fetch-{release}-{group}-sources.zip"
         if args.verify_only:
+            if not path.is_file():
+                raise ValueError(f"{path} is missing")
             digest = verify(path, manifest, rows, observed, records)
         else:
             args.output.mkdir(parents=True, exist_ok=True)

@@ -41,10 +41,10 @@ class SourceArchiveTests(unittest.TestCase):
         pins = Path("packaging/windows/sources") / release
         allowlist = pins / "media-build-files.txt"
         tools = pins / "build-tools.tsv"
-        ucrt = pins / "yt-dlp-ucrt.tsv"
+        runtime = pins / "yt-dlp-microsoft-runtime.tsv"
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in (script, "packaging/windows/AppxManifest.xml", allowlist, tools, ucrt, *handoff):
+            for name in (script, "packaging/windows/AppxManifest.xml", allowlist, tools, runtime, *handoff):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(repo / name, target)
@@ -90,27 +90,32 @@ class SourceArchiveTests(unittest.TestCase):
             result = subprocess.run(stage_command, capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("ffprobe.exe is missing", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
             (build / "ffprobe.exe").write_bytes(b"release ffprobe.exe")
+            result = subprocess.run([*command, "--verify-only"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("media-tools-sources.zip is missing", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
             subprocess.run(stage_command, check=True, capture_output=True, env=env)
             subprocess.run([*command, "--verify-only"], check=True, capture_output=True)
             media = output / f"Video-Fetch-{release}-media-tools-sources.zip"
             private_member = "observed/ffbuild/config.log"
+            for path in output.glob("*.zip"):
+                with ZipFile(path) as archive:
+                    # Each ZIP carries the inventory, so the release lists it links to resolve at their
+                    # checkout paths in both. Host build tools are listed for download, not shipped.
+                    for record in (tools, runtime):
+                        self.assertEqual(archive.read(record.as_posix()).decode().splitlines(),
+                                         (repo / record).read_text().splitlines(), path.name)
+                    self.assertFalse(any(name.endswith(".deb") for name in archive.namelist()))
             with ZipFile(media) as archive:
                 self.assertIn("observed/config_components.h", archive.namelist())
-                # Host build tools are listed for download at their checkout path, not shipped.
-                self.assertEqual(archive.read(tools.as_posix()).decode().splitlines(),
-                                 (repo / tools).read_text().splitlines())
-                self.assertFalse(any(name.endswith(".deb") for name in archive.namelist()))
                 self.assertNotIn("observed/ffmpeg.exe", archive.namelist())
                 self.assertIn("observed/ffmpeg_g.map", archive.namelist())
                 self.assertIn("observed/ffbuild/bin2c_host.d", archive.namelist())
                 self.assertNotIn(private_member, archive.namelist())
-            with ZipFile(output / f"Video-Fetch-{release}-yt-dlp-sources.zip") as archive:
-                # The inventory's relative link to the Universal CRT list resolves inside the ZIP.
-                self.assertEqual(archive.read(ucrt.as_posix()).decode().splitlines(),
-                                 (repo / ucrt).read_text().splitlines())
-                self.assertNotIn(tools.as_posix(), archive.namelist())
             for path in output.glob("*.zip"):
                 with ZipFile(path) as archive:
                     for name in archive.namelist():
@@ -121,6 +126,12 @@ class SourceArchiveTests(unittest.TestCase):
             result = subprocess.run([*command, "--verify-only"], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unexpected or missing archive members", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            media.write_bytes(b"not a zip")
+            result = subprocess.run([*command, "--verify-only"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("File is not a zip file", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_substituted_build_script_fails_even_with_valid_zip_crc(self):
         repo = Path(__file__).resolve().parents[1]
@@ -156,41 +167,59 @@ def pyinstaller_onefile(entries):
     return b"MZ bootloader" + body + toc + cookie + b"python314.dll".ljust(64, b"\0")
 
 
-class UniversalCrtInventoryTests(unittest.TestCase):
-    def test_staging_requires_the_bundled_ucrt_to_match_the_inventory(self):
+class MicrosoftRuntimeInventoryTests(unittest.TestCase):
+    def test_staging_requires_the_bundled_runtime_to_match_the_inventory(self):
         repo = Path(__file__).resolve().parents[1]
         stage = runpy.run_path(str(repo / "packaging/windows/stage.py"))
+        check = stage["verify_microsoft_runtime"]
         files = {"ucrtbase.dll": b"universal crt", "api-ms-win-crt-heap-l1-1-0.dll": b"forwarder",
-                 "python314.dll": b"not part of the crt"}
+                 "VCRUNTIME140.dll": b"vc runtime", "python314.dll": b"not a microsoft runtime file"}
+        listed = ("api-ms-win-crt-heap-l1-1-0.dll", "ucrtbase.dll", "VCRUNTIME140.dll")
         with TemporaryDirectory() as directory:
             packaging = Path(directory)
             shutil.copyfile(repo / "packaging/windows/AppxManifest.xml", packaging / "AppxManifest.xml")
             pins = packaging / "sources" / "1.0.0.0-x64"
             pins.mkdir(parents=True)
-            inventory = pins / "yt-dlp-ucrt.tsv"
+            inventory = pins / "yt-dlp-microsoft-runtime.tsv"
             rows = ["sha256\tbytes\tfilename"]
-            for name in ("api-ms-win-crt-heap-l1-1-0.dll", "ucrtbase.dll"):
+            for name in listed:
                 rows.append(f"{hashlib.sha256(files[name]).hexdigest()}\t{len(files[name])}\t{name}")
             inventory.write_bytes(("\r\n".join(rows) + "\r\n").encode())
             executable = packaging / "yt-dlp.exe"
             executable.write_bytes(pyinstaller_onefile(
                 {name: (data, name != "python314.dll") for name, data in files.items()}))
-            stage["verify_ucrt"].__globals__["PACKAGING"] = packaging
+            check.__globals__["PACKAGING"] = packaging
             self.assertEqual(stage["bundled_files"](executable), files)
-            stage["verify_ucrt"](executable)
+            check(executable)
 
             # A changed, added, nested or missing runtime file stops the build.
             for changed in ({**files, "ucrtbase.dll": b"another crt"},
+                            {**files, "VCRUNTIME140.dll": b"another vc runtime"},
+                            {**files, "VCRUNTIME140_1.dll": b"new vc runtime"},
+                            {**files, "msvcp140.dll": b"c++ library"},
                             {**files, "api-ms-win-core-file-l1-1-0.dll": b"new forwarder"},
                             {**files, "curl_cffi.libs/api-ms-win-crt-private-l1-1-0.dll": b"nested forwarder"},
                             {**files, "sub\\UCRTBASE.dll": b"nested crt"},
                             {name: data for name, data in files.items() if name != "ucrtbase.dll"}):
                 executable.write_bytes(pyinstaller_onefile({name: (data, True) for name, data in changed.items()}))
-                with self.assertRaisesRegex(ValueError, "Universal CRT files differ from yt-dlp-ucrt.tsv"):
-                    stage["verify_ucrt"](executable)
+                with self.assertRaisesRegex(ValueError,
+                                            "Microsoft runtime files differ from yt-dlp-microsoft-runtime.tsv"):
+                    check(executable)
             executable.write_bytes(b"MZ not an archive")
             with self.assertRaisesRegex(ValueError, "not a PyInstaller one-file executable"):
-                stage["verify_ucrt"](executable)
+                check(executable)
+
+            # A damaged list names the problem and its line instead of failing obscurely.
+            executable.write_bytes(pyinstaller_onefile({name: (data, True) for name, data in files.items()}))
+            for text, message in (("sha256,bytes,filename\r\n", "expected the tab-separated header"),
+                                  ("", "expected the tab-separated header"),
+                                  (rows[0] + "\r\n" + rows[1] + "\r\nshort\t1\tx.dll\r\n", "line 3: expected SHA-256"),
+                                  (rows[0] + "\r\n" + rows[1].replace("\t", " ", 1) + "\r\n", "line 2: expected SHA-256"),
+                                  (rows[0] + "\r\n" + rows[1].replace(f"\t{len(files[listed[0]])}\t", "\tmany\t")
+                                   + "\r\n", "line 2: expected SHA-256")):
+                inventory.write_bytes(text.encode())
+                with self.assertRaisesRegex(ValueError, "yt-dlp-microsoft-runtime.tsv.*" + message):
+                    check(executable)
 
             # Damaged archives fail with a clear message instead of hanging or a low-level error.
             valid = pyinstaller_onefile({name: (data, True) for name, data in files.items()})
@@ -215,7 +244,7 @@ class UniversalCrtInventoryTests(unittest.TestCase):
         if executable is None:
             self.skipTest(f"pinned yt-dlp.exe not cached in {cache}; set VIDEO_FETCH_INPUT_CACHE")
         stage["verify"](executable, pin["sha256"])
-        stage["verify_ucrt"](executable)
+        stage["verify_microsoft_runtime"](executable)
 
     def test_build_tool_list_matches_the_media_recipe(self):
         repo = Path(__file__).resolve().parents[1]
