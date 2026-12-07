@@ -646,6 +646,80 @@ class FirstDownloadWindowTests(unittest.TestCase):
                 (root / "AppxManifest.xml").write_text("<broken", encoding="utf-8")
                 self.assertEqual(app_version(), "package (version unavailable)")
 
+    def test_copyright_line_names_the_publisher_and_package_version(self):
+        import package_runtime
+        from progress_window import COPYRIGHT, copyright_line
+
+        repo = Path(__file__).resolve().parents[1]
+        # The window repeats the LICENSE holder and year, and names no other company.
+        self.assertIn(COPYRIGHT.replace("©", "(c)"), (repo / "LICENSE").read_text(encoding="utf-8"))
+        self.assertEqual(copyright_line(), "Video Fetch · Copyright © 2026 andremunay")
+        self.assertNotIn("Microsoft", copyright_line())
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(repo / "packaging/windows/AppxManifest.xml", root / "AppxManifest.xml")
+            with patch.object(package_runtime, "ROOT", root):
+                self.assertEqual(copyright_line(), "Video Fetch 1.0.0.0 · Copyright © 2026 andremunay")
+                (root / "AppxManifest.xml").write_text("<broken", encoding="utf-8")
+                self.assertEqual(copyright_line(), "Video Fetch · Copyright © 2026 andremunay")
+
+    def test_copyright_line_stays_beside_or_below_activity_at_minimum_width_and_large_text(self):
+        import ctypes
+        import win32_ui
+
+        def rect(control):
+            area = win32_ui.w.RECT()
+            win32_ui.user32.GetWindowRect(control.hwnd, ctypes.byref(area))
+            return area
+
+        def check(window):
+            _, client_height = win32_ui.client_size(window.hwnd)
+            self.assertTrue(window.copyright.visible())
+            self.assertEqual(window.copyright.text(), "Video Fetch · Copyright © 2026 andremunay")
+            label_top, label_height = window.positions[window.history_label.hwnd]
+            history_top, _ = window.positions[window.history.hwnd]
+            top, height = window.positions[window.copyright.hwnd]
+            # On the Activity label's row or just below it, and above the Activity log.
+            self.assertGreaterEqual(top, label_top)
+            self.assertLessEqual(top + height, history_top)
+            if top == label_top:
+                self.assertLessEqual(rect(window.history_label).right, rect(window.copyright).left)
+            else:
+                self.assertGreaterEqual(top, label_top + label_height)
+            # Tall enough for its text at its width, so nothing is clipped.
+            with win32_ui.Measure(window.hwnd) as measure:
+                measure.use(window.font)
+                width = rect(window.copyright).right - rect(window.copyright).left
+                self.assertGreaterEqual(height, measure.wrapped_height(window.copyright.text(), width))
+            window.scroll_to(top)
+            span_top, span_bottom = self.client_span(window, window.copyright)
+            self.assertGreaterEqual(span_top, 0)
+            self.assertLessEqual(span_bottom, client_height)
+            return top == label_top
+
+        window = self.window(show=True)
+        self.assertTrue(check(window))
+        # At the narrowest width the window allows, the line moves below the label and wraps.
+        outer = rect(window)
+        width, _ = win32_ui.outer_size(window.hwnd, window.minimum_width, window.required_height)
+        win32_ui.user32.SetWindowPos(window.hwnd, None, 0, 0, width, outer.bottom - outer.top,
+                                     win32_ui.SWP_NOZORDER | win32_ui.SWP_NOACTIVATE | win32_ui.SWP_NOMOVE)
+        window.pump()
+        self.assertFalse(check(window))
+
+        original = win32_ui.message_font
+
+        def enlarged(dpi, *, bold=False, scale=1.0):
+            return original(dpi, bold=bold, scale=scale * 2.25)
+
+        # 225% Text size in a 1366x708 work area.
+        with patch.object(win32_ui, "message_font", enlarged),                 patch.object(win32_ui, "work_area", return_value=win32_ui.w.RECT(0, 0, 1366, 708)):
+            large = self.window(show=True)
+            large.dpi = 144
+            large.apply_fonts(resize=False)
+            large.initial_size()
+            check(large)
+
     def failed_direct_media_window(self):
         window = self.window()
         window.submitted = f"https://example.com/clip.mp4?token={self.TOKEN}"
@@ -1060,6 +1134,11 @@ class AccessibilityTests(unittest.TestCase):
                 self.assertIn(("Button", name), by_name)
             self.assertTrue(by_name[("Button", "Cancel")]["IsEnabled"])
             self.assertIn(("ProgressBar", "Download progress"), by_name)
+            # Narrator reads the publisher's copyright notice as plain text after Activity.
+            self.assertIn(("Text", "Video Fetch · Copyright © 2026 andremunay"), by_name)
+            names = [(row["ControlType"], row["Name"]) for row in listed]
+            self.assertGreater(names.index(("Text", "Video Fetch · Copyright © 2026 andremunay")),
+                               names.index(("Edit", "Activity")))
             status, = [row for row in listed if row["ControlType"] == "Text" and row["Name"] == "Starting"]
             self.assertEqual(status["LiveSetting"], 1)
             self.assertNotIn("ComboBox", [row["ControlType"] for row in listed])

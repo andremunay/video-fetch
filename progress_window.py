@@ -233,17 +233,34 @@ def support_summary(*, version, windows, outcome, stage, code, input_kind, host)
     ))
 
 
+def package_version():
+    """Return the installed package's four-part version, or None outside a readable package."""
+    if package_runtime.ROOT is None:
+        return None
+    try:
+        identity = ElementTree.parse(package_runtime.ROOT / "AppxManifest.xml").getroot().find(
+            "{http://schemas.microsoft.com/appx/manifest/foundation/windows10}Identity")
+        version = identity.get("Version") if identity is not None else None
+        if version and re.fullmatch(r"\d+(\.\d+){3}", version):
+            return version
+    except (OSError, ElementTree.ParseError):
+        pass
+    return None
+
+
+# The publisher's notice, as in LICENSE. The Windows SDK terms for the Microsoft runtime
+# inside yt-dlp require a valid copyright notice on the program.
+COPYRIGHT = "Copyright © 2026 andremunay"
+
+
+def copyright_line():
+    version = package_version()
+    return f"Video Fetch {version} · {COPYRIGHT}" if version else f"Video Fetch · {COPYRIGHT}"
+
+
 def app_version():
     if package_runtime.ROOT is not None:
-        try:
-            identity = ElementTree.parse(package_runtime.ROOT / "AppxManifest.xml").getroot().find(
-                "{http://schemas.microsoft.com/appx/manifest/foundation/windows10}Identity")
-            version = identity.get("Version") if identity is not None else None
-            if version and re.fullmatch(r"\d+(\.\d+){3}", version):
-                return version
-        except (OSError, ElementTree.ParseError):
-            pass
-        return "package (version unavailable)"
+        return package_version() or "package (version unavailable)"
     try:
         result = subprocess.run(["git", "describe", "--always", "--dirty", "--abbrev=12"], cwd=package_runtime.APP,
                                 capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL,
@@ -377,6 +394,8 @@ class ProgressWindow:
                                   ui.ES_AUTOVSCROLL | ui.ES_READONLY, ui.WS_EX_CLIENTEDGE)
         self.history.send(0x00C5, 0x7FFFFFFE)  # EM_SETLIMITTEXT
         ui.tab_through.add(self.history.hwnd)
+        # Created last, so Narrator reads it after the Activity log.
+        self.copyright = label(copyright_line(), ui.SS_NOPREFIX)
         self.labels = {self.url.hwnd: self.url_label.hwnd, self.choice.hwnd: self.choice_label.hwnd,
                        self.location.hwnd: self.location_label.hwnd, self.format.hwnd: self.format_label.hwnd,
                        self.history.hwnd: self.history_label.hwnd}
@@ -384,7 +403,7 @@ class ProgressWindow:
                               self.choice_label, self.choice, self.select_button, self.retry, self.continue_titles,
                               self.location_label, self.location, self.open_video, self.open, self.copy_summary,
                               self.details, self.cancel, self.format_label, self.format, self.view,
-                              self.rendered_view, self.history_label, self.history]
+                              self.rendered_view, self.history_label, self.history, self.copyright]
         if self.notices:
             self.text_controls.append(self.notices)
 
@@ -611,9 +630,22 @@ class ProgressWindow:
             if self.details_open:
                 y = field_row(self.format_label, self.format, None, y) + small
                 y = flow([self.view, self.rendered_view], y) + gap
-            label_height = text_height(self.history_label, inner)
-            places.append((self.history_label, pad, y, inner, label_height))
-            y += label_height + small
+            # The copyright line shares the Activity label's row when it fits. Otherwise it
+            # wraps on its own lines below the label.
+            notice_width = measure.width(self.copyright.text()) + self.scaled(4)
+            beside = inner - notice_width - gap
+            if beside >= measure.width(self.history_label.text()) + gap:
+                label_height = text_height(self.history_label, beside)
+                places.append((self.history_label, pad, y, beside, label_height))
+                places.append((self.copyright, pad + inner - notice_width, y, notice_width, line))
+                y += max(label_height, line) + small
+            else:
+                label_height = text_height(self.history_label, inner)
+                places.append((self.history_label, pad, y, inner, label_height))
+                y += label_height + small
+                notice_height = text_height(self.copyright, inner)
+                places.append((self.copyright, pad, y, inner, notice_height))
+                y += notice_height + small
             minimum_history = line * 3 + self.scaled(10)
             self.required_height = y + minimum_history + pad
             self.minimum_width = max(self.scaled(260), max(button_width(c) for c in actions) + 2 * pad)

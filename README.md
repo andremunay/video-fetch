@@ -30,7 +30,7 @@ Video Fetch saves a playable video and the original page HTML from a public, on-
 
 ## Build the Windows package
 
-See the [x64 MSIX build and local installation instructions](docs/windows-build.md) for the Store package, development signing and runtime requirements.
+See the [x64 MSIX build and local installation instructions](docs/windows-build.md) for the Store package, development signing and runtime requirements. The [Store submission packet](docs/store-submission.md) lists the Partner Center entries.
 
 ## Verify a checkout
 
@@ -42,6 +42,6 @@ For a public example, paste the [Mux test index](https://test-streams.mux.dev/) 
 
 ## Support and license
 
-Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information.
+Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information. The [privacy statement](docs/privacy.md) describes the app's network requests and saved files.
 
 The original Video Fetch code is available under the [MIT License](LICENSE). The [Windows dependency inventory](docs/windows-dependencies.md) identifies the separate terms for upstream components.

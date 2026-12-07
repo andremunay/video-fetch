@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
 import runpy
 import shutil
 import struct
@@ -11,6 +13,22 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 import zlib
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def release_name():
+    from xml.etree import ElementTree
+    identity = ElementTree.parse(REPO / "packaging/windows/AppxManifest.xml").find("{*}Identity")
+    return identity.attrib["Version"], identity.attrib["ProcessorArchitecture"]
+
+
+def relative_links(markdown):
+    """Return the file part of each relative Markdown link target."""
+    targets = re.findall(r"\]\(([^)\s]+)\)", markdown)
+    return [target.partition("#")[0] for target in targets
+            if not re.match(r"[a-z][a-z0-9+.-]*:", target, re.IGNORECASE) and not target.startswith("#")]
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
@@ -145,6 +163,10 @@ class SourceArchiveTests(unittest.TestCase):
                 with ZipFile(path) as archive:
                     for name in archive.namelist():
                         self.assertFalse(sentinel.encode() in archive.read(name), name)
+                    # Every relative link in the archived inventory names another member.
+                    inventory = archive.read("docs/windows-dependencies.md").decode()
+                    for target in relative_links(inventory):
+                        self.assertIn(posixpath.normpath(posixpath.join("docs", target)), archive.namelist(), target)
 
             with ZipFile(media, "a") as archive:
                 archive.write(log, private_member)
@@ -363,3 +385,84 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
         listed = (repo / "packaging/windows/sources/1.0.0.0-x64/build-tools.tsv").read_text().splitlines()
         self.assertEqual(listed[0], "sha256\tfilename\tsource")
         self.assertEqual({tuple(row.split("\t")) for row in listed[1:]}, downloaded)
+
+
+class NoticesTests(unittest.TestCase):
+    def test_notices_mirror_the_source_archive_paths_so_inventory_links_resolve(self):
+        stage = runpy.run_path(str(REPO / "packaging/windows/stage.py"))
+        stager = runpy.run_path(str(REPO / "scripts/stage-windows-sources.py"))
+        version, architecture = release_name()
+        pins = f"packaging/windows/sources/{version}-{architecture}"
+        lists = [f"{pins}/build-tools.tsv", f"{pins}/yt-dlp-microsoft-runtime.tsv"]
+        # The Notices folder and the source archives carry the same inventory files at the same paths.
+        self.assertEqual(stage["NOTICE_FILES"], stager["HANDOFF"])
+        inventory = (REPO / "docs/windows-dependencies.md").read_text(encoding="utf-8")
+        links = relative_links(inventory)
+        self.assertEqual({posixpath.normpath(posixpath.join("docs", target)) for target in links},
+                         {*stager["HANDOFF"][1:], *lists})
+        with TemporaryDirectory() as directory:
+            notices = Path(directory) / "Notices"
+            stage["stage_notices"](notices)
+            staged = {path.relative_to(notices).as_posix() for path in notices.rglob("*") if path.is_file()}
+            for name in (*stager["HANDOFF"], *lists):
+                self.assertIn(name, staged)
+                self.assertEqual((notices / name).read_bytes(), (REPO / name).read_bytes(), name)
+            for name in ("SOURCE.txt", "Video-Fetch-LICENSE.txt", "README.txt", "MANIFEST.tsv"):
+                self.assertIn(name, staged)
+            self.assertEqual((notices / "SOURCE.txt").read_bytes(), (REPO / pins / "SOURCE.txt").read_bytes())
+            # Nothing else is copied beside the extracted notice bundle.
+            with ZipFile(REPO / "docs/windows-notices.zip") as bundle:
+                extracted = {name for name in bundle.namelist() if not name.endswith("/")}
+            self.assertEqual(staged - extracted, {"SOURCE.txt", "Video-Fetch-LICENSE.txt", *stager["HANDOFF"], *lists})
+            # Each relative link resolves to a file inside Notices, as it does in the checkout.
+            for root in (REPO, notices):
+                document = root / "docs/windows-dependencies.md"
+                for target in links:
+                    resolved = (document.parent / target).resolve()
+                    with self.subTest(root=root.name, link=target):
+                        self.assertTrue(resolved.is_file())
+                        self.assertTrue(resolved.is_relative_to(root.resolve()))
+            # The paths the source directions name are in the folder they are read from.
+            directions = (notices / "SOURCE.txt").read_text(encoding="ascii")
+            for name in ("docs\\windows-dependencies.md", "MANIFEST.tsv", "texts\\", "Video-Fetch-LICENSE.txt"):
+                with self.subTest(named=name):
+                    self.assertIn(f" {name} ", directions)
+                    self.assertTrue((notices / PurePosixPath(name.replace("\\", "/"))).exists())
+
+    def test_source_directions_name_the_release_archives_support_route_and_rights(self):
+        version, architecture = release_name()
+        directions = (REPO / f"packaging/windows/sources/{version}-{architecture}/SOURCE.txt").read_bytes()
+        # Plain ASCII reads the same in Notepad under any code page.
+        text = directions.decode("ascii")
+        script = (REPO / "scripts/stage-windows-sources.py").read_text(encoding="utf-8")
+        self.assertIn('f"Video-Fetch-{release}-{group}-sources.zip"', script)
+        for group in ("media-tools", "yt-dlp"):
+            self.assertIn(f"Video-Fetch-{version}-{architecture}-{group}-sources.zip", text)
+        self.assertIn(f"https://github.com/andremunay/video-fetch/releases/tag/v{version}", text)
+        self.assertIn("https://github.com/andremunay/video-fetch/issues", text)
+        self.assertIn(f"Video Fetch {version} for Windows {architecture}", text)
+        for phrase in ("at no charge", "SHA-256", "GPL-3.0-or-later", "LGPL-2.1-or-later", "relinking",
+                       "reverse engineering", "Microsoft Store, do not restrict these rights"):
+            # Compare the wording regardless of line wrapping and line endings.
+            self.assertIn(phrase, " ".join(text.split()))
+
+
+class StoreLicenseTermsTests(unittest.TestCase):
+    def test_pasted_terms_fit_partner_center_and_keep_the_component_rights(self):
+        page = (REPO / "docs/store-license-terms.md").read_text(encoding="utf-8")
+        terms, = re.findall(r"^## Terms to paste\n.*?^```text\n(.*?)^```$", page, re.MULTILINE | re.DOTALL)
+        # Partner Center accepts up to 10,000 characters of plain text.
+        self.assertLessEqual(len(terms), 10_000)
+        flat = " ".join(terms.split())
+        # The MIT License appears unchanged, apart from line wrapping.
+        self.assertIn(" ".join((REPO / "LICENSE").read_text(encoding="utf-8").split()), flat)
+        version, _ = release_name()
+        for phrase in ("GNU General Public License, version 3 or later", "Nothing in these terms limits those rights",
+                       "GNU Lesser General Public License, version 2.1 or later",
+                       "relink ffmpeg.exe and ffprobe.exe with modified libraries",
+                       "reverse engineer them to debug such modifications",
+                       f"https://github.com/andremunay/video-fetch/releases/tag/v{version}",
+                       "https://github.com/andremunay/video-fetch/issues",
+                       "this section limits no right in any other component",
+                       "apply instead of the Microsoft Store Standard Application License Terms"):
+            self.assertIn(phrase, flat)
