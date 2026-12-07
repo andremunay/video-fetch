@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
+import zlib
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -93,7 +94,8 @@ def main():
     release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
     try:
         stage_or_verify(args, release, PACKAGING / "sources" / release)
-    except (ValueError, BadZipFile) as error:
+    # Report damaged archives, failed downloads and missing files without a traceback.
+    except (ValueError, BadZipFile, zlib.error, EOFError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{parser.prog}: error: {error}\n")
 
 

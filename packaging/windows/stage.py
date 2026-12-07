@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import sys
@@ -53,6 +54,9 @@ def bundled_files(path):
                 raise ValueError("entry outside the table of contents")
             name = data[offset + 18:offset + size].rstrip(b"\0").decode()
             body = data[start + position:start + position + stored]
+            # A repeated name could hide one of its copies from the inventory check.
+            if name in entries:
+                raise ValueError(f"{name} appears twice")
             entries[name] = zlib.decompress(body) if compressed else body
             offset += size
     except (struct.error, zlib.error, UnicodeDecodeError, ValueError) as error:
@@ -66,13 +70,21 @@ RUNTIME_LIST = "yt-dlp-microsoft-runtime.tsv"
 def runtime_inventory():
     identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
     release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
-    return PACKAGING / "sources" / release / RUNTIME_LIST
+    path = PACKAGING / "sources" / release / RUNTIME_LIST
+    if not path.is_file():
+        raise ValueError(f"{path} is missing; add the release pins for {release}")
+    return path
+
+
+# Microsoft's Universal CRT, Visual C++, OpenMP and MFC redistributable families, including debug builds.
+MICROSOFT_RUNTIME_PREFIXES = ("ucrtbase", "api-ms-win-", "vcruntime", "msvcp", "msvcr", "concrt",
+                              "vcomp", "vccorlib", "mfc")
 
 
 def is_microsoft_runtime(name):
     # Match by file name so a copy in an archive subdirectory cannot bypass the inventory.
     base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return base == "ucrtbase.dll" or base.startswith(("api-ms-win-", "vcruntime", "msvcp", "concrt"))
+    return base.endswith(".dll") and base.startswith(MICROSOFT_RUNTIME_PREFIXES)
 
 
 def read_runtime_inventory():
@@ -82,8 +94,11 @@ def read_runtime_inventory():
     expected = {}
     for number, row in enumerate(lines[1:], start=2):
         fields = row.split("\t")
-        if len(fields) != 3 or len(fields[0]) != 64 or not fields[1].isdigit() or not fields[2]:
-            raise ValueError(f"{RUNTIME_LIST} line {number}: expected SHA-256, byte count and file name")
+        if (len(fields) != 3 or re.fullmatch("[0-9a-f]{64}", fields[0]) is None
+                or re.fullmatch("[0-9]+", fields[1]) is None or not fields[2]):
+            raise ValueError(f"{RUNTIME_LIST} line {number}: expected lowercase SHA-256, byte count and file name")
+        if fields[2] in expected:
+            raise ValueError(f"{RUNTIME_LIST} line {number}: {fields[2]} is listed twice")
         expected[fields[2]] = (fields[0], int(fields[1]))
     return expected
 
@@ -94,8 +109,12 @@ def verify_microsoft_runtime(yt_dlp):
     bundled = {name: (hashlib.sha256(body).hexdigest(), len(body))
                for name, body in bundled_files(yt_dlp).items() if is_microsoft_runtime(name)}
     if bundled != expected:
-        changed = sorted(set(bundled.items()) ^ set(expected.items()))
-        raise ValueError(f"{yt_dlp.name}: Microsoft runtime files differ from {RUNTIME_LIST}: {changed}")
+        unlisted = sorted(bundled.keys() - expected.keys())
+        missing = sorted(expected.keys() - bundled.keys())
+        changed = [f"{name} is {bundled[name]}, listed as {expected[name]}"
+                   for name in sorted(bundled.keys() & expected.keys()) if bundled[name] != expected[name]]
+        raise ValueError(f"{yt_dlp.name}: Microsoft runtime files differ from {RUNTIME_LIST}: "
+                         f"unlisted {unlisted}, missing {missing}, changed {changed}")
 
 
 def stage_runtime(image, runtime, inputs):

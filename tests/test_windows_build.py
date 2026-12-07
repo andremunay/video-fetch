@@ -200,11 +200,26 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
                             {**files, "api-ms-win-core-file-l1-1-0.dll": b"new forwarder"},
                             {**files, "curl_cffi.libs/api-ms-win-crt-private-l1-1-0.dll": b"nested forwarder"},
                             {**files, "sub\\UCRTBASE.dll": b"nested crt"},
+                            {**files, "ucrtbased.dll": b"debug crt"},
+                            {**files, "msvcr120.dll": b"older c runtime"},
+                            {**files, "vcomp140.dll": b"openmp"},
+                            {**files, "vccorlib140.dll": b"winrt library"},
+                            {**files, "mfc140u.dll": b"mfc"},
                             {name: data for name, data in files.items() if name != "ucrtbase.dll"}):
                 executable.write_bytes(pyinstaller_onefile({name: (data, True) for name, data in changed.items()}))
                 with self.assertRaisesRegex(ValueError,
                                             "Microsoft runtime files differ from yt-dlp-microsoft-runtime.tsv"):
                     check(executable)
+            # The error says which side each difference comes from.
+            executable.write_bytes(pyinstaller_onefile(
+                {name: (data, True) for name, data in {**files, "ucrtbase.dll": b"another crt",
+                                                       "vcomp140.dll": b"openmp"}.items()}))
+            with self.assertRaises(ValueError) as caught:
+                check(executable)
+            message = str(caught.exception)
+            self.assertIn("unlisted ['vcomp140.dll'], missing []", message)
+            self.assertIn(f"ucrtbase.dll is ('{hashlib.sha256(b'another crt').hexdigest()}', 11), listed as "
+                          f"('{hashlib.sha256(files['ucrtbase.dll']).hexdigest()}', 13)", message)
             executable.write_bytes(b"MZ not an archive")
             with self.assertRaisesRegex(ValueError, "not a PyInstaller one-file executable"):
                 check(executable)
@@ -213,13 +228,29 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
             executable.write_bytes(pyinstaller_onefile({name: (data, True) for name, data in files.items()}))
             for text, message in (("sha256,bytes,filename\r\n", "expected the tab-separated header"),
                                   ("", "expected the tab-separated header"),
-                                  (rows[0] + "\r\n" + rows[1] + "\r\nshort\t1\tx.dll\r\n", "line 3: expected SHA-256"),
-                                  (rows[0] + "\r\n" + rows[1].replace("\t", " ", 1) + "\r\n", "line 2: expected SHA-256"),
+                                  (rows[0] + "\r\n" + rows[1] + "\r\nshort\t1\tx.dll\r\n", "line 3: expected lowercase SHA-256"),
+                                  (rows[0] + "\r\n" + rows[1].replace("\t", " ", 1) + "\r\n", "line 2: expected lowercase SHA-256"),
                                   (rows[0] + "\r\n" + rows[1].replace(f"\t{len(files[listed[0]])}\t", "\tmany\t")
-                                   + "\r\n", "line 2: expected SHA-256")):
+                                   + "\r\n", "line 2: expected lowercase SHA-256"),
+                                  (rows[0] + "\r\n" + rows[1].replace(rows[1][:64], rows[1][:64].upper())
+                                   + "\r\n", "line 2: expected lowercase SHA-256"),
+                                  (rows[0] + "\r\n" + rows[1].replace(f"\t{len(files[listed[0]])}\t", "\t²\t")
+                                   + "\r\n", "line 2: expected lowercase SHA-256"),
+                                  ("\r\n".join([*rows, rows[1]]) + "\r\n", "line 5: api-ms-win-crt-heap-l1-1-0.dll is listed twice")):
                 inventory.write_bytes(text.encode())
                 with self.assertRaisesRegex(ValueError, "yt-dlp-microsoft-runtime.tsv.*" + message):
                     check(executable)
+
+            # A manifest version without release pins names the missing folder.
+            inventory.unlink()
+            with self.assertRaisesRegex(ValueError, "yt-dlp-microsoft-runtime.tsv is missing; add the release pins for 1.0.0.0-x64"):
+                check(executable)
+
+            # A repeated archive entry could hide one copy, so it is refused.
+            repeated = pyinstaller_onefile({"ucrtbase.dll": (b"listed", True), "ucrtbasX.dll": (b"hidden", True)})
+            executable.write_bytes(repeated.replace(b"ucrtbasX.dll", b"ucrtbase.dll"))
+            with self.assertRaisesRegex(ValueError, "malformed PyInstaller archive \\(ucrtbase.dll appears twice\\)"):
+                stage["bundled_files"](executable)
 
             # Damaged archives fail with a clear message instead of hanging or a low-level error.
             valid = pyinstaller_onefile({name: (data, True) for name, data in files.items()})
@@ -238,11 +269,13 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
         pin = next(item for item in json.loads((repo / "packaging/windows/inputs.json").read_text())
                    if item["name"] == "yt-dlp.exe")
         cache = Path(os.environ.get("VIDEO_FETCH_INPUT_CACHE", Path(os.environ.get("LOCALAPPDATA", "")) / "VideoFetchBuild/inputs"))
-        # The build caches inputs under their digest and can still seed from an older flat cache.
-        candidates = [cache / pin["sha256"] / "yt-dlp.exe", cache / "yt-dlp.exe"]
-        executable = next((path for path in candidates if path.is_file()), None)
-        if executable is None:
-            self.skipTest(f"pinned yt-dlp.exe not cached in {cache}; set VIDEO_FETCH_INPUT_CACHE")
+        # The build caches inputs under their digest. Like the build, use an older flat cache entry
+        # only when it holds the pinned file, since the cache can be shared across releases.
+        executable = cache / pin["sha256"] / "yt-dlp.exe"
+        if not executable.is_file():
+            executable = cache / "yt-dlp.exe"
+            if not executable.is_file() or hashlib.sha256(executable.read_bytes()).hexdigest() != pin["sha256"]:
+                self.skipTest(f"pinned yt-dlp.exe not cached in {cache}; set VIDEO_FETCH_INPUT_CACHE")
         stage["verify"](executable, pin["sha256"])
         stage["verify_microsoft_runtime"](executable)
 
