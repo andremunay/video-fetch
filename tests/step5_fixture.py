@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from step3_fixture import generate
+from step3_fixture import alternate_host, generate
 
 
 WATCH = b"""<!doctype html>
@@ -66,14 +66,14 @@ document.querySelector('button').onclick = async () => {
 
 
 class Step5Server(ThreadingHTTPServer):
-    def __init__(self, directory, port=0):
+    def __init__(self, directory, port=0, host="127.0.0.1"):
         self.directory = Path(directory)
         generate(self.directory, "low", "128x72")
         generate(self.directory, "high", "384x216")
         generate(self.directory, "direct", "256x144", hls=False)
-        super().__init__(("127.0.0.1", port), Step5Handler)
-        self.origin = f"http://127.0.0.1:{self.server_port}"
-        self.media_origin = f"http://localhost:{self.server_port}"
+        super().__init__((host, port), Step5Handler)
+        self.origin = f"http://{host}:{self.server_port}"
+        self.media_origin = f"http://{alternate_host(host)}:{self.server_port}"
         self.choice = (f'<!doctype html><title>Two titles</title>'
                        f'<a href="{self.media_origin}/external.mp4">Third-party clip</a>'
                        f'<a href="/catalog/road-trip.mp4?topic=ads">Road trip</a>'
@@ -136,13 +136,23 @@ class Step5Handler(BaseHTTPRequestHandler):
         pass
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
-    args = parser.parse_args()
-    with TemporaryDirectory() as directory, Step5Server(directory, args.port) as server:
-        for path, body in (("/watch", WATCH), ("/choice", server.choice), ("/recover", RECOVERY)):
-            print(f"{server.origin}{path}  page.dump SHA-256 {sha256(body).hexdigest()}", flush=True)
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="address to bind and print, such as this PC's LAN address for a separate test PC")
+    return parser.parse_args(argv)
+
+
+def describe(server):
+    return [f"{server.origin}{path}  page.dump SHA-256 {sha256(body).hexdigest()}"
+            for path, body in (("/watch", WATCH), ("/choice", server.choice), ("/recover", RECOVERY))]
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    with TemporaryDirectory() as directory, Step5Server(directory, args.port, args.host) as server:
+        print(*describe(server), sep="\n", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

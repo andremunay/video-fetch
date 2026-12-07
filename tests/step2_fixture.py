@@ -65,7 +65,7 @@ MASTER = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=120000,RESOLUTION=128x72\nlow/in
 
 
 class PlayerServer(ThreadingHTTPServer):
-    def __init__(self, directory, port=0):
+    def __init__(self, directory, port=0, host="127.0.0.1"):
         self.directory = Path(directory)
         subprocess.run([
             "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
@@ -74,7 +74,8 @@ class PlayerServer(ThreadingHTTPServer):
         ], cwd=directory, check=True)
         self.master = "/stream/manifest?ticket=" + uuid4().hex
         self.requests = []
-        super().__init__(("127.0.0.1", port), PlayerHandler)
+        super().__init__((host, port), PlayerHandler)
+        self.origin = f"http://{host}:{self.server_port}"
 
 
 class PlayerHandler(BaseHTTPRequestHandler):
@@ -121,15 +122,24 @@ class PlayerHandler(BaseHTTPRequestHandler):
         print(fmt % args, flush=True)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
-    options = parser.parse_args()
-    with TemporaryDirectory() as directory, PlayerServer(directory, options.port) as server:
-        origin = f"http://127.0.0.1:{server.server_port}"
-        print(f"Player: {origin}/watch\nExpected master: {origin}{server.master}")
-        print(f"Expected page.dump SHA-256: {sha256(WATCH_HTML).hexdigest()}")
-        print(f"No media: {origin}/no-media", flush=True)
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="address to bind and print, such as this PC's LAN address for a separate test PC")
+    return parser.parse_args(argv)
+
+
+def describe(server):
+    origin = server.origin
+    return [f"Player: {origin}/watch", f"Expected master: {origin}{server.master}",
+            f"Expected page.dump SHA-256: {sha256(WATCH_HTML).hexdigest()}", f"No media: {origin}/no-media"]
+
+
+if __name__ == "__main__":
+    options = parse_args()
+    with TemporaryDirectory() as directory, PlayerServer(directory, options.port, options.host) as server:
+        print(*describe(server), sep="\n", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

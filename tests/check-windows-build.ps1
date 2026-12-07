@@ -1,5 +1,5 @@
 # Exercise the build operations with disposable inputs and a simulated signer.
-param([string] $Work, [ValidateSet('cache','signing')] [string] $Case)
+param([string] $Work, [ValidateSet('cache','signing','missing')] [string] $Case)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\packaging\windows\build-tools.ps1')
 
@@ -34,6 +34,85 @@ if ($Case -eq 'cache') {
     [IO.File]::WriteAllText($newPath, 'corrupt cache')
     Expect-Failure { Get-PinnedInput $cache $updated } 'SHA-256 mismatch'
     Assert-Digest $oldPath $first.sha256
+    return
+}
+
+if ($Case -eq 'missing') {
+    $release = Join-Path $Work 'release'
+    $layout = Join-Path $release 'layout'
+    foreach ($file in 'bin\ffmpeg.exe', 'bin\ffprobe.exe', 'runtime\pythonw.exe') {
+        [void] [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName((Join-Path $layout $file)))
+        [IO.File]::WriteAllText((Join-Path $layout $file), $file)
+    }
+    [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), '<Package><Identity Name="Fixture.App" ' +
+        'Publisher="CN=fixture" Version="1.2.3.4" ProcessorArchitecture="x64" /></Package>')
+    [IO.File]::WriteAllText((Join-Path $release 'Fixture.App_1.2.3.4_x64.msix'), 'release')
+    function Get-Tree($Path) {
+        $root = (Get-Item -LiteralPath $Path).FullName.TrimEnd('\') + '\'
+        return @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force | ForEach-Object {
+            $_.FullName.Substring($root.Length) + '=' + [IO.File]::ReadAllText($_.FullName) } | Sort-Object)
+    }
+    $releaseBefore = (Get-Tree $release) -join "`n"
+    function Test-MakeAppx {
+        $global:LASTEXITCODE = 0
+        if ($failure -eq 'packing') { $global:LASTEXITCODE = 1; return }
+        $directory = $args[[array]::IndexOf($args, '/d') + 1]
+        $target = $args[[array]::IndexOf($args, '/p') + 1]
+        $root = (Get-Item -LiteralPath $directory).FullName.TrimEnd('\') + '\'
+        $names = Get-ChildItem -LiteralPath $directory -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length) }
+        [IO.File]::WriteAllText($target, (($names | Sort-Object) -join ';'))
+    }
+    function New-SelfSignedCertificate {
+        $subject = $args[[array]::IndexOf($args, '-Subject') + 1]
+        if ($subject -ne 'CN=fixture') { throw "Unexpected publisher $subject" }
+        return @{Thumbprint='fixture'}
+    }
+    function Test-Signer {
+        $global:LASTEXITCODE = 0
+        if ($failure -eq 'signing') { $global:LASTEXITCODE = 1 }
+        [IO.File]::AppendAllText($args[-1], ' signed')
+    }
+    function Export-Certificate($Cert, $FilePath) { [IO.File]::WriteAllText($FilePath, 'public') }
+    function Remove-Item($LiteralPath, [switch]$DeleteKey) {
+        if (-not $DeleteKey -or $LiteralPath -ne 'Cert:\CurrentUser\My\fixture') { throw 'Unexpected cleanup' }
+        $removals.Made++
+    }
+    $maker = Join-Path $PSScriptRoot 'make-missing-component-msix.ps1'
+    function Invoke-Missing($Output, $Tool = 'ffmpeg.exe') {
+        & $maker -Layout $layout -OutputDirectory $Output -Tool $Tool -MakeAppx 'Test-MakeAppx' -SignTool 'Test-Signer' | Out-Null
+    }
+
+    $failure = 'none'
+    $removals = @{Made = 0}
+    $output = Join-Path $Work 'test package'
+    Invoke-Missing $output
+    $expected = 'Fixture.App_1.2.3.4_x64-missing-ffmpeg-test-dev'
+    $outputs = @(Get-ChildItem -LiteralPath $output -Force | ForEach-Object Name | Sort-Object)
+    if (($outputs -join ';') -ne "$expected.cer;$expected.msix") { throw "Unexpected outputs: $($outputs -join ';')" }
+    $packed = [IO.File]::ReadAllText((Join-Path $output "$expected.msix"))
+    if ($packed -ne 'AppxManifest.xml;bin\ffprobe.exe;runtime\pythonw.exe signed') { throw "Unexpected package: $packed" }
+    if ([IO.File]::ReadAllText((Join-Path $output "$expected.cer")) -ne 'public') { throw 'Certificate missing' }
+    if ($removals.Made -ne 1) { throw 'Temporary signing key was not removed' }
+    if (((Get-Tree $release) -join "`n") -ne $releaseBefore) { throw 'Release layout or package changed' }
+
+    Expect-Failure { Invoke-Missing $output } 'empty output directory'
+    $sibling = Join-Path $release 'missing'
+    foreach ($inside in $release, $layout, (Join-Path $layout 'bin\copy'), $sibling) {
+        Expect-Failure { Invoke-Missing $inside } 'outside the layout'
+    }
+    if ([IO.Directory]::Exists($sibling)) { throw 'Rejected output under the release folder was created' }
+    $unused = Join-Path $Work 'unused'
+    Expect-Failure { Invoke-Missing $unused 'node.exe' } 'no bin\\node.exe'
+    Expect-Failure { Invoke-Missing $unused '..\runtime\pythonw.exe' } 'Name one executable'
+    if ([IO.Directory]::Exists($unused)) { throw 'Rejected input created an output directory' }
+    foreach ($failure in 'packing', 'signing') {
+        $removals.Made = 0
+        $failed = Join-Path $Work "failed $failure"
+        Expect-Failure { Invoke-Missing $failed } $(if ($failure -eq 'packing') { 'MakeAppx' } else { 'signing failed' })
+        if (@(Get-ChildItem -LiteralPath $failed -Force).Count) { throw "Stray output after $failure failure" }
+        if ($removals.Made -ne [int]($failure -eq 'signing')) { throw "Unexpected key cleanup after $failure" }
+    }
+    if (((Get-Tree $release) -join "`n") -ne $releaseBefore) { throw 'Release layout or package changed' }
     return
 }
 
