@@ -26,7 +26,8 @@ if (-not [IO.File]::Exists((Join-Path $source "bin\$Tool"))) { throw "The layout
 
 $output = Get-FullPath $OutputDirectory
 if (($output + '\').StartsWith($source + '\', [StringComparison]::OrdinalIgnoreCase) -or
-    ($source + '\').StartsWith($output + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    ($source + '\').StartsWith($output + '\', [StringComparison]::OrdinalIgnoreCase) -or
+    ($output + '\').StartsWith([IO.Path]::GetDirectoryName($source).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw "Choose an output directory outside the layout and its release folder: $output"
 }
 $output = [IO.Directory]::CreateDirectory($output).FullName

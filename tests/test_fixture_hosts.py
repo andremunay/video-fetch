@@ -84,6 +84,32 @@ class FixtureHostServingTests(unittest.TestCase):
         self.assertTrue(all(line.startswith(origin + "/") for line in step5_fixture.describe(step5)))
         self.assertEqual(self.get(step5, "/watch"), (200, step5_fixture.WATCH))
 
+    def test_mirror_keeps_the_ticket_only_when_it_is_the_same_origin(self):
+        same = self.serve(step3_fixture.Step3Server, "localhost")
+        origin = f"http://localhost:{same.server_port}"
+        media = {"Cookie": "viewer=allowed", "X-Media-Ticket": "ticket=step3", "User-Agent": "Chrome/1",
+                 "Referer": origin + "/frame"}
+        connection = HTTPConnection("127.0.0.1", same.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/stream/high/packed.bin", headers={**media, "Host": f"localhost:{same.server_port}"})
+        redirect = connection.getresponse()
+        redirect.read()
+        self.assertEqual(redirect.status, 302)
+        location = redirect.getheader("Location")
+        self.assertTrue(location.startswith(origin + "/mirror/packed.bin?"), location)
+        size = same.directory.joinpath("high", "init.mp4").stat().st_size
+        span = f"bytes=0-{size - 1}"
+        followed = {"Host": f"localhost:{same.server_port}", "X-Media-Ticket": "ticket=step3", "Range": span}
+        status, body = self.get(same, location[len(origin):], followed)
+        self.assertEqual((status, len(body)), (206, size))
+
+        cross = self.serve(step3_fixture.Step3Server)
+        path = "/mirror/packed.bin?sig=m%2F%2b&key=two"
+        other = cross.directory.joinpath("high", "init.mp4").stat().st_size
+        host = {"Host": f"localhost:{cross.server_port}", "Range": f"bytes=0-{other - 1}"}
+        self.assertEqual(self.get(cross, path, {**host, "X-Media-Ticket": "ticket=step3"})[0], 403)
+        self.assertEqual(self.get(cross, path, host)[0], 206)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,9 +96,11 @@ if ($Case -eq 'missing') {
     if (((Get-Tree $release) -join "`n") -ne $releaseBefore) { throw 'Release layout or package changed' }
 
     Expect-Failure { Invoke-Missing $output } 'empty output directory'
-    foreach ($inside in $release, $layout, (Join-Path $layout 'bin\copy')) {
+    $sibling = Join-Path $release 'missing'
+    foreach ($inside in $release, $layout, (Join-Path $layout 'bin\copy'), $sibling) {
         Expect-Failure { Invoke-Missing $inside } 'outside the layout'
     }
+    if ([IO.Directory]::Exists($sibling)) { throw 'Rejected output under the release folder was created' }
     $unused = Join-Path $Work 'unused'
     Expect-Failure { Invoke-Missing $unused 'node.exe' } 'no bin\\node.exe'
     Expect-Failure { Invoke-Missing $unused '..\runtime\pythonw.exe' } 'Name one executable'

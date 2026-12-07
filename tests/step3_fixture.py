@@ -94,6 +94,7 @@ class Step3Server(ThreadingHTTPServer):
         super().__init__((host, port), Step3Handler)
         self.origin = f"http://{host}:{self.server_port}"
         self.mirror_host = alternate_host(host)
+        self.server_address_host = host
 
 
 class Step3Handler(BaseHTTPRequestHandler):
@@ -115,7 +116,10 @@ class Step3Handler(BaseHTTPRequestHandler):
                 or "Chrome/" not in self.headers.get("User-Agent", "")):
             self.send_error(403)
             return
-        if path == "/mirror/packed.bin" and (host.rsplit(":", 1)[0] != self.server.mirror_host or cookies or ticket or
+        # The ticket must be stripped only when the mirror is a different origin from the server.
+        cross_origin = self.server.mirror_host != self.server.server_address_host
+        if path == "/mirror/packed.bin" and (host.rsplit(":", 1)[0] != self.server.mirror_host or cookies or
+                                             (ticket and cross_origin) or
                                              self.path != "/mirror/packed.bin?sig=m%2F%2b&key=two"):
             self.send_error(403)
             return
