@@ -481,7 +481,9 @@ Tester then reinstalled the release candidate, with status **Ok**. Its installed
 
 The window was driven by commands to its controls rather than by mouse and keyboard; Step 8 covers keyboard and Narrator use. Sound in the downloaded film was confirmed only by the human tester. Media Player's window title does not name the file. **Open video** passes the saved path shown in the window.
 
-The test-only certificates `FF149109EBA917ABE97A69173C9CEC02ADFE9B03` and `F4CEEC99B8F5C0B6E201B91C1F28EB0E726ED9E0` remain trusted on the test PC until cleanup.
+After the checks, both test-only certificates (`FF149109EBA917ABE97A69173C9CEC02ADFE9B03` and `F4CEEC99B8F5C0B6E201B91C1F28EB0E726ED9E0`) were removed from **Trusted People**, leaving it empty, and the test scripts and tool copies were deleted. The release candidate stays installed for Tester with status **Ok**.
+
+**Review fixes.** `4f7d778` changed only test tooling, after the runs above. On a non-loopback host the Step 3 mirror now accepts the media ticket, because that mirror is same-origin there. The missing-component script also refuses an output folder inside the release folder. The laptop runs used `a65896f` and did not exercise either path: they covered Step 3 `direct.mp4` and `/interrupt` only, and wrote the test package outside the release folder. On the development PC at `4f7d778`, the Step 3 `/watch` page served on `localhost` saved the expected 70,644-byte video through `video_fetch.run`, where `a65896f` had returned HTTP 403. The fixture-host, Windows build, filter regression and Step 3 regression tests passed. Lower-priority fixture and script findings are tracked in [#24](https://github.com/andremunay/video-fetch/issues/24)–[#27](https://github.com/andremunay/video-fetch/issues/27).
 
 ## Step 10 - Certify and publish the free Microsoft Store app
 
