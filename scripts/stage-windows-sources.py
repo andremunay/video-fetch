@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import re
 import runpy
 import subprocess
 from pathlib import Path
@@ -57,11 +58,19 @@ def read_pins(group, manifest):
     lines = manifest.splitlines()
     if not lines or lines[0] != "sha256\tfilename\tsource":
         raise ValueError(f"{group}.tsv: expected the tab-separated header sha256, filename, source")
-    rows = []
+    rows, names = [], set()
     for number, line in enumerate(lines[1:], start=2):
+        if not line.strip():
+            continue
         fields = line.split("\t")
-        if len(fields) != 3 or not all(fields):
-            raise ValueError(f"{group}.tsv line {number}: expected SHA-256, file name and source URL")
+        # Inputs sit at the top of the ZIP, beside the manifest; release files live under folders.
+        if (len(fields) != 3 or re.fullmatch("[0-9a-f]{64}", fields[0]) is None
+                or re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*", fields[1]) is None
+                or fields[1] == "SOURCE-INPUTS.tsv" or not fields[2].startswith("https://")):
+            raise ValueError(f"{group}.tsv line {number}: expected lowercase SHA-256, plain file name and HTTPS source")
+        if fields[1].lower() in names:
+            raise ValueError(f"{group}.tsv line {number}: {fields[1]} is listed twice")
+        names.add(fields[1].lower())
         rows.append(dict(zip(("sha256", "filename", "source"), fields)))
     return rows
 

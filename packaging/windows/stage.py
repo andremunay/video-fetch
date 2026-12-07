@@ -40,8 +40,12 @@ def windows_name(name):
     return "/".join(part.rstrip(". ") for part in name.replace("\\", "/").lower().split("/"))
 
 
+# PyInstaller table-of-contents types for runtime options, modules, packages and scripts.
+NOT_EXTRACTED = (b"o", b"m", b"M", b"s")
+
+
 def bundled_files(path):
-    """Read the files embedded in a PyInstaller one-file executable (archive format 2.1 and later)."""
+    """Read the files a PyInstaller one-file executable extracts (archive format 2.1 and later)."""
     data = path.read_bytes()
     cookie = data.rfind(b"MEI\x0c\x0b\x0a\x0b\x0e")
     if cookie < 0:
@@ -54,11 +58,15 @@ def bundled_files(path):
         if start < 0 or end > cookie:
             raise ValueError("table of contents outside the archive")
         while offset < end:
-            size, position, stored, _, compressed = struct.unpack("!IIIIB", data[offset:offset + 17])
+            size, position, stored, _, compressed, kind = struct.unpack("!IIIIBc", data[offset:offset + 18])
             if size < 18 or offset + size > end or start + position + stored > start + toc:
                 raise ValueError("entry outside the table of contents")
             name = data[offset + 18:offset + size].rstrip(b"\0").decode()
             body = data[start + position:start + position + stored]
+            offset += size
+            # Runtime options, modules and scripts are read in place, never extracted as files.
+            if kind in NOT_EXTRACTED:
+                continue
             # Refuse names that the bootloader or Windows could resolve to another file: a NUL ends the
             # name early, non-ASCII letters fold case differently, and streams, short names and empty,
             # current or parent folder segments alias other paths.
@@ -71,7 +79,6 @@ def bundled_files(path):
                 raise ValueError(f"{name} appears twice")
             extracted.add(windows_name(name))
             entries[name] = zlib.decompress(body) if compressed else body
-            offset += size
     except (struct.error, zlib.error, UnicodeDecodeError, ValueError) as error:
         raise ValueError(f"{path.name}: malformed PyInstaller archive ({error})") from None
     return entries
@@ -106,10 +113,15 @@ def read_runtime_inventory():
         raise ValueError(f"{RUNTIME_LIST}: expected the tab-separated header sha256, bytes, filename")
     expected = {}
     for number, row in enumerate(lines[1:], start=2):
+        if not row.strip():
+            continue
         fields = row.split("\t")
         if (len(fields) != 3 or re.fullmatch("[0-9a-f]{64}", fields[0]) is None
                 or re.fullmatch("[0-9]+", fields[1]) is None or not fields[2]):
             raise ValueError(f"{RUNTIME_LIST} line {number}: expected lowercase SHA-256, byte count and file name")
+        # Only top-level files the runtime check selects can ever match a bundled file.
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", fields[2]) is None or not is_microsoft_runtime(fields[2]):
+            raise ValueError(f"{RUNTIME_LIST} line {number}: {fields[2]} is not a top-level Microsoft runtime DLL")
         # Names are compared as Windows extracts them, so case and trailing dots don't matter.
         if windows_name(fields[2]) in expected:
             raise ValueError(f"{RUNTIME_LIST} line {number}: {fields[2]} is listed twice")

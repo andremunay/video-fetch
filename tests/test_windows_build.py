@@ -100,8 +100,17 @@ class SourceArchiveTests(unittest.TestCase):
             # A damaged pin list names the file and line.
             pin_list = root / pins / "yt-dlp.tsv"
             good_pins = pin_list.read_bytes()
+            row = f"{digest}\tfixture.src\thttps://example.invalid/fixture.src"
             for text, message in (("sha-256\tfilename\tsource\n", "yt-dlp.tsv: expected the tab-separated header"),
-                                  (f"sha256\tfilename\tsource\n{digest}\n", "yt-dlp.tsv line 2: expected SHA-256")):
+                                  (f"sha256\tfilename\tsource\n{digest}\n", "yt-dlp.tsv line 2: expected lowercase SHA-256"),
+                                  (f"sha256\tfilename\tsource\n{row.replace(digest, digest.upper())}\n", "line 2: expected lowercase SHA-256"),
+                                  (f"sha256\tfilename\tsource\n{row.replace('fixture.src', '../x.src', 1)}\n",
+                                   "line 2: expected lowercase SHA-256, plain file name"),
+                                  (f"sha256\tfilename\tsource\n{row.replace('fixture.src', 'SOURCE-INPUTS.tsv', 1)}\n",
+                                   "line 2: expected lowercase SHA-256, plain file name"),
+                                  (f"sha256\tfilename\tsource\n{row.replace('https:', 'http:')}\n", "HTTPS source"),
+                                  (f"sha256\tfilename\tsource\n{row}\n\n{row.replace('fixture', 'FIXTURE', 1)}\n",
+                                   "line 4: FIXTURE.src is listed twice")):
                 pin_list.write_text(text)
                 result = subprocess.run(stage_command, capture_output=True, text=True, env=env)
                 self.assertNotEqual(result.returncode, 0)
@@ -167,11 +176,11 @@ class SourceArchiveTests(unittest.TestCase):
 def pyinstaller_onefile(entries):
     """Build a minimal PyInstaller 2.1+ one-file executable holding the given files."""
     body, toc = b"", b""
-    for name, (data, compress) in entries.items():
+    for name, (data, compress, *kind) in entries.items():
         stored = zlib.compress(data) if compress else data
         encoded = name.encode() + b"\0"
         size = 18 + len(encoded) + (-(18 + len(encoded)) % 16)
-        toc += struct.pack("!IIIIBc", size, len(body), len(stored), len(data), compress, b"b")
+        toc += struct.pack("!IIIIBc", size, len(body), len(stored), len(data), compress, (kind or [b"b"])[0])
         toc += encoded.ljust(size - 18, b"\0")
         body += stored
     length = len(body) + len(toc) + 88
@@ -305,8 +314,19 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
             check.__globals__["PACKAGING"] = packaging
             executable = packaging / "yt-dlp.exe"
             executable.write_bytes(pyinstaller_onefile({"vcruntime140.dll": (body, True)}))
-            inventory.write_bytes(f"sha256\tbytes\tfilename\r\n{row}VCRUNTIME140.dll\r\n".encode())
+            inventory.write_bytes(f"sha256\tbytes\tfilename\r\n{row}VCRUNTIME140.dll\r\n\r\n".encode())
             check(executable)
+            # Options, modules and scripts are never extracted, so their names are not file names.
+            executable.write_bytes(pyinstaller_onefile({
+                "vcruntime140.dll": (body, True), "W ignore::DeprecationWarning": (b"", False, b"o"),
+                "pyi_rth~hook": (b"code", True, b"s"), "VCRUNTIME140.dll": (b"module", True, b"m")}))
+            self.assertEqual(stage["bundled_files"](executable), {"vcruntime140.dll": body})
+            check(executable)
+            # A listed name the check can never select is reported on its line.
+            for name in ("python314.dll", "sub\\vcruntime140_1.dll"):
+                inventory.write_bytes(f"sha256\tbytes\tfilename\r\n{row}VCRUNTIME140.dll\r\n{row}{name}\r\n".encode())
+                with self.assertRaisesRegex(ValueError, "line 3: .* is not a top-level Microsoft runtime DLL"):
+                    check(executable)
             inventory.write_bytes(f"sha256\tbytes\tfilename\r\n{row}VCRUNTIME140.dll\r\n{row}vcruntime140.dll\r\n".encode())
             with self.assertRaisesRegex(ValueError, "line 3: vcruntime140.dll is listed twice"):
                 check(executable)
