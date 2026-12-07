@@ -260,6 +260,12 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
                 executable.write_bytes(pyinstaller_onefile({first: (b"listed", True), alias: (b"hidden", True)}))
                 with self.assertRaisesRegex(ValueError, "appears twice"):
                     stage["bundled_files"](executable)
+            # Names Windows could resolve to another file are refused outright.
+            for unsafe in ("ucrtbase.dll::$DATA", "UCRTBA~1.DLL", "sub//ucrtbase.dll", "./ucrtbase.dll",
+                           "sub/../ucrtbase.dll", "sub\\. \\ucrtbase.dll"):
+                executable.write_bytes(pyinstaller_onefile({"ucrtbase.dll": (b"listed", True), unsafe: (b"hidden", True)}))
+                with self.assertRaisesRegex(ValueError, "malformed PyInstaller archive \\(unsafe entry name"):
+                    stage["bundled_files"](executable)
 
             # Damaged archives fail with a clear message instead of hanging or a low-level error.
             valid = pyinstaller_onefile({name: (data, True) for name, data in files.items()})
@@ -271,6 +277,26 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
                 executable.write_bytes(damaged)
                 with self.assertRaisesRegex(ValueError, "malformed PyInstaller archive"):
                     stage["bundled_files"](executable)
+
+    def test_runtime_names_match_as_windows_extracts_them(self):
+        repo = Path(__file__).resolve().parents[1]
+        stage = runpy.run_path(str(repo / "packaging/windows/stage.py"))
+        check = stage["verify_microsoft_runtime"]
+        body = b"vc runtime"
+        row = f"{hashlib.sha256(body).hexdigest()}\t{len(body)}\t"
+        with TemporaryDirectory() as directory:
+            packaging = Path(directory)
+            shutil.copyfile(repo / "packaging/windows/AppxManifest.xml", packaging / "AppxManifest.xml")
+            inventory = packaging / "sources" / "1.0.0.0-x64" / "yt-dlp-microsoft-runtime.tsv"
+            inventory.parent.mkdir(parents=True)
+            check.__globals__["PACKAGING"] = packaging
+            executable = packaging / "yt-dlp.exe"
+            executable.write_bytes(pyinstaller_onefile({"vcruntime140.dll": (body, True)}))
+            inventory.write_bytes(f"sha256\tbytes\tfilename\r\n{row}VCRUNTIME140.dll\r\n".encode())
+            check(executable)
+            inventory.write_bytes(f"sha256\tbytes\tfilename\r\n{row}VCRUNTIME140.dll\r\n{row}vcruntime140.dll\r\n".encode())
+            with self.assertRaisesRegex(ValueError, "line 3: vcruntime140.dll is listed twice"):
+                check(executable)
 
     def test_pinned_yt_dlp_matches_the_inventory_when_cached(self):
         repo = Path(__file__).resolve().parents[1]

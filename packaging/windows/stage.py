@@ -59,6 +59,11 @@ def bundled_files(path):
                 raise ValueError("entry outside the table of contents")
             name = data[offset + 18:offset + size].rstrip(b"\0").decode()
             body = data[start + position:start + position + stored]
+            # Refuse names that Windows could resolve to another file: streams, short names and
+            # empty, current or parent folder segments.
+            parts = name.replace("\\", "/").split("/")
+            if ":" in name or "~" in name or any(part.rstrip(". ") == "" for part in parts):
+                raise ValueError(f"unsafe entry name {name!r}")
             # A repeated name, as Windows would extract it, could hide one copy from the inventory check.
             if windows_name(name) in extracted:
                 raise ValueError(f"{name} appears twice")
@@ -103,16 +108,17 @@ def read_runtime_inventory():
         if (len(fields) != 3 or re.fullmatch("[0-9a-f]{64}", fields[0]) is None
                 or re.fullmatch("[0-9]+", fields[1]) is None or not fields[2]):
             raise ValueError(f"{RUNTIME_LIST} line {number}: expected lowercase SHA-256, byte count and file name")
-        if fields[2] in expected:
+        # Names are compared as Windows extracts them, so case and trailing dots don't matter.
+        if windows_name(fields[2]) in expected:
             raise ValueError(f"{RUNTIME_LIST} line {number}: {fields[2]} is listed twice")
-        expected[fields[2]] = (fields[0], int(fields[1]))
+        expected[windows_name(fields[2])] = (fields[0], int(fields[1]))
     return expected
 
 
 def verify_microsoft_runtime(yt_dlp):
     """Match the Microsoft runtime DLLs inside yt-dlp to the release's redistribution inventory."""
     expected = read_runtime_inventory()
-    bundled = {name: (hashlib.sha256(body).hexdigest(), len(body))
+    bundled = {windows_name(name): (hashlib.sha256(body).hexdigest(), len(body))
                for name, body in bundled_files(yt_dlp).items() if is_microsoft_runtime(name)}
     if bundled != expected:
         unlisted = sorted(bundled.keys() - expected.keys())
