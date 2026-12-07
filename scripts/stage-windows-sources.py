@@ -53,24 +53,22 @@ def check_build_tree(build):
             check(source, digest, path)
 
 
-def verify(path, manifest, rows, observed, tools=None):
+def verify(path, manifest, rows, observed, records=()):
     with ZipFile(path) as archive:
-        expected = ["SOURCE-INPUTS.tsv", *(r["filename"] for r in rows), *HANDOFF,
-                    *("observed/" + name for name in observed), *(["BUILD-TOOLS.tsv"] if tools else [])]
+        expected = ["SOURCE-INPUTS.tsv", *(r["filename"] for r in rows), *HANDOFF, *records,
+                    *("observed/" + name for name in observed)]
         if sorted(archive.namelist()) != sorted(expected):
             raise ValueError(f"Unexpected or missing archive members in {path}")
         if archive.read("SOURCE-INPUTS.tsv").decode().splitlines() != manifest.splitlines():
             raise ValueError(f"Source manifest differs from the release pins in {path}")
-        if tools and archive.read("BUILD-TOOLS.tsv").decode().splitlines() != tools.splitlines():
-            raise ValueError(f"Build tool list differs from the release pins in {path}")
         for row in rows:
             with archive.open(row["filename"]) as source:
                 check(source, row["sha256"], row["filename"])
-        for name in HANDOFF:
+        for name in (*HANDOFF, *records):
             actual = archive.read(name)
             reference = (REPO / name).read_bytes()
-            # Git may check out the inventory and configuration with CRLF on Windows.
-            if name.endswith((".md", ".txt")):
+            # Git may check out the inventory, configuration and release lists with CRLF on Windows.
+            if name.endswith((".md", ".txt", ".tsv")):
                 actual = actual.replace(b"\r\n", b"\n")
                 reference = reference.replace(b"\r\n", b"\n")
             if actual != reference:
@@ -101,11 +99,12 @@ def main():
         rows = list(csv.DictReader(manifest.splitlines(), delimiter="\t"))
         media = group == "media-tools"
         observed = (pins / "media-build-files.txt").read_text().splitlines() if media else []
+        # Keep the release lists at their checkout paths so the inventory's relative links resolve.
         # Host-only build tools are listed with their download URLs, not redistributed.
-        tools = (pins / "build-tools.tsv").read_text(encoding="utf-8") if media else None
+        records = [(pins / ("build-tools.tsv" if media else "yt-dlp-ucrt.tsv")).relative_to(REPO).as_posix()]
         path = args.output / f"Video-Fetch-{release}-{group}-sources.zip"
         if args.verify_only:
-            digest = verify(path, manifest, rows, observed, tools)
+            digest = verify(path, manifest, rows, observed, records)
         else:
             args.output.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=args.output, suffix=".part", delete=False) as partial:
@@ -113,15 +112,13 @@ def main():
             try:
                 with ZipFile(temporary, "w") as archive:
                     archive.writestr("SOURCE-INPUTS.tsv", manifest)
-                    if tools:
-                        archive.writestr("BUILD-TOOLS.tsv", tools)
                     for row in rows:
                         archive.write(acquire(args.cache / group, row), row["filename"])
-                    for name in HANDOFF:
+                    for name in (*HANDOFF, *records):
                         archive.write(REPO / name, name)
                     for name in observed:
                         archive.write(args.ffmpeg_build / name, "observed/" + name)
-                digest = verify(temporary, manifest, rows, observed, tools)
+                digest = verify(temporary, manifest, rows, observed, records)
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)

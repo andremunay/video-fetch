@@ -41,9 +41,10 @@ class SourceArchiveTests(unittest.TestCase):
         pins = Path("packaging/windows/sources") / release
         allowlist = pins / "media-build-files.txt"
         tools = pins / "build-tools.tsv"
+        ucrt = pins / "yt-dlp-ucrt.tsv"
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in (script, "packaging/windows/AppxManifest.xml", allowlist, tools, *handoff):
+            for name in (script, "packaging/windows/AppxManifest.xml", allowlist, tools, ucrt, *handoff):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(repo / name, target)
@@ -97,13 +98,19 @@ class SourceArchiveTests(unittest.TestCase):
             private_member = "observed/ffbuild/config.log"
             with ZipFile(media) as archive:
                 self.assertIn("observed/config_components.h", archive.namelist())
-                # Host build tools are listed for download, not shipped.
-                self.assertEqual(archive.read("BUILD-TOOLS.tsv").decode().splitlines(), (repo / tools).read_text().splitlines())
+                # Host build tools are listed for download at their checkout path, not shipped.
+                self.assertEqual(archive.read(tools.as_posix()).decode().splitlines(),
+                                 (repo / tools).read_text().splitlines())
                 self.assertFalse(any(name.endswith(".deb") for name in archive.namelist()))
                 self.assertNotIn("observed/ffmpeg.exe", archive.namelist())
                 self.assertIn("observed/ffmpeg_g.map", archive.namelist())
                 self.assertIn("observed/ffbuild/bin2c_host.d", archive.namelist())
                 self.assertNotIn(private_member, archive.namelist())
+            with ZipFile(output / f"Video-Fetch-{release}-yt-dlp-sources.zip") as archive:
+                # The inventory's relative link to the Universal CRT list resolves inside the ZIP.
+                self.assertEqual(archive.read(ucrt.as_posix()).decode().splitlines(),
+                                 (repo / ucrt).read_text().splitlines())
+                self.assertNotIn(tools.as_posix(), archive.namelist())
             for path in output.glob("*.zip"):
                 with ZipFile(path) as archive:
                     for name in archive.namelist():
@@ -172,9 +179,11 @@ class UniversalCrtInventoryTests(unittest.TestCase):
             self.assertEqual(stage["bundled_files"](executable), files)
             stage["verify_ucrt"](executable)
 
-            # A changed, added or missing runtime file stops the build.
+            # A changed, added, nested or missing runtime file stops the build.
             for changed in ({**files, "ucrtbase.dll": b"another crt"},
                             {**files, "api-ms-win-core-file-l1-1-0.dll": b"new forwarder"},
+                            {**files, "curl_cffi.libs/api-ms-win-crt-private-l1-1-0.dll": b"nested forwarder"},
+                            {**files, "sub\\UCRTBASE.dll": b"nested crt"},
                             {name: data for name, data in files.items() if name != "ucrtbase.dll"}):
                 executable.write_bytes(pyinstaller_onefile({name: (data, True) for name, data in changed.items()}))
                 with self.assertRaisesRegex(ValueError, "Universal CRT files differ from yt-dlp-ucrt.tsv"):
@@ -183,14 +192,39 @@ class UniversalCrtInventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a PyInstaller one-file executable"):
                 stage["verify_ucrt"](executable)
 
+            # Damaged archives fail with a clear message instead of hanging or a low-level error.
+            valid = pyinstaller_onefile({name: (data, True) for name, data in files.items()})
+            toc = valid.index(b"ucrtbase.dll") - 18
+            for damaged in (valid[:toc] + b"\0\0\0\0" + valid[toc + 4:],  # entry length 0
+                            valid[:toc + 4] + b"\xff\xff\xff\xff" + valid[toc + 8:],  # data outside the archive
+                            valid[:toc + 4] + b"\0\0\0\x01" + valid[toc + 8:],  # data that doesn't decompress
+                            valid[valid.index(b"MEI\x0c"):]):  # archive truncated before its contents
+                executable.write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, "malformed PyInstaller archive"):
+                    stage["bundled_files"](executable)
+
     def test_pinned_yt_dlp_matches_the_inventory_when_cached(self):
         repo = Path(__file__).resolve().parents[1]
         stage = runpy.run_path(str(repo / "packaging/windows/stage.py"))
         pin = next(item for item in json.loads((repo / "packaging/windows/inputs.json").read_text())
                    if item["name"] == "yt-dlp.exe")
         cache = Path(os.environ.get("VIDEO_FETCH_INPUT_CACHE", Path(os.environ.get("LOCALAPPDATA", "")) / "VideoFetchBuild/inputs"))
-        executable = cache / pin["sha256"] / "yt-dlp.exe"
-        if not executable.is_file():
-            self.skipTest(f"pinned yt-dlp.exe not cached at {executable}")
+        # The build caches inputs under their digest and can still seed from an older flat cache.
+        candidates = [cache / pin["sha256"] / "yt-dlp.exe", cache / "yt-dlp.exe"]
+        executable = next((path for path in candidates if path.is_file()), None)
+        if executable is None:
+            self.skipTest(f"pinned yt-dlp.exe not cached in {cache}; set VIDEO_FETCH_INPUT_CACHE")
         stage["verify"](executable, pin["sha256"])
         stage["verify_ucrt"](executable)
+
+    def test_build_tool_list_matches_the_media_recipe(self):
+        repo = Path(__file__).resolve().parents[1]
+        recipe = (repo / "scripts/build-store-ffmpeg.sh").read_text()
+        packages = recipe.split("<<'PACKAGES'\n", 1)[1].split("\nPACKAGES\n", 1)[0].splitlines()
+        snapshot = "https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/"
+        downloaded = {(digest, path.rsplit("/", 1)[-1], snapshot + path)
+                      for digest, path in (line.split() for line in packages)}
+        self.assertIn(snapshot, recipe)
+        listed = (repo / "packaging/windows/sources/1.0.0.0-x64/build-tools.tsv").read_text().splitlines()
+        self.assertEqual(listed[0], "sha256\tfilename\tsource")
+        self.assertEqual({tuple(row.split("\t")) for row in listed[1:]}, downloaded)

@@ -40,28 +40,44 @@ def bundled_files(path):
     cookie = data.rfind(b"MEI\x0c\x0b\x0a\x0b\x0e")
     if cookie < 0:
         raise ValueError(f"{path.name} is not a PyInstaller one-file executable")
-    # The cookie is the magic, archive length, table offset and length, Python version and a 64-byte DLL name.
-    length, toc, toc_length = struct.unpack("!III", data[cookie + 8:cookie + 20])
-    start = cookie + 88 - length
-    entries, offset, end = {}, start + toc, start + toc + toc_length
-    while offset < end:
-        size, position, stored, _, compressed = struct.unpack("!IIIIB", data[offset:offset + 17])
-        name = data[offset + 18:offset + size].rstrip(b"\0").decode()
-        body = data[start + position:start + position + stored]
-        entries[name] = zlib.decompress(body) if compressed else body
-        offset += size
+    try:
+        # The cookie is the magic, archive length, table offset and length, Python version and a 64-byte DLL name.
+        length, toc, toc_length = struct.unpack("!III", data[cookie + 8:cookie + 20])
+        start = cookie + 88 - length
+        entries, offset, end = {}, start + toc, start + toc + toc_length
+        if start < 0 or end > cookie:
+            raise ValueError("table of contents outside the archive")
+        while offset < end:
+            size, position, stored, _, compressed = struct.unpack("!IIIIB", data[offset:offset + 17])
+            if size < 18 or offset + size > end or start + position + stored > start + toc:
+                raise ValueError("entry outside the table of contents")
+            name = data[offset + 18:offset + size].rstrip(b"\0").decode()
+            body = data[start + position:start + position + stored]
+            entries[name] = zlib.decompress(body) if compressed else body
+            offset += size
+    except (struct.error, zlib.error, UnicodeDecodeError, ValueError) as error:
+        raise ValueError(f"{path.name}: malformed PyInstaller archive ({error})") from None
     return entries
+
+
+def ucrt_inventory():
+    identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
+    release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
+    return PACKAGING / "sources" / release / "yt-dlp-ucrt.tsv"
+
+
+def is_ucrt(name):
+    # Match by file name so a copy in an archive subdirectory cannot bypass the inventory.
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base == "ucrtbase.dll" or base.startswith("api-ms-win-")
 
 
 def verify_ucrt(yt_dlp):
     """Match the Universal CRT inside yt-dlp to the release's redistribution inventory."""
-    identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
-    release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
-    pins = (PACKAGING / "sources" / release / "yt-dlp-ucrt.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    pins = [row for row in ucrt_inventory().read_text(encoding="utf-8").splitlines()[1:] if row]
     expected = {name: (digest, int(size)) for digest, size, name in (row.split("\t") for row in pins)}
     bundled = {name: (hashlib.sha256(body).hexdigest(), len(body))
-               for name, body in bundled_files(yt_dlp).items()
-               if name.lower() == "ucrtbase.dll" or name.lower().startswith("api-ms-win-")}
+               for name, body in bundled_files(yt_dlp).items() if is_ucrt(name)}
     if bundled != expected:
         changed = sorted(set(bundled.items()) ^ set(expected.items()))
         raise ValueError(f"{yt_dlp.name}: Universal CRT files differ from yt-dlp-ucrt.tsv: {changed}")
@@ -101,6 +117,8 @@ def stage_runtime(image, runtime, inputs):
 def stage(layout, cache, media):
     pins = json.loads((PACKAGING / "inputs.json").read_text())
     inputs = {item["name"]: cache / item["sha256"] / item["name"] for item in pins}
+    # Check the downloader's bundled Microsoft runtime before writing any of the layout.
+    verify_ucrt(inputs["yt-dlp.exe"])
     stage_runtime(Path(sys.executable).parent, layout / "runtime", inputs)
     (layout / "bin").mkdir()
     for name, digest in MEDIA.items():
@@ -108,7 +126,6 @@ def stage(layout, cache, media):
         shutil.copyfile(media / name, destination)
         verify(destination, digest)
     shutil.copyfile(inputs["yt-dlp.exe"], layout / "bin" / "yt-dlp.exe")
-    verify_ucrt(layout / "bin" / "yt-dlp.exe")
     (layout / "app").mkdir()
     for name in APP_FILES:
         shutil.copyfile(REPO / name, layout / "app" / name)
@@ -121,6 +138,7 @@ def stage(layout, cache, media):
         notices.extractall(layout / "Notices")
     shutil.copyfile(REPO / "LICENSE", layout / "Notices" / "Video-Fetch-LICENSE.txt")
     shutil.copyfile(REPO / "docs" / "windows-dependencies.md", layout / "Notices" / "windows-dependencies.md")
+    shutil.copyfile(ucrt_inventory(), layout / "Notices" / "yt-dlp-ucrt.tsv")
 
 
 if __name__ == "__main__":
