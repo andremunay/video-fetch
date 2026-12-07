@@ -59,10 +59,12 @@ def bundled_files(path):
                 raise ValueError("entry outside the table of contents")
             name = data[offset + 18:offset + size].rstrip(b"\0").decode()
             body = data[start + position:start + position + stored]
-            # Refuse names that Windows could resolve to another file: streams, short names and
-            # empty, current or parent folder segments.
+            # Refuse names that the bootloader or Windows could resolve to another file: a NUL ends the
+            # name early, non-ASCII letters fold case differently, and streams, short names and empty,
+            # current or parent folder segments alias other paths.
             parts = name.replace("\\", "/").split("/")
-            if ":" in name or "~" in name or any(part.rstrip(". ") == "" for part in parts):
+            if (not name.isascii() or any(mark in name for mark in ("\0", ":", "~"))
+                    or any(part.rstrip(". ") == "" for part in parts)):
                 raise ValueError(f"unsafe entry name {name!r}")
             # A repeated name, as Windows would extract it, could hide one copy from the inventory check.
             if windows_name(name) in extracted:

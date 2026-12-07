@@ -1,7 +1,6 @@
 """Stage or verify the versioned corresponding-source ZIPs from their release pins."""
 
 import argparse
-import csv
 import hashlib
 import runpy
 import subprocess
@@ -54,6 +53,19 @@ def check_build_tree(build):
             check(source, digest, path)
 
 
+def read_pins(group, manifest):
+    lines = manifest.splitlines()
+    if not lines or lines[0] != "sha256\tfilename\tsource":
+        raise ValueError(f"{group}.tsv: expected the tab-separated header sha256, filename, source")
+    rows = []
+    for number, line in enumerate(lines[1:], start=2):
+        fields = line.split("\t")
+        if len(fields) != 3 or not all(fields):
+            raise ValueError(f"{group}.tsv line {number}: expected SHA-256, file name and source URL")
+        rows.append(dict(zip(("sha256", "filename", "source"), fields)))
+    return rows
+
+
 def verify(path, manifest, rows, observed, records=()):
     with ZipFile(path) as archive:
         expected = ["SOURCE-INPUTS.tsv", *(r["filename"] for r in rows), *HANDOFF, *records,
@@ -95,10 +107,9 @@ def main():
     try:
         stage_or_verify(args, release, PACKAGING / "sources" / release)
     # Report damaged archives, failed downloads and missing files without a traceback.
-    # Unsupported compression raises NotImplementedError, an encrypted member RuntimeError and a
-    # malformed manifest row KeyError or TypeError.
+    # Unsupported compression raises NotImplementedError and an encrypted member RuntimeError.
     except (ValueError, BadZipFile, zlib.error, EOFError, OSError, subprocess.CalledProcessError,
-            NotImplementedError, RuntimeError, KeyError, TypeError) as error:
+            NotImplementedError, RuntimeError) as error:
         parser.exit(1, f"{parser.prog}: error: {error}\n")
 
 
@@ -111,7 +122,7 @@ def stage_or_verify(args, release, pins):
                for name in ("build-tools.tsv", "yt-dlp-microsoft-runtime.tsv")]
     for group in ("media-tools", "yt-dlp"):
         manifest = (pins / f"{group}.tsv").read_text(encoding="utf-8")
-        rows = list(csv.DictReader(manifest.splitlines(), delimiter="\t"))
+        rows = read_pins(group, manifest)
         media = group == "media-tools"
         observed = (pins / "media-build-files.txt").read_text().splitlines() if media else []
         path = args.output / f"Video-Fetch-{release}-{group}-sources.zip"

@@ -97,6 +97,18 @@ class SourceArchiveTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("media-tools-sources.zip is missing", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
+            # A damaged pin list names the file and line.
+            pin_list = root / pins / "yt-dlp.tsv"
+            good_pins = pin_list.read_bytes()
+            for text, message in (("sha-256\tfilename\tsource\n", "yt-dlp.tsv: expected the tab-separated header"),
+                                  (f"sha256\tfilename\tsource\n{digest}\n", "yt-dlp.tsv line 2: expected SHA-256")):
+                pin_list.write_text(text)
+                result = subprocess.run(stage_command, capture_output=True, text=True, env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+            pin_list.write_bytes(good_pins)
+            shutil.rmtree(output, ignore_errors=True)
 
             subprocess.run(stage_command, check=True, capture_output=True, env=env)
             subprocess.run([*command, "--verify-only"], check=True, capture_output=True)
@@ -262,7 +274,8 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
                     stage["bundled_files"](executable)
             # Names Windows could resolve to another file are refused outright.
             for unsafe in ("ucrtbase.dll::$DATA", "UCRTBA~1.DLL", "sub//ucrtbase.dll", "./ucrtbase.dll",
-                           "sub/../ucrtbase.dll", "sub\\. \\ucrtbase.dll"):
+                           "sub/../ucrtbase.dll", "sub\\. \\ucrtbase.dll", "ucrtbase.dll\0.txt",
+                           "VCRUNTıME140.dll"):
                 executable.write_bytes(pyinstaller_onefile({"ucrtbase.dll": (b"listed", True), unsafe: (b"hidden", True)}))
                 with self.assertRaisesRegex(ValueError, "malformed PyInstaller archive \\(unsafe entry name"):
                     stage["bundled_files"](executable)
