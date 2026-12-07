@@ -95,7 +95,10 @@ def main():
     try:
         stage_or_verify(args, release, PACKAGING / "sources" / release)
     # Report damaged archives, failed downloads and missing files without a traceback.
-    except (ValueError, BadZipFile, zlib.error, EOFError, OSError, subprocess.CalledProcessError) as error:
+    # Unsupported compression raises NotImplementedError, an encrypted member RuntimeError and a
+    # malformed manifest row KeyError.
+    except (ValueError, BadZipFile, zlib.error, EOFError, OSError, subprocess.CalledProcessError,
+            NotImplementedError, RuntimeError, KeyError) as error:
         parser.exit(1, f"{parser.prog}: error: {error}\n")
 
 

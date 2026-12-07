@@ -35,6 +35,11 @@ def verify(path, expected):
         raise ValueError(f"{path.name}: expected SHA-256 {expected}, got {actual}")
 
 
+def windows_name(name):
+    """Return the path Windows would write for an archive name: case-folded, with trailing dots and spaces dropped."""
+    return "/".join(part.rstrip(". ") for part in name.replace("\\", "/").lower().split("/"))
+
+
 def bundled_files(path):
     """Read the files embedded in a PyInstaller one-file executable (archive format 2.1 and later)."""
     data = path.read_bytes()
@@ -45,7 +50,7 @@ def bundled_files(path):
         # The cookie is the magic, archive length, table offset and length, Python version and a 64-byte DLL name.
         length, toc, toc_length = struct.unpack("!III", data[cookie + 8:cookie + 20])
         start = cookie + 88 - length
-        entries, offset, end = {}, start + toc, start + toc + toc_length
+        entries, extracted, offset, end = {}, set(), start + toc, start + toc + toc_length
         if start < 0 or end > cookie:
             raise ValueError("table of contents outside the archive")
         while offset < end:
@@ -54,9 +59,10 @@ def bundled_files(path):
                 raise ValueError("entry outside the table of contents")
             name = data[offset + 18:offset + size].rstrip(b"\0").decode()
             body = data[start + position:start + position + stored]
-            # A repeated name could hide one of its copies from the inventory check.
-            if name in entries:
+            # A repeated name, as Windows would extract it, could hide one copy from the inventory check.
+            if windows_name(name) in extracted:
                 raise ValueError(f"{name} appears twice")
+            extracted.add(windows_name(name))
             entries[name] = zlib.decompress(body) if compressed else body
             offset += size
     except (struct.error, zlib.error, UnicodeDecodeError, ValueError) as error:
@@ -76,14 +82,14 @@ def runtime_inventory():
     return path
 
 
-# Microsoft's Universal CRT, Visual C++, OpenMP and MFC redistributable families, including debug builds.
+# Microsoft's Universal CRT, Visual C++, C++ AMP, OpenMP and MFC redistributable families, including debug builds.
 MICROSOFT_RUNTIME_PREFIXES = ("ucrtbase", "api-ms-win-", "vcruntime", "msvcp", "msvcr", "concrt",
-                              "vcomp", "vccorlib", "mfc")
+                              "vcomp", "vccorlib", "vcamp", "libomp", "mfc")
 
 
 def is_microsoft_runtime(name):
     # Match by file name so a copy in an archive subdirectory cannot bypass the inventory.
-    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base = windows_name(name).rsplit("/", 1)[-1]
     return base.endswith(".dll") and base.startswith(MICROSOFT_RUNTIME_PREFIXES)
 
 

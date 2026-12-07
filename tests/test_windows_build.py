@@ -205,6 +205,9 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
                             {**files, "vcomp140.dll": b"openmp"},
                             {**files, "vccorlib140.dll": b"winrt library"},
                             {**files, "mfc140u.dll": b"mfc"},
+                            {**files, "vcamp140.dll": b"c++ amp"},
+                            {**files, "libomp140.x86_64.dll": b"llvm openmp"},
+                            {**files, "sub/ucrtbase.dll. ": b"trailing dot crt"},
                             {name: data for name, data in files.items() if name != "ucrtbase.dll"}):
                 executable.write_bytes(pyinstaller_onefile({name: (data, True) for name, data in changed.items()}))
                 with self.assertRaisesRegex(ValueError,
@@ -251,6 +254,12 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
             executable.write_bytes(repeated.replace(b"ucrtbasX.dll", b"ucrtbase.dll"))
             with self.assertRaisesRegex(ValueError, "malformed PyInstaller archive \\(ucrtbase.dll appears twice\\)"):
                 stage["bundled_files"](executable)
+            # Windows extracts these names to the same file as ucrtbase.dll.
+            for alias in ("UCRTBASE.DLL", "ucrtbase.dll.", "ucrtbase.dll ", "Sub./ucrtbase.dll", "sub/UCRTBASE.dll"):
+                first = "sub/ucrtbase.dll" if alias.lower().startswith("sub") else "ucrtbase.dll"
+                executable.write_bytes(pyinstaller_onefile({first: (b"listed", True), alias: (b"hidden", True)}))
+                with self.assertRaisesRegex(ValueError, "appears twice"):
+                    stage["bundled_files"](executable)
 
             # Damaged archives fail with a clear message instead of hanging or a low-level error.
             valid = pyinstaller_onefile({name: (data, True) for name, data in files.items()})
