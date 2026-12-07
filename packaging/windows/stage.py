@@ -4,8 +4,11 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import sys
+from xml.etree import ElementTree
 from zipfile import ZipFile
+import zlib
 
 
 PACKAGING = Path(__file__).resolve().parent
@@ -29,6 +32,39 @@ def verify(path, expected):
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != expected:
         raise ValueError(f"{path.name}: expected SHA-256 {expected}, got {actual}")
+
+
+def bundled_files(path):
+    """Read the files embedded in a PyInstaller one-file executable (archive format 2.1 and later)."""
+    data = path.read_bytes()
+    cookie = data.rfind(b"MEI\x0c\x0b\x0a\x0b\x0e")
+    if cookie < 0:
+        raise ValueError(f"{path.name} is not a PyInstaller one-file executable")
+    # The cookie is the magic, archive length, table offset and length, Python version and a 64-byte DLL name.
+    length, toc, toc_length = struct.unpack("!III", data[cookie + 8:cookie + 20])
+    start = cookie + 88 - length
+    entries, offset, end = {}, start + toc, start + toc + toc_length
+    while offset < end:
+        size, position, stored, _, compressed = struct.unpack("!IIIIB", data[offset:offset + 17])
+        name = data[offset + 18:offset + size].rstrip(b"\0").decode()
+        body = data[start + position:start + position + stored]
+        entries[name] = zlib.decompress(body) if compressed else body
+        offset += size
+    return entries
+
+
+def verify_ucrt(yt_dlp):
+    """Match the Universal CRT inside yt-dlp to the release's redistribution inventory."""
+    identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
+    release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
+    pins = (PACKAGING / "sources" / release / "yt-dlp-ucrt.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    expected = {name: (digest, int(size)) for digest, size, name in (row.split("\t") for row in pins)}
+    bundled = {name: (hashlib.sha256(body).hexdigest(), len(body))
+               for name, body in bundled_files(yt_dlp).items()
+               if name.lower() == "ucrtbase.dll" or name.lower().startswith("api-ms-win-")}
+    if bundled != expected:
+        changed = sorted(set(bundled.items()) ^ set(expected.items()))
+        raise ValueError(f"{yt_dlp.name}: Universal CRT files differ from yt-dlp-ucrt.tsv: {changed}")
 
 
 def stage_runtime(image, runtime, inputs):
@@ -72,6 +108,7 @@ def stage(layout, cache, media):
         shutil.copyfile(media / name, destination)
         verify(destination, digest)
     shutil.copyfile(inputs["yt-dlp.exe"], layout / "bin" / "yt-dlp.exe")
+    verify_ucrt(layout / "bin" / "yt-dlp.exe")
     (layout / "app").mkdir()
     for name in APP_FILES:
         shutil.copyfile(REPO / name, layout / "app" / name)

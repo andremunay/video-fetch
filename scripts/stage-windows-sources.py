@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import runpy
 import subprocess
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -42,14 +43,26 @@ def acquire(cache, row):
     return path
 
 
-def verify(path, manifest, rows, observed):
+def check_build_tree(build):
+    """Accept build records only from the tree that produced the release's media tools."""
+    for name, digest in runpy.run_path(str(PACKAGING / "stage.py"))["MEDIA"].items():
+        path = build / name
+        if not path.is_file():
+            raise ValueError(f"{path} is missing; pass the configured ffmpeg-9.1 directory of the release build")
+        with path.open("rb") as source:
+            check(source, digest, path)
+
+
+def verify(path, manifest, rows, observed, tools=None):
     with ZipFile(path) as archive:
         expected = ["SOURCE-INPUTS.tsv", *(r["filename"] for r in rows), *HANDOFF,
-                    *("observed/" + name for name in observed)]
+                    *("observed/" + name for name in observed), *(["BUILD-TOOLS.tsv"] if tools else [])]
         if sorted(archive.namelist()) != sorted(expected):
             raise ValueError(f"Unexpected or missing archive members in {path}")
         if archive.read("SOURCE-INPUTS.tsv").decode().splitlines() != manifest.splitlines():
             raise ValueError(f"Source manifest differs from the release pins in {path}")
+        if tools and archive.read("BUILD-TOOLS.tsv").decode().splitlines() != tools.splitlines():
+            raise ValueError(f"Build tool list differs from the release pins in {path}")
         for row in rows:
             with archive.open(row["filename"]) as source:
                 check(source, row["sha256"], row["filename"])
@@ -81,13 +94,18 @@ def main():
     identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
     release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
     pins = PACKAGING / "sources" / release
+    if not args.verify_only:
+        check_build_tree(args.ffmpeg_build)
     for group in ("media-tools", "yt-dlp"):
         manifest = (pins / f"{group}.tsv").read_text(encoding="utf-8")
         rows = list(csv.DictReader(manifest.splitlines(), delimiter="\t"))
-        observed = (pins / "media-build-files.txt").read_text().splitlines() if group == "media-tools" else []
+        media = group == "media-tools"
+        observed = (pins / "media-build-files.txt").read_text().splitlines() if media else []
+        # Host-only build tools are listed with their download URLs, not redistributed.
+        tools = (pins / "build-tools.tsv").read_text(encoding="utf-8") if media else None
         path = args.output / f"Video-Fetch-{release}-{group}-sources.zip"
         if args.verify_only:
-            digest = verify(path, manifest, rows, observed)
+            digest = verify(path, manifest, rows, observed, tools)
         else:
             args.output.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=args.output, suffix=".part", delete=False) as partial:
@@ -95,13 +113,15 @@ def main():
             try:
                 with ZipFile(temporary, "w") as archive:
                     archive.writestr("SOURCE-INPUTS.tsv", manifest)
+                    if tools:
+                        archive.writestr("BUILD-TOOLS.tsv", tools)
                     for row in rows:
                         archive.write(acquire(args.cache / group, row), row["filename"])
                     for name in HANDOFF:
                         archive.write(REPO / name, name)
                     for name in observed:
                         archive.write(args.ffmpeg_build / name, "observed/" + name)
-                digest = verify(temporary, manifest, rows, observed)
+                digest = verify(temporary, manifest, rows, observed, tools)
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
