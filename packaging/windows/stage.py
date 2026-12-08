@@ -85,15 +85,40 @@ def bundled_files(path):
 
 
 RUNTIME_LIST = "yt-dlp-microsoft-runtime.tsv"
+BUILD_TOOLS = "build-tools.tsv"
+SOURCE_DIRECTIONS = "SOURCE.txt"
+# The inventory and the files it links to. Notices keeps their checkout paths, as the source
+# archives do, so the inventory's relative links resolve in all three places.
+NOTICE_FILES = ("docs/windows-dependencies.md", "docs/windows-notices.zip",
+                "docs/ffmpeg-configuration.txt", "scripts/build-store-ffmpeg.sh")
 
 
-def runtime_inventory():
+def release_file(name):
     identity = ElementTree.parse(PACKAGING / "AppxManifest.xml").find("{*}Identity")
     release = f"{identity.attrib['Version']}-{identity.attrib['ProcessorArchitecture']}"
-    path = PACKAGING / "sources" / release / RUNTIME_LIST
+    path = PACKAGING / "sources" / release / name
     if not path.is_file():
         raise ValueError(f"{path} is missing; add the release pins for {release}")
     return path
+
+
+def runtime_inventory():
+    return release_file(RUNTIME_LIST)
+
+
+def stage_notices(notices):
+    """Write the component notices, project license, source directions and linked inventory files."""
+    archive = REPO / "docs" / "windows-notices.zip"
+    verify(archive, NOTICES_SHA256)
+    with ZipFile(archive) as bundle:
+        bundle.extractall(notices)
+    shutil.copyfile(REPO / "LICENSE", notices / "Video-Fetch-LICENSE.txt")
+    shutil.copyfile(release_file(SOURCE_DIRECTIONS), notices / SOURCE_DIRECTIONS)
+    lists = [release_file(name).relative_to(REPO).as_posix() for name in (BUILD_TOOLS, RUNTIME_LIST)]
+    for name in (*NOTICE_FILES, *lists):
+        target = notices / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / name, target)
 
 
 # Microsoft's Universal CRT, Visual C++, C++ AMP, OpenMP, MFC and ATL redistributable families, including debug builds.
@@ -179,6 +204,8 @@ def stage(layout, cache, media):
     inputs = {item["name"]: cache / item["sha256"] / item["name"] for item in pins}
     # Check the downloader's bundled Microsoft runtime before writing any of the layout.
     verify_microsoft_runtime(inputs["yt-dlp.exe"])
+    for name in (BUILD_TOOLS, SOURCE_DIRECTIONS):
+        release_file(name)
     stage_runtime(Path(sys.executable).parent, layout / "runtime", inputs)
     (layout / "bin").mkdir()
     for name, digest in MEDIA.items():
@@ -191,14 +218,7 @@ def stage(layout, cache, media):
         shutil.copyfile(REPO / name, layout / "app" / name)
     shutil.copyfile(PACKAGING / "AppxManifest.xml", layout / "AppxManifest.xml")
     shutil.copytree(PACKAGING / "Assets", layout / "Assets")
-
-    archive = REPO / "docs" / "windows-notices.zip"
-    verify(archive, NOTICES_SHA256)
-    with ZipFile(archive) as notices:
-        notices.extractall(layout / "Notices")
-    shutil.copyfile(REPO / "LICENSE", layout / "Notices" / "Video-Fetch-LICENSE.txt")
-    shutil.copyfile(REPO / "docs" / "windows-dependencies.md", layout / "Notices" / "windows-dependencies.md")
-    shutil.copyfile(runtime_inventory(), layout / "Notices" / RUNTIME_LIST)
+    stage_notices(layout / "Notices")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,53 @@
+Video Fetch 1.0.0.0 for Windows x64: how to get the source
+
+This package includes three programs from other projects:
+
+- yt-dlp.exe (yt-dlp 2026.11.23), licensed as a whole under the GNU General
+  Public License, version 3 or later (GPL-3.0-or-later).
+- ffmpeg.exe and ffprobe.exe (FFmpeg 9.1), licensed under the GNU Lesser
+  General Public License, version 2.1 or later (LGPL-2.1-or-later).
+
+You can download their complete corresponding source at no charge. The
+archives also contain the build script, configuration and build records used
+for this package, so you can rebuild the media tools with modified libraries.
+
+Download
+  Release page: https://github.com/andremunay/video-fetch/releases/tag/v1.0.0.0
+
+  Video-Fetch-1.0.0.0-x64-media-tools-sources.zip
+    FFmpeg 9.1, dav1d 1.5.5 and the toolchain sources, the build script,
+    configuration and build records for ffmpeg.exe and ffprobe.exe.
+
+  Video-Fetch-1.0.0.0-x64-yt-dlp-sources.zip
+    yt-dlp 2026.11.23 and the sources of the components bundled in
+    yt-dlp.exe, including CPython, PyInstaller and curl-impersonate.
+
+  The release notes on that page list the SHA-256 of each whole archive.
+  Each archive's SOURCE-INPUTS.tsv lists the upstream URL and SHA-256 of
+  each upstream source download it contains.
+
+If a download does not work
+  Open an issue at https://github.com/andremunay/video-fetch/issues and ask
+  for the source of Video Fetch 1.0.0.0 x64. The publisher will provide the
+  same archives at no charge. They stay available for as long as this
+  version is distributed, and for at least three years after that.
+
+Your rights
+  You may copy, modify and redistribute yt-dlp under GPL-3.0-or-later.
+  You may copy, modify and redistribute FFmpeg and ffprobe under
+  LGPL-2.1-or-later. This includes changing the FFmpeg libraries, relinking
+  ffmpeg.exe and ffprobe.exe with your changed libraries, and reverse
+  engineering those programs to debug your changes.
+
+  The license terms for Video Fetch, including the terms shown in Microsoft
+  Store, do not restrict these rights. Each component is governed by its own
+  license.
+
+  yt-dlp.exe also contains Microsoft's Universal C Runtime and Visual C++
+  runtime files. Microsoft's terms cover those files, not the GPL.
+
+More information
+  docs\windows-dependencies.md   What the package contains, where each part
+                                 comes from and how the media tools are built.
+  MANIFEST.tsv and texts\        The license and notice text of each component.
+  Video-Fetch-LICENSE.txt        The MIT License for Video Fetch's own code.

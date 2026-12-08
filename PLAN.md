@@ -1,6 +1,6 @@
 # Video Fetch implementation plan
 
-Steps 1 through 9 have verification evidence below. Steps 10 through 12 are planned. For the public release, a visitor will go from the Software section of andremunay.com to a free Microsoft Store listing, install Video Fetch, paste a link and open the saved video. GitHub will host the source. Microsoft will sign and distribute the certified MSIX and deliver updates. [Release behavior and sample sources](docs/product.md) · [Microsoft Store distribution](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/choose-distribution-path)
+Steps 1 through 9 have verification evidence below. Step 10 is in progress: the submission materials and release candidate are ready, and the Store submission is pending. Steps 11 and 12 are planned. For the public release, a visitor will go from the Software section of andremunay.com to a free Microsoft Store listing, install Video Fetch, paste a link and open the saved video. GitHub will host the source. Microsoft will sign and distribute the certified MSIX and deliver updates. [Release behavior and sample sources](docs/product.md) · [Microsoft Store distribution](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/choose-distribution-path)
 
 The public film example throughout this plan is *Big Buck Bunny* © 2008 Blender Foundation, www.bigbuckbunny.org, licensed under CC BY 3.0. Keep the credits when sharing the complete film. [Credit instructions](https://peach.blender.org/about/) · [License](https://creativecommons.org/licenses/by/3.0/)
 
@@ -494,6 +494,50 @@ After the checks, both test-only certificates (`FF149109EBA917ABE97A69173C9CEC02
 **Verify** Record the submission version, certification result and live Store product link. On a fresh standard account, install from that listing, launch the app and play the licensed sample. Record the installed package identity and publisher. Confirm the public install requires no manual certificate trust, shell commands or paid purchase.
 
 For submission, record the exact recipient-facing terms and where the listing and installed package show them. Check that the terms for yt-dlp preserve GPL rights and those for the media tools permit LGPL modification and relinking. Check Microsoft runtime redistribution against CPython’s Windows license. Record the publisher’s disposition for the selected FFmpeg codecs. Verify the source directions and archives before any recipient first receives binaries, including a pre-release distribution if applicable. Starting from the Store listing and installed notices, download the source as an ordinary recipient, compare its hashes and versions with the MSIX record, and confirm the matching dependency sources, build scripts and patches for yt-dlp, FFmpeg and ffprobe are present. Record the links, hashes and result at publication. [Windows redistribution inventory](docs/windows-dependencies.md)
+
+**Status, December 7, 2026: in progress.** The repository work for submission is done. Submission, certification and the public install are pending.
+
+- **Store materials.** The [submission packet](docs/store-submission.md) gives each Partner Center field, the certification notes and the `runFullTrust` explanation. The [license terms](docs/store-license-terms.md) hold the text for **Additional license terms**. The [privacy statement](docs/privacy.md) covers network requests, saved files and the support summary.
+- **App and package.** The window shows `Video Fetch <version> · Copyright © 2026 andremunay` beside the **Activity** label, or on its own lines above it when the window is narrow. It is created before the label, so Narrator reads it before **Activity** and its log. The package version comes from the manifest. A source run shows `Video Fetch · Copyright © 2026 andremunay`. `Notices\SOURCE.txt` gives the no-charge source download directions and the recipients' GPL and LGPL rights.
+- **Notices links ([#29](https://github.com/andremunay/video-fetch/issues/29)).** Notices now keeps the inventory and the files it links to at their checkout paths, as the source ZIPs do: `docs/windows-dependencies.md`, `docs/windows-notices.zip`, `docs/ffmpeg-configuration.txt`, `scripts/build-store-ffmpeg.sh`, `build-tools.tsv` and `yt-dlp-microsoft-runtime.tsv`. The inventory's link to `product.md` now points to the film's credit and license pages, so it resolves everywhere.
+
+Microsoft Learn was read on December 7, 2026. Partner Center accepts up to 10,000 characters of plain text or a single URL for **Additional license terms**, and the Standard Application License Terms apply when it is blank. Desktop screenshots must be PNG, 1366 × 768 or larger. The App Developer Agreement 8.11 requires a publisher's own license to grant rights no more restrictive than Microsoft's Usage Rules. Store policy 10.5.1 requires a privacy policy for Win32 products. The packet links each source.
+
+**Release candidate.** Built at `7c8b2c8c0cabfc6a25e2c24cdc6baff7309834ab` from a clean worktree, with the command below. The worktree stayed clean. The layout held 3,276 files with identity `Andremunay.VideoFetch`, publisher `CN=8869B3D9-6401-458D-9B43-7C1F94EC80FF`, version 1.0.0.0 and architecture x64. The 25 repository files in `app`, `Notices` and the manifest matched that revision's checkout byte for byte. `Notices\SOURCE.txt` has the revised archive-hash wording. Every relative link in `Notices\docs\windows-dependencies.md` resolved to a file inside `Notices`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msix.ps1 -MediaDirectory "$env:TEMP\video-fetch-store-build\bin" -OutputDirectory "$env:TEMP\vf-step10-release-7c8b2c8" -InputCache "$env:TEMP\vf-step7-inputs" -DevelopmentSign
+```
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Unsigned Store MSIX | 96,013,297 | `5ec0cf1da47f260eecf99ce5ab8b6029edec0875b619e594f9700be046edd7d5` |
+| Development-signed MSIX (not installed) | 95,927,514 | `4b57d79ef813c73e45a0c6a83c80117bdcc64cc807583589bf091648c2d4308c` |
+| Development certificate | 832 | `30b845997a434b972a889c7a8a1cebe6ced838cf63f0e37c2ba4386c40459264` |
+| `Video-Fetch-1.0.0.0-x64-media-tools-sources.zip` | 302,126,633 | `93c10eae916ca9e3b4d1a96d5be556ce4fc82ec2735c676e0917b62c835990e1` |
+| `Video-Fetch-1.0.0.0-x64-yt-dlp-sources.zip` | 224,933,691 | `73e1f50b19a122c6ce14b2be695ff650d974c44b9a2e5f49d19d33bf61ea07d0` |
+
+**Source archives.** From the same worktree, `py -3 scripts/stage-windows-sources.py --ffmpeg-build <media build>\ffmpeg-9.1 --cache <source cache> --output "$env:TEMP\vf-step10-sources-7c8b2c8"` used a retained media build whose `ffmpeg.exe` and `ffprobe.exe` matched the release hashes. It verified 6 media inputs with 842 build records and 41 yt-dlp inputs. `--verify-only` then passed for both archives and printed the hashes above. The archives have 855 and 48 members, no `config.log`, and every relative inventory link names another member.
+
+**Packaged window and screenshots.** This run used the `8609bc3` layout, an earlier build of this step. Its wide layout and app behavior match `7c8b2c8`; only the copyright line's reading order and narrow placement changed, and they were observed again below. `layout\runtime\pythonw.exe -B -m progress_window` opened the window, which a script sized to 1366 × 768 and drove with the commands its controls send. The [Mux index](https://test-streams.mux.dev/) listed 7 titles. **Big Buck Bunny - adaptive qualities** downloaded format `1080` and showed **Verified · Download complete**. Run `2026-12-07_16-33-07_y9gk4dax` under Downloads/Video Fetch held `page.dump` (1,879 bytes, `80c394329ce22037a32b9d0d4e8d16b1ac4f9bd692e21a5e27a9f53c491becff`) and `video.mp4` (488,204,087 bytes, `09bb36ddb73f08c76ca0f7024c1719244137c2939c0d898ea3e12dd505afff1f`, the Step 9 bytes). The packaged ffprobe found 1920×1080 H.264 High and 44.1 kHz stereo AAC-LC, 634.59 s, and a full decode exited 0. The screenshots in [`docs/store`](docs/store) come from this run. *Big Buck Bunny* © 2008 Blender Foundation, www.bigbuckbunny.org. [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
+
+**Reading order at `7c8b2c8`.** The packaged window opened idle at its default 736 × 382 size. UI Automation read Text **Video Fetch 1.0.0.0 · Copyright © 2026 andremunay** before the **Activity** label and its log, with the line at the right of the label's row. At 420 pixels wide it still shared that row. At 300 pixels wide it wrapped to two lines above the label, which stayed directly above the log, and the reading order was unchanged. The window closed with exit code 0. `git diff 31e674a 7c8b2c8 -- progress_window.py` leaves the wide-row code path unchanged, so the screenshot still matches.
+
+**Checks.** At `7c8b2c8`, with `VIDEO_FETCH_INPUT_CACHE` set to the build's cache, `py -3 -m unittest discover -s tests -v` from PowerShell ran 250 tests in 911.0 s. All passed, including the pinned yt-dlp inventory test, with 1 skipped: the opt-in native clipboard test. Gitleaks 8.30.1 found no leaks in the history of all refs (67 commits) or the worktree. A review of the 36 commits after `e4e4f58` found only the noreply commit identity, fixture profile paths, the Step 9 `Tester` account path and the LAN fixture address.
+
+**Certification kit.** The owner ran the Windows App Certification Kit 10.0.26100.7705 elevated on the `8609bc3` unsigned MSIX on December 7, 2026, with report `%TEMP%\vf-step10-wack-8609bc3.xml`. The overall result was **WARNING**. Every required test passed except **DPIAwarenessValidation**, a warning from a static check: `pythonw.exe` has no PerMonitorV2 manifest. The app opts in at runtime through `SetProcessDpiAwarenessContext` in `win32_ui.set_dpi_awareness`, which the static check cannot see. The optional **Blocked executables** test failed, listing `CreateProcess` references in bundled runtimes such as `tcl86t.dll` and `node.exe`. That is expected for this full-trust app, which launches its bundled tools. A rerun on the `7c8b2c8` unsigned MSIX is pending; the owner should run these commands in an elevated PowerShell:
+
+```powershell
+& "C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe" reset
+& "C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe" test -appxpackagepath "$env:TEMP\vf-step10-release-7c8b2c8\Andremunay.VideoFetch_1.0.0.0_x64.msix" -reportoutputpath "$env:TEMP\vf-step10-wack-7c8b2c8.xml"
+```
+
+**Pending.**
+
+- **Owner decisions, recorded December 7, 2026.** Distribute the media tools as built in all markets. Accept the reading that Microsoft's runtime files inside `yt-dlp.exe` sit outside the GPL-covered work. Paste the terms text, leave the website blank until Step 11, upload only the completed-download screenshot, and keep the source retention and SDK indemnity commitments. See the [submission packet](docs/store-submission.md#pricing-and-availability) and [license terms](docs/store-license-terms.md#owner-decisions). [#30](https://github.com/andremunay/video-fetch/issues/30) also remains open for the Microsoft runtime check.
+- **Public release and source check.** Make the repository public, publish GitHub Release `v1.0.0.0` with both archives and their hashes, then download them anonymously and verify them.
+- **Validation and submission.** Rerun the certification kit on the `7c8b2c8` MSIX, then submit the unsigned MSIX above in Partner Center and record the certification result and any findings.
+- **Store install.** On a fresh standard account, install from the live listing, play the licensed sample and record the package identity, publisher and listing URL.
 
 ## Step 11 - Publish the source and launch on andremunay.com
 
