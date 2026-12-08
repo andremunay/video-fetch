@@ -9,7 +9,7 @@ Video Fetch runs on your PC. It has no account, advertising or telemetry, and it
 Video Fetch connects only to the sites needed for the link you paste.
 
 - **The page.** Video Fetch requests the link you paste and follows its redirects. It then requests the media and playlists that the page names. Those sites receive your IP address, the requested addresses and a browser-like user agent, as with any download.
-- **Scripted pages.** When a page loads its player with scripts, Video Fetch opens Microsoft Edge or Google Chrome, already installed on your PC, with a new temporary profile. It doesn't use your browser profile, so your sign-ins, cookies and history are neither used nor changed. The browser loads the page, its scripts and anything they request, including advertising and analytics on that page. The browser can also make its own requests, as described by its vendor. Vimeo pages open in a visible browser window. Other pages open without a window.
+- **Scripted pages.** When a page loads its player with scripts, Video Fetch opens Microsoft Edge or Google Chrome, already installed on your PC, with a new temporary profile. It doesn't use your browser profile, so your sign-ins, cookies and history are neither used nor changed. The browser loads the page, its scripts and anything they request, including advertising and analytics on that page. The browser can also make its own requests, as described by its vendor. Vimeo pages open in a visible browser window. Other pages open without a window. When run from the repository instead of the installed package, Video Fetch opens other scripted pages in Playwright's Chromium headless shell instead of Edge or Chrome. Vimeo pages still use Chrome or Edge.
 - **yt-dlp.** Video Fetch gives the selected video's link, or the page link for supported sites such as YouTube, to the bundled yt-dlp. yt-dlp requests the page, its video information and the media from that site.
 - **Certificates.** Video Fetch checks HTTPS connections with the Windows certificate store. Windows may contact Microsoft or a certificate authority to update certificates or check revocation, as it does for other apps.
 
@@ -26,7 +26,7 @@ Each run creates a new folder under your Windows Downloads folder, in **Video Fe
 - `video.mp4` or another video file: the downloaded video
 - files ending in `.part`: an unfinished download, if a run was cancelled or failed
 
-While a run is in progress, Video Fetch and the browser it opens keep working files, including the temporary browser profile, in your Windows temporary folder. Video Fetch deletes them when the run ends. yt-dlp may also keep a small cache of site data, such as YouTube player code, in the `.cache\yt-dlp` folder of your Windows user profile.
+While a run is in progress, Video Fetch and the browser it opens keep working files, including the temporary browser profile, in your Windows temporary folder. Video Fetch tries to delete them when the run ends. If **Activity** shows `Could not clean` and a folder name, you can delete that folder yourself. yt-dlp may also keep a small cache of site data, such as YouTube player code, in the `.cache\yt-dlp` folder of your Windows user profile.
 
 Video Fetch keeps no history, settings or logs. The **Activity** list disappears when you close the window.
 

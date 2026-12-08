@@ -22,9 +22,9 @@ Download
     yt-dlp 2026.11.23 and the sources of the components bundled in
     yt-dlp.exe, including CPython, PyInstaller and curl-impersonate.
 
-  The release notes on that page list the SHA-256 of each archive. Each
-  archive's SOURCE-INPUTS.tsv lists the upstream URL and SHA-256 of every
-  file it contains.
+  The release notes on that page list the SHA-256 of each whole archive.
+  Each archive's SOURCE-INPUTS.tsv lists the upstream URL and SHA-256 of
+  each upstream source download it contains.
 
 If a download does not work
   Open an issue at https://github.com/andremunay/video-fetch/issues and ask

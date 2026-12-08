@@ -389,13 +389,14 @@ class ProgressWindow:
         self.view = button("View &HTML", lambda: self.view_html(self.html), visible=False, enabled=False)
         self.rendered_view = button("View re&ndered HTML", lambda: self.view_html(self.rendered),
                                     visible=False, enabled=False)
+        # Created before the Activity label, so Narrator reads it first and the label
+        # stays directly before the Activity log.
+        self.copyright = label(copyright_line(), ui.SS_NOPREFIX)
         self.history_label = label("Activity", ui.SS_NOPREFIX)
         self.history = ui.Control(child, "EDIT", "", ui.WS_VISIBLE | ui.WS_TABSTOP | ui.WS_VSCROLL | ui.ES_MULTILINE |
                                   ui.ES_AUTOVSCROLL | ui.ES_READONLY, ui.WS_EX_CLIENTEDGE)
         self.history.send(0x00C5, 0x7FFFFFFE)  # EM_SETLIMITTEXT
         ui.tab_through.add(self.history.hwnd)
-        # Created last, so Narrator reads it after the Activity log.
-        self.copyright = label(copyright_line(), ui.SS_NOPREFIX)
         self.labels = {self.url.hwnd: self.url_label.hwnd, self.choice.hwnd: self.choice_label.hwnd,
                        self.location.hwnd: self.location_label.hwnd, self.format.hwnd: self.format_label.hwnd,
                        self.history.hwnd: self.history_label.hwnd}
@@ -403,7 +404,7 @@ class ProgressWindow:
                               self.choice_label, self.choice, self.select_button, self.retry, self.continue_titles,
                               self.location_label, self.location, self.open_video, self.open, self.copy_summary,
                               self.details, self.cancel, self.format_label, self.format, self.view,
-                              self.rendered_view, self.history_label, self.history, self.copyright]
+                              self.rendered_view, self.copyright, self.history_label, self.history]
         if self.notices:
             self.text_controls.append(self.notices)
 
@@ -631,7 +632,7 @@ class ProgressWindow:
                 y = field_row(self.format_label, self.format, None, y) + small
                 y = flow([self.view, self.rendered_view], y) + gap
             # The copyright line shares the Activity label's row when it fits. Otherwise it
-            # wraps on its own lines below the label.
+            # wraps on its own lines above the label, which stays directly above the log.
             notice_width = measure.width(self.copyright.text()) + self.scaled(4)
             beside = inner - notice_width - gap
             if beside >= measure.width(self.history_label.text()) + gap:
@@ -640,12 +641,12 @@ class ProgressWindow:
                 places.append((self.copyright, pad + inner - notice_width, y, notice_width, line))
                 y += max(label_height, line) + small
             else:
-                label_height = text_height(self.history_label, inner)
-                places.append((self.history_label, pad, y, inner, label_height))
-                y += label_height + small
                 notice_height = text_height(self.copyright, inner)
                 places.append((self.copyright, pad, y, inner, notice_height))
                 y += notice_height + small
+                label_height = text_height(self.history_label, inner)
+                places.append((self.history_label, pad, y, inner, label_height))
+                y += label_height + small
             minimum_history = line * 3 + self.scaled(10)
             self.required_height = y + minimum_history + pad
             self.minimum_width = max(self.scaled(260), max(button_width(c) for c in actions) + 2 * pad)

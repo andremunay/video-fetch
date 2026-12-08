@@ -1,6 +1,6 @@
 # Microsoft Store submission for Video Fetch 1.0.0.0
 
-This packet lists what to enter in Partner Center for the first submission of Video Fetch, field by field. Fields marked **OWNER DECISION** need the publisher's choice before submission. Microsoft Learn pages were read on December 7, 2026. [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app) records the package, archives and checks.
+This packet lists what to enter in Partner Center for the first submission of Video Fetch, field by field. Owner decisions are marked **Decision** with their date. Microsoft Learn pages were read on December 7, 2026. [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app) records the package, archives and checks.
 
 | Identity | Value |
 | --- | --- |
@@ -32,7 +32,7 @@ Each download gets its own folder under Downloads > Video Fetch, so earlier down
 
 To try it, use a public test page that links the licensed short film Big Buck Bunny (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0.
 
-Video Fetch is for videos you are allowed to download. It doesn't download DRM-protected video, video that needs a sign-in, live streams or many links at once. Some sites block downloads or change how their pages work. Networks that require an HTTP proxy for HTTPS connections aren't supported yet.
+Video Fetch is for videos you are allowed to download. It doesn't download DRM-protected video, video that needs a sign-in or many links at once. Live streams aren't supported. Some sites block downloads or change how their pages work. Networks that require an HTTP proxy for HTTPS connections aren't supported yet.
 
 Video Fetch has no account, ads or telemetry. Its own code is open source under the MIT License. Bundled components keep their own licenses, listed under Notices in the app.
 ```
@@ -57,11 +57,10 @@ Video Fetch has no account, ads or telemetry. Its own code is open source under 
 | File | Caption |
 | --- | --- |
 | [`store/video-fetch-download-complete.png`](store/video-fetch-download-complete.png) | Verified and saved: the licensed film Big Buck Bunny at 1920×1080, ready to open. Big Buck Bunny (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0. |
-| [`store/video-fetch-choose-title.png`](store/video-fetch-choose-title.png) | When a page links several videos, choose the one you want. Big Buck Bunny (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0. |
 
-Both are 1366 × 768 screen captures of the real window, run from the Step 10 build layout with its visible frame sized to 1366 × 768. Gray boxes cover the local Downloads path prefix. The PNG files hold only image chunks. Add more screenshots only of the real app, for example the local fixture with **Show details** open.
+It is a 1366 × 768 screen capture of the real window, run from the Step 10 build layout with its visible frame sized to 1366 × 768. Gray boxes cover the local Downloads path prefix. The PNG files hold only image chunks. Add more screenshots only of the real app, for example the local fixture with **Show details** open.
 
-The title list shows the names of the other test streams on the Mux page, including a broadcaster's name in "ARTE China, ABR". Under policy 11.2, consider uploading only the completed-download screenshot, or confirm that showing these test titles is acceptable.
+**Decision (owner, December 7, 2026).** Upload only this screenshot. A title-list capture of the Mux page would show the names of other test streams, including a broadcaster's, so it is left out under policy 11.2.
 
 **Store logos, trailers.** Optional. The package's logos are used if none are uploaded.
 
@@ -95,7 +94,7 @@ Copyright (c) 2026 andremunay. Not affiliated with or endorsed by Microsoft, Goo
 
 **Privacy policy.** Answer **Yes** to whether the app accesses, collects or transmits personal information. It sends the pasted link to the site and saves page HTML that can include personal information, and Store policy 10.5.1 says Win32 products must always have a privacy policy. Privacy policy URL: `https://github.com/andremunay/video-fetch/blob/main/docs/privacy.md`. The repository must be public before submission. [Privacy policy and support info](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/support-info)
 
-**Website.** Leave blank until Step 11 publishes the andremunay.com project page, then enter that page. Learn says the URL must be a page on your own website. **OWNER DECISION**: the repository URL `https://github.com/andremunay/video-fetch` is an alternative for the first submission.
+**Website.** Leave blank until Step 11 publishes the andremunay.com project page, then enter that page. Learn says the URL must be a page on your own website. **Decision (owner, December 7, 2026):** leave it blank for the first submission.
 
 **Support contact info.** `https://github.com/andremunay/video-fetch/issues`
 
@@ -107,9 +106,9 @@ Copyright (c) 2026 andremunay. Not affiliated with or endorsed by Microsoft, Goo
 
 **Visibility.** Public audience, discoverable in the Store. Hold publication until the source release is public; see the checks below.
 
-**Markets.** Recommended: all markets, after the decision below.
+**Markets.** All markets, per the decision below.
 
-**OWNER DECISION: codec and market disposition.** Record a decision before first distribution, as the [dependency inventory](windows-dependencies.md#source-and-notices-for-these-hashes) requires. The facts:
+**Codec and market disposition.** **Decision (owner, December 7, 2026):** distribute the media tools as built, in all markets, with no rebuild. This is the publisher's business decision, not a legal opinion. It is recorded before first distribution, as the [dependency inventory](windows-dependencies.md#source-and-notices-for-these-hashes) requires. The facts:
 
 - The bundled `ffmpeg.exe` and `ffprobe.exe` are FFmpeg 9.1 built from source with FFmpeg's native decoders for H.264, HEVC, VP8, VP9, MPEG-4 Part 2, MPEG-1/2 video, MJPEG, Theora and FLV, dav1d for AV1, and audio decoders for AAC, AC-3, E-AC-3, ALAC, FLAC, Opus, Vorbis, MP3, MP2 and PCM. The only encoders are FFmpeg's native AAC, 16-bit PCM and the internal frame wrapper. External encoders such as libx264 and OpenH264 are left out. [Actual configuration](ffmpeg-configuration.txt)
 - Video Fetch uses them to join, remux and check downloaded files. Its yt-dlp options request no re-encoding, but the AAC encoder ships in `ffmpeg.exe`.
