@@ -15,6 +15,10 @@ The script verifies each downloaded file by SHA-256 before use. It extracts the 
 
 The build retains the unpacked `layout` and an unsigned `Andremunay.VideoFetch_1.0.0.0_x64.msix` for Store submission. The manifest sets the reserved identity and requests `runFullTrust` for the existing desktop window, child processes and reads/writes in the user's Downloads folder. The package version in `packaging/windows/AppxManifest.xml` names the outputs. Update the version, verified inputs, notices and matching sources together when shipping a new tool version.
 
+## Update the logo
+
+[`docs/logo/video-fetch-logo.svg`](logo/video-fetch-logo.svg) is the logo's source: a play button made of stream segments, saffron `#F5B731` on ink `#16194A`. After editing it, run `py -3 scripts/render-logo.py` to redraw the package's `Square150x150Logo.png` (150 px), `Square44x44Logo.png` (44 px) and `StoreLogo.png` (50 px) in `packaging/windows/Assets`, and the 300 px Store logo in `docs/logo`. The script uses the Playwright Chromium from the README setup. The build doesn't generate `resources.pri`, so keep these exact file names and sizes rather than adding scale variants. Customers see a new logo only after a Store update ships it in a new package version.
+
 ## Test the installed package
 
 `-DevelopmentSign` also writes a `-dev.msix` and its public `-dev.cer`, then removes the temporary signing key. The signer matches the reserved publisher. On a designated test machine, an administrator can import that public certificate into **Local Machine → Trusted People**. From the standard test account, double-click the matching development MSIX, install it and open **Video Fetch** from Start. For production distribution, submit the unsigned MSIX to Partner Center for Store signing.

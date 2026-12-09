@@ -387,6 +387,31 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
         self.assertEqual({tuple(row.split("\t")) for row in listed[1:]}, downloaded)
 
 
+class LogoAssetTests(unittest.TestCase):
+    def test_manifest_logos_are_rendered_png_files_at_their_slot_sizes(self):
+        from xml.etree import ElementTree
+        manifest = ElementTree.parse(REPO / "packaging/windows/AppxManifest.xml").getroot()
+        visual = manifest.find(".//{*}VisualElements")
+        expected = {
+            manifest.find("{*}Properties/{*}Logo").text: 50,
+            visual.attrib["Square150x150Logo"]: 150,
+            visual.attrib["Square44x44Logo"]: 44,
+        }
+        rendered = runpy.run_path(str(REPO / "scripts/render-logo.py"), run_name="render_logo")["OUTPUTS"]
+        for logo, size in expected.items():
+            path = REPO / "packaging/windows" / PurePosixPath(logo.replace("\\", "/"))
+            data = path.read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n", logo)
+            self.assertEqual(struct.unpack(">II", data[16:24]), (size, size), logo)
+            chunks, offset = set(), 8
+            while offset < len(data):
+                length = struct.unpack(">I", data[offset:offset + 4])[0]
+                chunks.add(data[offset + 4:offset + 8])
+                offset += 12 + length
+            self.assertEqual(chunks, {b"IHDR", b"IDAT", b"IEND"}, logo)
+            self.assertIn((path.relative_to(REPO).as_posix(), size), rendered, logo)
+
+
 class NoticesTests(unittest.TestCase):
     def test_notices_mirror_the_source_archive_paths_so_inventory_links_resolve(self):
         stage = runpy.run_path(str(REPO / "packaging/windows/stage.py"))
