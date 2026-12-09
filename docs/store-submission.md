@@ -165,11 +165,29 @@ Pages that load their player with scripts use the installed Microsoft Edge (or G
 
 ## Source availability
 
-Before the first customer can download the app:
+Finish these steps before uploading the package to Partner Center. Certification reviewers are the first recipients of the binaries, so the source must already be public when they receive the MSIX.
 
 1. Make the repository public and create the GitHub Release `v1.0.0.0` at `https://github.com/andremunay/video-fetch/releases/tag/v1.0.0.0` from the commit the MSIX was built from.
 2. Attach `Video-Fetch-1.0.0.0-x64-media-tools-sources.zip` and `Video-Fetch-1.0.0.0-x64-yt-dlp-sources.zip`, staged by `scripts/stage-windows-sources.py` from that commit. Never attach the media build directory or its `ffbuild/config.log`.
-3. List each archive's SHA-256 in the release notes, as `SOURCE.txt` in the package says, and in [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app).
+3. List each archive's size and SHA-256 in the release notes, as `SOURCE.txt` in the package says, and in [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app). The tag stays on the build commit, whose `PLAN.md` may predate the final hashes. So the notes must name themselves, and the commit that records the final hashes, as the authoritative record.
 4. In a signed-out browser, open the release page, download both archives, compare their hashes and run `py -3 scripts/stage-windows-sources.py --output <folder> --verify-only` from a checkout of the tag.
 
 The package's `Notices\SOURCE.txt`, the license terms and this repository give the same release URL and the [GitHub Issues](https://github.com/andremunay/video-fetch/issues) fallback.
+
+## As submitted, December 8, 2026
+
+Submission 1 used this packet's listing text, screenshot, caption, keywords and license terms unchanged. The differences are below. [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app) records the certification result, the live listing and the Store install.
+
+- **Order.** The repository was made public, and Release `v1.0.0.0` was published and verified signed out, before the MSIX was uploaded.
+- **System requirements.** Partner Center offered no free-text field for additional system requirements, so none was entered. The package's `Windows.Desktop` 10.0.26200.0 minimum sets the supported Windows version.
+- **Subcategory.** Left blank. Utilities + tools offered only Backup + manage and File managers, and neither fits.
+- **Support info.** Partner Center's support-info block, which the EU Digital Services Act requires, was set to different details than the account's, with only the GitHub Issues URL. The listing shows no email, address or phone.
+- **Defaults kept.** Customers can install to alternate drives, OneDrive backups are allowed, and Microsoft decides future device families.
+- **Age rating.** Online content: Yes. The four content questions cover only content the seller creates, and were answered No. Web browsing: Yes. IARC returned 3+, ESRB Everyone, PEGI 3 and USK Everyone, each with **Unrestricted Internet**.
+- **runFullTrust.** The justification field allows 500 characters, so this shorter text was entered (471 characters):
+
+```text
+Video Fetch is a Win32 desktop app packaged as MSIX. Its entry point is runtime\pythonw.exe (Windows.FullTrustApplication), so it needs runFullTrust. For each download it runs bundled tools from its package (python.exe worker, yt-dlp.exe, ffmpeg.exe, ffprobe.exe, Playwright's node.exe) and may launch the installed Edge or Chrome with a temporary profile. It writes to Downloads\Video Fetch and the temp folder. No other capabilities, services, drivers or startup tasks.
+```
+
+- **Certification notes.** These went on the product's **Additional testing information** page rather than in the submission, with the date `December 8, 2026 (UTC)`.
