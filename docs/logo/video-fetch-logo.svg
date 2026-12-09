@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <title>Video Fetch</title>
+  <!-- A play button assembled from stream segments. Ink #16194A, saffron #F5B731. -->
+  <rect x="4" y="4" width="40" height="40" rx="10" fill="#16194A"/>
+  <path d="M16.5 12.5L36 24L16.5 35.5Z" fill="#F5B731" stroke="#F5B731" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="14" y="18.3" width="24" height="2" fill="#16194A"/>
+  <rect x="14" y="23" width="24" height="2" fill="#16194A"/>
+  <rect x="14" y="27.7" width="24" height="2" fill="#16194A"/>
+</svg>
