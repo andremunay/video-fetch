@@ -2,6 +2,8 @@
 
 Video Fetch saves a playable video and the original page HTML from a public, on-demand video link on Windows. Paste a page or direct media URL. For a scripted player, Video Fetch can open a temporary browser and press Play. When a page offers several titles, choose one. The app gives the master playlist to yt-dlp when available so it can select the best available video and audio. See the [release scope](docs/product.md) and [tested sites](docs/site-compatibility.md).
 
+**[Get Video Fetch from Microsoft Store](https://apps.microsoft.com/detail/9NG9TST18H9N)** (free, Windows 11 x64). The [Video Fetch page on andremunay.com](https://andremunay.com/video-fetch) shows how to use it, a licensed example and the tested sites.
+
 ![Video Fetch on Windows after it selected Main feature and verified a local fixture download.](docs/windows-fixture.png)
 
 ## Run from source on Windows x64
@@ -42,6 +44,6 @@ For a public example, paste the [Mux test index](https://test-streams.mux.dev/) 
 
 ## Support and license
 
-Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information. The [privacy statement](docs/privacy.md) describes the app's network requests and saved files.
+Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information. The [privacy statement](docs/privacy.md) describes the app's network requests and saved files. The [Video Fetch page](https://andremunay.com/video-fetch) also links the Store listing, privacy statement and Issues.
 
 The original Video Fetch code is available under the [MIT License](LICENSE). The [Windows dependency inventory](docs/windows-dependencies.md) identifies the separate terms for upstream components.
