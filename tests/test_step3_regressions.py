@@ -36,6 +36,28 @@ from video_fetch import Candidate, discover, discover_page, fetch, select_candid
 HLS = "application/vnd.apple.mpegurl"
 
 
+def ffmpeg_cannot_write_encrypted_hls():
+    """Return why the ffmpeg on PATH cannot write AES-128 HLS with -hls_key_info_file, or None if it can.
+
+    That needs the hls muxer and the crypto output protocol. Builds limited to
+    what the app plays, like the Mac app's LGPL ffmpeg, leave the muxer out.
+    """
+    try:
+        muxers = subprocess.run(["ffmpeg", "-hide_banner", "-muxers"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=30).stdout
+        protocols = subprocess.run(["ffmpeg", "-hide_banner", "-protocols"], capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"Could not list FFmpeg's capabilities: {error}"
+    if not any(len(fields) > 1 and "E" in fields[0] and fields[1] == "hls"
+               for fields in map(str.split, muxers.splitlines())):
+        return "This FFmpeg has no hls muxer to write the encrypted fixture"
+    _, _, outputs = protocols.partition("Output:")
+    if "crypto" not in outputs.split():
+        return "This FFmpeg has no crypto output protocol to encrypt the fixture"
+    return None
+
+
 class FixtureHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append((self.command, self.path, self.headers))
@@ -857,6 +879,8 @@ class DownloadRegressions(unittest.TestCase):
         self.assertNotIn("/preview-high", self.counts())
 
     def test_r9_encrypted_vod_keeps_key_headers_on_the_exact_request(self):
+        if reason := ffmpeg_cannot_write_encrypted_hls():
+            self.skipTest(reason)
         key = bytes(range(16))
         key_file = self.folder / "key.bin"
         key_file.write_bytes(key)

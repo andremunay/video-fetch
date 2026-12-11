@@ -32,7 +32,10 @@ while IFS=$'\t' read -r digest name url; do
     check "$digest" "$cache/$name"
     cp "$cache/$name" "$stage/sources/$name"
 done < "$repo/$list"
-for path in "$list" scripts/build-macos-ffmpeg.sh docs/ffmpeg-macos-configuration.txt docs/macos-dependencies.md LICENSE; do
+# The inventory and every file it links to, as in the app's Notices (NOTICE_FILES in packaging/macos/stage.py).
+for path in docs/macos-dependencies.md docs/macos-build.md docs/ffmpeg-macos-configuration.txt \
+        scripts/build-macos-ffmpeg.sh packaging/macos/inputs.tsv packaging/macos/notices/LICENSE.zstd.txt \
+        "$list" "packaging/macos/sources/$release/SOURCE.txt" LICENSE; do
     mkdir -p "$stage/$(dirname "$path")"
     cp "$repo/$path" "$stage/$path"
 done

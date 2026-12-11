@@ -13,6 +13,12 @@ For each URL the check types the link into the labeled field, presses Return, ch
 title with Return when a chooser appears, and records every status, announcement and focus change.
 It then walks the window's accessibility tree, tabs through every control and copies the support
 summary with Space. VoiceOver speech, the Downloads prompt and opening files stay manual checks.
+
+With --quit-during-discovery the check starts the first URL, waits until the browser has opened and
+quits the app through NSApplication terminate:, as Command-Q does. The report then says whether the
+run's scratch folder (with the browser profile) was left behind.
+
+The check exits 1 if the report lists failures.
 """
 
 import argparse
@@ -37,6 +43,8 @@ def launch(args):
     executable.parent.mkdir(parents=True)
     command = [str(Path(args.python).absolute()), "-I", "-B", str(Path(__file__).resolve()), "--inside",
                "--out", str(out)]
+    if args.quit_during_discovery:
+        command.append("--quit-during-discovery")
     if args.app:
         command += ["--app", str(Path(args.app).resolve())]
     command += args.urls
@@ -55,7 +63,16 @@ def launch(args):
     shutil.rmtree(wrapper.parent)
     if not out.exists():
         raise SystemExit(f"No report. See {out}.log")
-    print(out.read_text(encoding="utf-8"))
+    report = json.loads(out.read_text(encoding="utf-8"))
+    if "quit_scratch" in report:
+        # The app has exited; its run folder must be gone.
+        report["quit_scratch_left"] = Path(report["quit_scratch"]).exists()
+        if report["quit_scratch_left"]:
+            report.setdefault("failures", []).append("The scratch folder stayed after quitting")
+        out.write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+    print(json.dumps(report, indent=1, default=str))
+    if report.get("failures") or report.get("error"):
+        raise SystemExit(1)
 
 
 def inside(args):
@@ -69,7 +86,7 @@ def inside(args):
     import mac_window
     import package_runtime
 
-    report = {"mac_app": package_runtime.MAC_APP, "runs": []}
+    report = {"mac_app": package_runtime.MAC_APP, "runs": [], "failures": []}
     announcements = []
     original = mac_window.announce
 
@@ -163,7 +180,19 @@ def inside(args):
             "title_element": str(title.accessibilityValue() or title.accessibilityTitle()) if title else None,
             "label": str(element.accessibilityLabel() or ""),
             "placeholder": str(element.accessibilityPlaceholderValue() or "")}
+        # VoiceOver reads the chooser's cell, so the cell must name its label too.
+        chooser = AppKit.NSAccessibilityUnignoredDescendant(window.choice.view)
+        chooser_title = chooser.accessibilityTitleUIElement()
+        report["title_chooser"] = {
+            "role": str(chooser.accessibilityRole()),
+            "title_element": str(chooser_title.accessibilityValue() or chooser_title.accessibilityTitle())
+            if chooser_title else None}
+        if report["title_chooser"]["title_element"] != mac_window.TITLE_LABEL:
+            report["failures"].append(f"The title chooser is not named {mac_window.TITLE_LABEL!r}")
         report["accessibility"] = flatten(ax_tree(win), [])
+        if args.quit_during_discovery:
+            quit_during_discovery(args.urls[0])
+            return
         statuses = []
         set_status = window.set_status
 
@@ -200,9 +229,17 @@ def inside(args):
         report["shift_tab"] = back
         # Space on the focused Copy support summary button.
         win.makeFirstResponder_(window.copy_summary.view)
+        pasteboard = AppKit.NSPasteboard.generalPasteboard()
+        before_copy = pasteboard.changeCount()
         key(" ", 49)
-        board = AppKit.NSPasteboard.generalPasteboard().stringForType_(AppKit.NSPasteboardTypeString)
-        report["support_summary"] = str(board or "").splitlines()
+        # Read the clipboard only if this copy changed it to the window's summary; never report other contents.
+        expected = window.support_text()
+        copied = pasteboard.changeCount() != before_copy and str(
+            pasteboard.stringForType_(AppKit.NSPasteboardTypeString) or "") == expected
+        report["support_summary_copied"] = copied
+        report["support_summary"] = expected.splitlines() if copied else "copy failed"
+        if not copied:
+            report["failures"].append("Space on Copy support summary did not copy the summary")
         report["detail_after_copy"] = window.detail.text()
         # Command-I through the menu shows or hides details.
         before = window.details_open
@@ -210,6 +247,25 @@ def inside(args):
         report["command_i_toggles_details"] = window.details_open != before
         report["accessibility_after"] = flatten(ax_tree(win), [])
         Path(args.out).write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+        NSApp.terminate_(None)
+
+    def quit_during_discovery(url):
+        window.url.view.setStringValue_(url)
+        win.makeFirstResponder_(window.url.view)
+        key("\r", 36)
+        opened = wait(lambda: not window.active or any(
+            line.endswith(" opened") for line in window.history_lines()), 90)
+        report["quit_run"] = {"stage": window.stage, "history_tail": window.history_lines()[-4:]}
+        if not (opened and window.active):
+            report["failures"].append("The run ended before its browser opened")
+            Path(args.out).write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+            NSApp.terminate_(None)
+            return
+        scratch = Path(window.active.scratch.name)
+        report["quit_scratch"] = str(scratch)
+        report["quit_scratch_entries_before"] = sorted(path.name for path in scratch.iterdir())
+        Path(args.out).write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+        # As Command-Q: applicationWillTerminate: runs, then the process exits.
         NSApp.terminate_(None)
 
     def start(timer):
@@ -232,6 +288,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--inside", action="store_true")
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--quit-during-discovery", action="store_true")
     parser.add_argument("urls", nargs="*")
     args = parser.parse_args()
     if args.inside:

@@ -26,7 +26,7 @@ from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 import package_runtime
 import platform_support
-from run_session import (POLL_MS, UNKNOWN_TOTAL_ANNOUNCE_SECONDS, RunWorker, app_version,
+from run_session import (POLL_MS, UNKNOWN_TOTAL_ANNOUNCE_SECONDS, RunWorker, app_version, close_worker,
                          copyright_line, next_action, site_host, support_summary)
 
 URL_LABEL = "Paste the link to a video page or video file"
@@ -41,8 +41,17 @@ def announce(text):
         return
     info = {AppKit.NSAccessibilityAnnouncementKey: text,
             AppKit.NSAccessibilityPriorityKey: AppKit.NSAccessibilityPriorityHigh}
+    # NSApp is PyObjC's lazy proxy. Post on the application object itself.
+    application = NSApplication.sharedApplication()
     AppKit.NSAccessibilityPostNotificationWithUserInfo(
-        NSApp.mainWindow() or NSApp, AppKit.NSAccessibilityAnnouncementRequestedNotification, info)
+        application.mainWindow() or application, AppKit.NSAccessibilityAnnouncementRequestedNotification, info)
+
+
+def link_title(view, title):
+    """Name a control after its visible label. VoiceOver reads the cells, so link both views and cells."""
+    view.setAccessibilityTitleUIElement_(title)
+    AppKit.NSAccessibilityUnignoredDescendant(view).setAccessibilityTitleUIElement_(
+        AppKit.NSAccessibilityUnignoredDescendant(title))
 
 
 class KeyButton(NSButton):
@@ -232,10 +241,7 @@ class MacWindow:
             view.setHidden_(not visible)
             control = add(view)
             if title is not None:
-                # VoiceOver reads the cells, so link both the views and their cells.
-                view.setAccessibilityTitleUIElement_(title.view)
-                AppKit.NSAccessibilityUnignoredDescendant(view).setAccessibilityTitleUIElement_(
-                    AppKit.NSAccessibilityUnignoredDescendant(title.view))
+                link_title(view, title.view)
             return control
 
         self.url_label = label(URL_LABEL)
@@ -257,7 +263,7 @@ class MacWindow:
         self.choice_label = label(TITLE_LABEL)
         self.choice_label.show(False)
         popup = KeyPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 200, 26), False)
-        popup.setAccessibilityTitleUIElement_(self.choice_label.view)
+        link_title(popup, self.choice_label.view)
         popup.setHidden_(True)
         self.choice = add(popup)
         self.select_button = button("Download title", self.select, visible=False)
@@ -615,8 +621,9 @@ class MacWindow:
                 self.finish(event["status"])
                 return
             self.show(event)
-        if self.discovering_since is not None:
-            self.elapsed.set_text(f"Discovery · {int(monotonic() - self.discovering_since)} s")
+        # The elapsed time changes once a second. Lay out only then, not every poll.
+        if (self.discovering_since is not None
+                and self.elapsed.set_text(f"Discovery · {int(monotonic() - self.discovering_since)} s")):
             self.layout()
 
     def show(self, event):
@@ -780,8 +787,15 @@ class MacWindow:
             self.active.stop()
 
     def closed(self):
-        if self.active:
-            self.active.stop()
+        # Closing the last window or quitting ends in exit() right after this
+        # returns. Finish the worker's cleanup first, so its scratch folder
+        # and browser profile do not stay behind.
+        if self.timer is not None:
+            self.timer.invalidate()
+            self.timer = None
+        worker, self.active = self.active, None
+        if worker:
+            close_worker(worker)
 
     # Actions ---------------------------------------------------------------
     def toggle_details(self, open_=None):

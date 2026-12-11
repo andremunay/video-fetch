@@ -7,6 +7,7 @@ Run it with the app's own Python so the packaged paths are used:
     "$APP/Contents/Resources/python/bin/python3.14" -I tests/mac_package_check.py --app "$APP" cancel URL --when transfer
 
 run prints each worker event and, after a success, the saved video's streams from the bundled ffprobe.
+It exits 1 unless the worker exits with status 0 and ffprobe reads a video stream from the saved file.
 cancel stops the run once the worker reports a transfer (or once a browser has opened, with --when browser),
 then lists any process the run started that is still alive. It exits 1 if one is.
 """
@@ -62,52 +63,71 @@ def main():
     seen = {}
     stopped_at = None
     video = None
+    status = None
     deadline = monotonic() + 240
-    while monotonic() < deadline:
-        try:
-            event = worker.events.get(timeout=0.2)
-        except Exception:
-            event = None
-        if args.mode == "cancel" and stopped_at is None:
-            seen.update(descendants(worker.process.pid))
-        if event is None:
-            continue
-        print(json.dumps(event), flush=True)
-        if event["kind"] == "choices":
-            choice = args.choose
-            if args.choose_title:
-                choice = next(index for index, title in enumerate(event["titles"]) if args.choose_title in title)
-            worker.send(choice)
-        if event["kind"] == "success":
-            video = event["path"]
-        trigger = (event["kind"] == "transfer" if args.when == "transfer"
-                   else event["kind"] == "note" and event["message"].endswith(" opened"))
-        if args.mode == "cancel" and stopped_at is None and trigger:
-            seen.update(descendants(worker.process.pid))
-            seen[worker.process.pid] = (worker.process.pid, "worker")
-            print(json.dumps({"stopping": {str(pid): command for pid, (group, command) in seen.items()}}), flush=True)
-            stopped_at = monotonic()
-            worker.stop()
-        if event["kind"] == "exit":
-            break
-    else:
+    try:
+        while monotonic() < deadline:
+            try:
+                event = worker.events.get(timeout=0.2)
+            except Exception:
+                event = None
+            if args.mode == "cancel" and stopped_at is None:
+                seen.update(descendants(worker.process.pid))
+            if event is None:
+                continue
+            print(json.dumps(event), flush=True)
+            if event["kind"] == "choices":
+                choice = args.choose
+                if args.choose_title:
+                    choice = next((index for index, title in enumerate(event["titles"]) if args.choose_title in title),
+                                  None)
+                    if choice is None:
+                        print(json.dumps({"failed": f"No title contains {args.choose_title!r}"}), flush=True)
+                        return 1
+                worker.send(choice)
+            if event["kind"] == "success":
+                video = event["path"]
+            trigger = (event["kind"] == "transfer" if args.when == "transfer"
+                       else event["kind"] == "note" and event["message"].endswith(" opened"))
+            if args.mode == "cancel" and stopped_at is None and trigger:
+                seen.update(descendants(worker.process.pid))
+                seen[worker.process.pid] = (worker.process.pid, "worker")
+                print(json.dumps({"stopping": {str(pid): command for pid, (group, command) in seen.items()}}), flush=True)
+                stopped_at = monotonic()
+                worker.stop()
+            if event["kind"] == "exit":
+                status = event["status"]
+                break
+        else:
+            print(json.dumps({"failed": "The run did not finish within four minutes"}), flush=True)
+            return 1
+    finally:
         worker.stop()
-        raise SystemExit("The run did not finish within four minutes")
     if args.mode == "cancel":
         sleep(1)
         left = alive(seen)
         print(json.dumps({"stopped_after_seconds": round(monotonic() - stopped_at, 2) if stopped_at else None,
                           "processes_seen": len(seen), "still_running": left}), flush=True)
         return 1 if left or stopped_at is None else 0
-    if video:
-        ffprobe = resources / "bin" / "ffprobe"
-        probe = subprocess.run([ffprobe, "-v", "error", "-show_entries",
-                                "stream=codec_type,codec_name,width,height,channels:format=duration,size",
-                                "-of", "json", video], capture_output=True, text=True)
-        print(json.dumps({"video": video, "ffprobe": json.loads(probe.stdout or "{}")}), flush=True)
-        return 0
-    return 1
-
+    if status != 0:
+        print(json.dumps({"failed": f"The worker exited with status {status}"}), flush=True)
+        return 1
+    if not video:
+        print(json.dumps({"failed": "The worker reported no saved video"}), flush=True)
+        return 1
+    ffprobe = resources / "bin" / "ffprobe"
+    probe = subprocess.run([ffprobe, "-v", "error", "-show_entries",
+                            "stream=codec_type,codec_name,width,height,channels:format=duration,size",
+                            "-of", "json", video], capture_output=True, text=True)
+    try:
+        streams = json.loads(probe.stdout or "{}")
+    except ValueError:
+        streams = {}
+    print(json.dumps({"video": video, "ffprobe_status": probe.returncode, "ffprobe": streams}), flush=True)
+    if probe.returncode != 0 or not any(stream.get("codec_type") == "video" for stream in streams.get("streams", [])):
+        print(json.dumps({"failed": "ffprobe found no video stream", "stderr": probe.stderr}), flush=True)
+        return 1
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())

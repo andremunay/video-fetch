@@ -1009,6 +1009,40 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + path, "HLS master") for path in ("/bom", "/latin")])
         self.assertIn("/caf%C3%A9", self.server.requests)
 
+    def test_new_worker_waits_for_a_slow_observer_before_its_first_fetch(self):
+        # Playwright resumes a new dedicated worker at once. When this observer's CDP
+        # round trips are slow, as on a busy Mac, the worker's first fetch must still wait
+        # until its Network domain is enabled, or only the child playlists are found.
+        from playwright.async_api import CDPSession
+        send = CDPSession.send
+
+        async def slow_attach(session, method, params=None):
+            if method == "Target.attachToTarget":
+                await asyncio.sleep(1)
+            return await send(session, method, params)
+
+        # Only the worker's own CDP session sees a response its service worker makes up.
+        self.page("""<body><script>
+            navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(async () => {
+                if (!navigator.serviceWorker.controller) await new Promise(r => navigator.serviceWorker.oncontrollerchange=r);
+                new Worker('/worker.js').onmessage = e => document.body.dataset.child = e.data;
+            });</script>""")
+        self.server.routes["/sw.js"] = ("text/javascript", br"""
+            onactivate = e => e.waitUntil(clients.claim());
+            onfetch = e => {
+                if (new URL(e.request.url).pathname === '/master') e.respondWith(new Response(
+                    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild\n', {headers: {'Content-Type': 'text/plain'}}));
+            };""")
+        self.server.routes["/worker.js"] = ("text/javascript", b"""
+            fetch('/master').then(r => r.text()).then(t => fetch(t.trim().split('\\n').pop()))
+                .then(r => r.text()).then(t => postMessage(t.trim()));
+            """)
+        self.server.routes["/child"] = ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXTINF:1,\npart.ts\n")
+        with patch.object(CDPSession, "send", slow_attach):
+            self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/master", "HLS master")])
+        self.assertNotIn("/master", self.server.requests)
+        self.assertIn('data-child="#EXTM3U', self.rendered.read_text(encoding="utf-8"))
+
     def test_service_worker_original_compressed_and_synthetic_native_masters(self):
         for single_use in (False, True):
             with self.subTest(single_use=single_use):

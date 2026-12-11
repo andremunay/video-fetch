@@ -104,9 +104,14 @@ fi
 echo "== Verification"
 codesign --verify --deep --strict --verbose=2 "$app"
 codesign --display --verbose=2 "$app" 2>&1 | grep -E '^(Identifier|Format|Authority|TeamIdentifier|Timestamp|Runtime Version|CodeDirectory)'
-if [[ $identity != - ]]; then
-    spctl --assess --type execute -vv "$app" || true
-    spctl -a -t open --context context:primary-signature -vv "$dmg" || true
+if [[ -n $profile ]]; then
+    # A notarized release must pass Gatekeeper's assessment.
+    spctl --assess --type execute -vv "$app"
+    spctl -a -t open --context context:primary-signature -vv "$dmg"
+elif [[ $identity != - ]]; then
+    # Signed but not notarized: Gatekeeper rejects it, so its report is advisory.
+    spctl --assess --type execute -vv "$app" || echo "Gatekeeper assessment failed (advisory without --notary-profile)"
+    spctl -a -t open --context context:primary-signature -vv "$dmg" || echo "Gatekeeper assessment failed (advisory without --notary-profile)"
 fi
 echo "Bundle identifier $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
 echo "Version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist") ($version)"

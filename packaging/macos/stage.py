@@ -2,7 +2,7 @@
 
 Usage: stage.py CACHE MEDIA_DIRECTORY OUTPUT_DIRECTORY IDENTITY
 
-CACHE holds the pinned inputs from inputs.json, already checked by the build
+CACHE holds the pinned inputs from inputs.tsv, already checked by the build
 script. MEDIA_DIRECTORY holds ffmpeg and ffprobe from scripts/build-macos-ffmpeg.sh.
 IDENTITY is a Developer ID Application identity, or - for an ad hoc local build.
 """
@@ -34,9 +34,12 @@ APP_FILES = (
 # Standard library folders the app never imports, as in the Windows runtime.
 STDLIB_OMIT = ("ensurepip", "idlelib", "site-packages", "test", "turtledemo", "venv", f"config-{PYTHON_VERSION}-darwin")
 SOURCE_RELEASE = "1.1.0.0-arm64"
-# The inventory and the files it links to, at their checkout paths so its links resolve in Notices.
-NOTICE_FILES = ("docs/macos-dependencies.md", "docs/ffmpeg-macos-configuration.txt", "scripts/build-macos-ffmpeg.sh",
-                f"packaging/macos/sources/{SOURCE_RELEASE}/media-tools.tsv")
+# The inventory and every file it links to, at their checkout paths so its links resolve in
+# Notices. scripts/stage-macos-sources.sh puts the same files in the media tools source archive.
+NOTICE_FILES = ("docs/macos-dependencies.md", "docs/macos-build.md", "docs/ffmpeg-macos-configuration.txt",
+                "scripts/build-macos-ffmpeg.sh", "packaging/macos/inputs.tsv",
+                "packaging/macos/notices/LICENSE.zstd.txt", f"packaging/macos/sources/{SOURCE_RELEASE}/media-tools.tsv",
+                f"packaging/macos/sources/{SOURCE_RELEASE}/SOURCE.txt")
 MACHO_MAGIC = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xce\xfa\xed\xfe"}
 
 
@@ -174,8 +177,8 @@ def extract_members(archive, members, target, *, mode="r:*"):
             destination.write_bytes(stream.read())
 
 
-def stage_notices(cache, resources, site):
-    notices = resources / "Notices"
+def stage_inventory(notices):
+    """Copy the project license, the source offer and the dependency inventory with its linked files."""
     notices.mkdir()
     shutil.copyfile(REPO / "LICENSE", notices / "Video-Fetch-LICENSE.txt")
     shutil.copyfile(PACKAGING / "sources" / SOURCE_RELEASE / "SOURCE.txt", notices / "SOURCE.txt")
@@ -183,6 +186,11 @@ def stage_notices(cache, resources, site):
         target = notices / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / name, target)
+
+
+def stage_notices(cache, resources, site):
+    notices = resources / "Notices"
+    stage_inventory(notices)
     # CPython and the libraries python-build-standalone compiled into it.
     full = cache / "cpython-3.14.6+20260804-aarch64-apple-darwin-pgo+lto-full.tar.zst"
     with tarfile.open(full, "r:zst") as bundle:

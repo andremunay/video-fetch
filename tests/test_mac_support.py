@@ -1,15 +1,20 @@
 """The macOS parts of the shared workflow. Most run on any system; process control needs POSIX."""
 
+from importlib.util import find_spec
 import os
 from pathlib import Path
+import posixpath
+import re
+import runpy
 import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import browser_discovery
 import http_transport
@@ -69,6 +74,17 @@ class MacMessagesTests(unittest.TestCase):
         self.assertEqual(run_session.next_action("dependency-missing", packaged=False, macos=True),
                          run_session.SOURCE_DEPENDENCY_ACTION)
 
+    def test_source_runs_on_macos_name_terminal_for_the_downloads_permission(self):
+        # Terminal starts a source checkout's window, so macOS lists the permission under Terminal.
+        source = run_session.next_action("output-folder", packaged=False, macos=True)
+        self.assertIn("Downloads Folder under Terminal", source)
+        self.assertNotIn("Video Fetch", source)
+        self.assertIn("Downloads Folder under Video Fetch", run_session.next_action("output-folder", packaged=True,
+                                                                                     macos=True))
+        for packaged in (True, False):
+            self.assertEqual(run_session.next_action("output-folder", packaged=packaged, macos=False),
+                             run_session.NEXT_ACTIONS["output-folder"])
+
     def test_mac_support_summary_reports_the_macos_version_with_plain_newlines(self):
         text = run_session.support_summary(version="1.1.0.0", outcome="Failed", stage="Browser discovery",
                                            code="no-media", input_kind="page", host="example.com",
@@ -84,6 +100,167 @@ class MacMessagesTests(unittest.TestCase):
         self.assertTrue(version)
 
 
+class StubWorker:
+    """A run whose receive thread is still busy, as when the app quits during browser discovery."""
+
+    def __init__(self, scratch, finish_in=None):
+        self.scratch = scratch
+        self.stops = 0
+        self.release = Event()
+        self.receiver = Thread(target=self.receive, args=(finish_in,), daemon=True)
+        self.receiver.start()
+
+    def receive(self, finish_in):
+        self.release.wait(finish_in)
+        if finish_in is not None:
+            self.scratch.cleanup()
+
+    def stop(self):
+        self.stops += 1
+        return True
+
+
+class CloseWorkerTests(unittest.TestCase):
+    def test_closing_window_cleans_scratch_when_the_receive_thread_does_not_finish(self):
+        scratch = TemporaryDirectory(prefix="video-fetch-run-")
+        (Path(scratch.name) / "chrome-profile").mkdir()
+        worker = StubWorker(scratch)
+        self.addCleanup(worker.release.set)
+        started = monotonic()
+        run_session.close_worker(worker, timeout=0.2)
+        self.assertLess(monotonic() - started, 2)
+        self.assertEqual(worker.stops, 1)
+        self.assertFalse(Path(scratch.name).exists())
+
+    def test_closing_window_waits_for_the_receive_thread_cleanup(self):
+        scratch = TemporaryDirectory(prefix="video-fetch-run-")
+        worker = StubWorker(scratch, finish_in=0.1)
+        with patch.object(scratch, "cleanup", wraps=scratch.cleanup) as cleanup:
+            run_session.close_worker(worker, timeout=5)
+        self.assertFalse(worker.receiver.is_alive())
+        self.assertEqual(cleanup.call_count, 1)  # Only the receive thread's own cleanup ran.
+        self.assertFalse(Path(scratch.name).exists())
+
+    def test_worker_retries_incomplete_stops_and_reports_one_that_never_completes(self):
+        for results, note in (([False, False, True], False), ([False] * 21, True)):
+            with self.subTest(results=results):
+                job = Mock()
+                job.close.side_effect = results + [True] * 5
+                with patch.object(platform_support, "contain", return_value=job):
+                    worker = run_session.RunWorker("invalid")
+                events = []
+                while not events or events[-1]["kind"] != "exit":
+                    events.append(worker.events.get(timeout=20))
+                worker.receiver.join(10)
+                self.assertGreaterEqual(job.close.call_count, len(results))
+                confirmed = [event for event in events if "Could not confirm" in event.get("message", "")]
+                self.assertEqual(bool(confirmed), note, events)
+                self.assertFalse(Path(worker.scratch.name).exists())
+
+
+@unittest.skipUnless(sys.platform == "darwin" and find_spec("AppKit"), "AppKit window")
+class MacWindowUnitTests(unittest.TestCase):
+    def test_closed_stops_the_run_and_removes_its_scratch_before_exit(self):
+        import mac_window
+        scratch = TemporaryDirectory(prefix="video-fetch-run-")
+        worker = StubWorker(scratch)
+        self.addCleanup(worker.release.set)
+        timer = Mock()
+        owner = SimpleNamespace(timer=timer, active=worker)
+        with patch.object(run_session, "CLOSE_JOIN_SECONDS", 0.2), \
+                patch.object(mac_window, "close_worker",
+                             lambda item: run_session.close_worker(item, timeout=0.2)):
+            mac_window.MacWindow.closed(owner)
+            mac_window.MacWindow.closed(owner)  # applicationWillTerminate: after windowWillClose:
+        timer.invalidate.assert_called_once_with()
+        self.assertIsNone(owner.timer)
+        self.assertIsNone(owner.active)
+        self.assertEqual(worker.stops, 1)
+        self.assertFalse(Path(scratch.name).exists())
+
+    def test_announcements_post_on_the_shared_application_without_a_main_window(self):
+        import mac_window
+        application = Mock()
+        application.mainWindow.return_value = None
+        with patch.object(mac_window, "NSApplication", Mock(**{"sharedApplication.return_value": application})), \
+                patch.object(mac_window.AppKit, "NSAccessibilityPostNotificationWithUserInfo") as post:
+            mac_window.announce("Browser discovery")
+        element, notification, info = post.call_args.args
+        self.assertIs(element, application)
+        self.assertEqual(notification, mac_window.AppKit.NSAccessibilityAnnouncementRequestedNotification)
+        self.assertEqual(info[mac_window.AppKit.NSAccessibilityAnnouncementKey], "Browser discovery")
+        # With the real application: the element is NSApplication itself, not PyObjC's NSApp proxy.
+        shared = mac_window.NSApplication.sharedApplication()
+        if shared.mainWindow() is None:
+            with patch.object(mac_window.AppKit, "NSAccessibilityPostNotificationWithUserInfo") as post:
+                mac_window.announce("Browser discovery")
+            self.assertIs(post.call_args.args[0], shared)
+            self.assertIsInstance(post.call_args.args[0], mac_window.NSApplication)
+
+    def test_discovery_poll_lays_out_only_when_the_elapsed_seconds_change(self):
+        import mac_window
+        from queue import SimpleQueue
+
+        class Label:
+            def __init__(self):
+                self.value = ""
+
+            def set_text(self, text):
+                changed, self.value = text != self.value, text
+                return changed
+
+        layouts = []
+        owner = SimpleNamespace(active=SimpleNamespace(events=SimpleQueue()), discovering_since=monotonic(),
+                                elapsed=Label(), layout=lambda: layouts.append(owner.elapsed.value))
+        for _ in range(5):
+            mac_window.MacWindow.poll(owner)  # Five 75 ms polls inside one second.
+        self.assertEqual(layouts, ["Discovery · 0 s"])
+        owner.discovering_since -= 1
+        mac_window.MacWindow.poll(owner)
+        mac_window.MacWindow.poll(owner)
+        self.assertEqual(layouts, ["Discovery · 0 s", "Discovery · 1 s"])
+
+
+def markdown_links(markdown):
+    """Return the file part of each relative Markdown link target."""
+    targets = re.findall(r"\]\(([^)\s]+)\)", markdown)
+    return [target.partition("#")[0] for target in targets
+            if not re.match(r"[a-z][a-z0-9+.-]*:", target, re.IGNORECASE) and not target.startswith("#")]
+
+
+class MacNoticesTests(unittest.TestCase):
+    REPO = Path(__file__).resolve().parents[1]
+
+    def test_staged_inventory_links_resolve_in_notices_and_the_source_archive(self):
+        stage = runpy.run_path(str(self.REPO / "packaging/macos/stage.py"))
+        inventory = (self.REPO / "docs/macos-dependencies.md").read_text(encoding="utf-8")
+        links = {posixpath.normpath(posixpath.join("docs", target)) for target in markdown_links(inventory)}
+        self.assertTrue(links)
+        # Every linked file is staged at its checkout path, beside the inventory.
+        self.assertEqual(links, set(stage["NOTICE_FILES"]) - {"docs/macos-dependencies.md"})
+        # The media tools source archive carries the same files at the same paths.
+        script = (self.REPO / "scripts/stage-macos-sources.sh").read_text(encoding="utf-8")
+        loop = re.search(r"^for path in (.*?); do$", script, re.MULTILINE | re.DOTALL).group(1)
+        release = stage["SOURCE_RELEASE"]
+        archived = {word.strip('"').replace("$list", f"packaging/macos/sources/{release}/media-tools.tsv")
+                    .replace("$release", release) for word in loop.replace("\\\n", " ").split()}
+        self.assertEqual(archived, set(stage["NOTICE_FILES"]) | {"LICENSE"})
+        with TemporaryDirectory() as directory:
+            notices = Path(directory) / "Notices"
+            stage["stage_inventory"](notices)
+            for name in stage["NOTICE_FILES"]:
+                self.assertEqual((notices / name).read_bytes(), (self.REPO / name).read_bytes(), name)
+            self.assertEqual((notices / "SOURCE.txt").read_bytes(),
+                             (self.REPO / f"packaging/macos/sources/{release}/SOURCE.txt").read_bytes())
+            for root in (self.REPO, notices):
+                document = root / "docs/macos-dependencies.md"
+                for target in markdown_links(inventory):
+                    resolved = (document.parent / target).resolve()
+                    with self.subTest(root=root.name, link=target):
+                        self.assertTrue(resolved.is_file())
+                        self.assertTrue(resolved.is_relative_to(root.resolve()))
+
+
 TREE = r"""
 import os, subprocess, sys, time
 # A child in this process group, and a child that leaves for a new session, as Playwright's browsers do.
@@ -94,8 +271,71 @@ time.sleep(60)
 """
 
 
+# The worker starts a driver in its own group. The driver starts a browser that leads a new session
+# and has a helper, as Playwright's browsers do. The worker prints the driver's and the browser's pid.
+BROWSER = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"
+DRIVER = ("import subprocess, sys, time; "
+          f"p = subprocess.Popen([sys.executable, '-c', {BROWSER!r}], start_new_session=True); "
+          "print(p.pid, flush=True); time.sleep(60)")
+DRIVER_TREE = f"""
+import subprocess, sys, time
+driver = subprocess.Popen([sys.executable, "-c", {DRIVER!r}], stdout=subprocess.PIPE, text=True)
+print(driver.pid, driver.stdout.readline().strip(), flush=True)
+time.sleep(60)
+"""
+
+
 @unittest.skipIf(os.name == "nt", "POSIX process sessions")
 class ProcessSessionTests(unittest.TestCase):
+    def start_driver_tree(self):
+        process = subprocess.Popen([sys.executable, "-c", DRIVER_TREE], stdout=subprocess.PIPE, text=True,
+                                   **platform_support.worker_options())
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.stdout.close)
+        driver, browser = map(int, process.stdout.readline().split())
+        session = platform_support.ProcessSession(process, interval=0.05)
+        self.addCleanup(session.close)
+        deadline = monotonic() + 10
+        # The browser group is recorded with its leader and helper.
+        while monotonic() < deadline and len(session.tracked.get(browser, ())) < 2:
+            sleep(0.05)
+        self.assertEqual(len(session.tracked.get(browser, ())), 2, session.tracked)
+        return process, session, driver, browser
+
+    def wait_until_stopped(self, pids):
+        deadline = monotonic() + 5
+        while monotonic() < deadline and alive(pids):
+            sleep(0.1)
+        self.assertEqual(alive(pids), set())
+
+    def test_close_stops_a_browser_session_whose_driver_exited_first(self):
+        process, session, driver, browser = self.start_driver_tree()
+        members = set(session.tracked[browser])
+        os.kill(driver, signal.SIGKILL)
+        # launchd adopts the browser, so it no longer descends from the worker.
+        deadline = monotonic() + 5
+        while monotonic() < deadline and any(pid == browser and parent == driver
+                                             for pid, parent, _ in platform_support.process_table()):
+            sleep(0.05)
+        self.assertNotIn(browser, descendants(platform_support.process_table(), process.pid))
+        self.assertTrue(session.close())
+        process.wait(timeout=10)
+        self.wait_until_stopped(members)
+
+    def test_close_signals_recorded_sessions_when_processes_cannot_be_listed_and_can_retry(self):
+        process, session, driver, browser = self.start_driver_tree()
+        members = set(session.tracked[browser])
+        with patch.object(platform_support, "process_table", side_effect=OSError("ps failed")), \
+                patch.object(platform_support.os, "killpg", wraps=os.killpg) as killpg:
+            self.assertFalse(session.close())
+        self.assertFalse(session.closed)
+        self.assertIn((browser, signal.SIGKILL), [call.args for call in killpg.call_args_list])
+        process.wait(timeout=10)
+        self.wait_until_stopped(members)
+        self.assertTrue(session.close())
+        self.assertTrue(session.closed)
+        self.assertTrue(session.close())  # Closing again does nothing.
+
     def test_close_stops_the_worker_its_group_and_detached_sessions(self):
         process = subprocess.Popen([sys.executable, "-c", TREE], stdout=subprocess.PIPE, text=True,
                                    **platform_support.worker_options())

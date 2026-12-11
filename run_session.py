@@ -124,7 +124,8 @@ class RunWorker:
             self.process.stdout.close()
             self.scratch.cleanup()
             raise
-        Thread(target=self.receive).start()
+        self.receiver = Thread(target=self.receive)
+        self.receiver.start()
         try:
             self.send(url)
         except OSError:
@@ -149,7 +150,16 @@ class RunWorker:
             self.stop()
         finally:
             status = self.process.wait()
-            self.stop()
+            # Listing the processes can fail for a moment. Each retry kills
+            # every process session recorded during the run again.
+            for attempt in range(21):
+                if self.stop():
+                    break
+                if attempt == 20:
+                    self.events.put({"kind": "note",
+                                     "message": "Could not confirm that every process of the run stopped."})
+                else:
+                    sleep(0.1)
             with self.input_lock:
                 try:
                     self.process.stdin.close()
@@ -169,7 +179,27 @@ class RunWorker:
             self.events.put({"kind": "exit", "status": status})
 
     def stop(self):
-        self.job.close()
+        """Stop the process tree. Return False if the tree could not be listed completely."""
+        return self.job.close() is not False
+
+
+# A window that closes waits this long for the worker's own cleanup.
+CLOSE_JOIN_SECONDS = 5
+
+
+def close_worker(worker, timeout=CLOSE_JOIN_SECONDS):
+    """Stop a run whose window is closing and remove its scratch folder before returning.
+
+    On macOS the application exits right after its window closes, without
+    waiting for the background receive thread that would clean up.
+    """
+    worker.stop()
+    worker.receiver.join(timeout)
+    if worker.receiver.is_alive():
+        try:
+            worker.scratch.cleanup()
+        except OSError:
+            pass  # The receive thread retries while the process lives.
 
 
 POLL_MS = 75
@@ -200,6 +230,10 @@ MAC_NEXT_ACTIONS = {
                      "Folder under Video Fetch, then try again.",
 }
 SOURCE_DEPENDENCY_ACTION = "Install the missing component named in the activity list, then try again."
+# From a source checkout Terminal starts the window, so macOS asks on Terminal's behalf.
+MAC_SOURCE_OUTPUT_ACTION = ("Check that your Downloads folder is available and has free space. If macOS blocked "
+                            "access, open System Settings > Privacy & Security > Files & Folders, turn on Downloads "
+                            "Folder under Terminal, then try again.")
 KNOWN_STAGES = {
     "URL entry", "Page retrieval", "Saving original HTML", "Site discovery", "Static discovery", "Browser discovery",
     "Title selection", "Preparing download", "Browser download", "Merging video and audio", "FFmpeg verification",
@@ -215,6 +249,8 @@ def next_action(code, *, packaged=None, macos=None):
         macos = platform_support.MACOS
     if code == "dependency-missing" and not packaged:
         return SOURCE_DEPENDENCY_ACTION
+    if code == "output-folder" and macos and not packaged:
+        return MAC_SOURCE_OUTPUT_ACTION
     actions = MAC_NEXT_ACTIONS if macos else NEXT_ACTIONS
     return actions.get(code, actions["unexpected"])
 

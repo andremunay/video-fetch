@@ -792,6 +792,7 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
     replies = {}
     parent_sessions = {}
     starting = {}
+    launching = {}
     observed_requests = set()
     paused_requests = {}
     session_targets = {}
@@ -820,7 +821,7 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
         task.add_done_callback(pending.discard)
         return task
 
-    async def send(session, method, params):
+    async def send(session, method, params, queued=None):
         command = next(command_ids)
         reply = asyncio.get_running_loop().create_future()
         replies[command] = reply
@@ -830,6 +831,8 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
                 await send(parent, "Target.sendMessageToTarget", envelope)
             else:
                 await client.send("Target.sendMessageToTarget", envelope)
+            if queued is not None and not queued.done():
+                queued.set_result(None)  # The browser holds the command for the target.
             return await asyncio.wait_for(reply, REQUEST_GRACE)
         except (browser_error, asyncio.TimeoutError):
             return None  # The worker may have terminated.
@@ -838,13 +841,17 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
 
     network_options = {"maxTotalBufferSize": MAX_MANIFEST_BYTES * 4, "maxResourceBufferSize": MAX_MANIFEST_BYTES}
 
-    async def attach(target):
-        with suppress(browser_error, asyncio.TimeoutError):
-            attached = await asyncio.wait_for(
-                client.send("Target.attachToTarget", {"targetId": target, "flatten": False}), REQUEST_GRACE,
-            )
-            session_targets[attached["sessionId"]] = target
-            await send(attached["sessionId"], "Network.enable", network_options)
+    async def attach(target, queued=None):
+        try:
+            with suppress(browser_error, asyncio.TimeoutError):
+                attached = await asyncio.wait_for(
+                    client.send("Target.attachToTarget", {"targetId": target, "flatten": False}), REQUEST_GRACE,
+                )
+                session_targets[attached["sessionId"]] = target
+                await send(attached["sessionId"], "Network.enable", network_options, queued)
+        finally:
+            if queued is not None and not queued.done():
+                queued.set_result(None)
 
     def created(event):
         info = event["targetInfo"]
@@ -852,7 +859,16 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
         target_urls[info["targetId"]] = info["url"]
         if block_ad and info["type"] in {"iframe", "service_worker"}:
             return  # The startup-paused session enables network observation.
-        task = schedule(attach(info["targetId"]))
+        queued = None
+        if info["type"] == "worker":
+            # Playwright resumes a new dedicated worker as soon as its main
+            # script arrives, before another CDP client can enable Network on
+            # it. continue_request holds that script until this session's
+            # Network.enable is queued, so it reaches the worker first.
+            queued = asyncio.get_running_loop().create_future()
+            launching[queued] = {info.get("parentId"), info.get("parentFrameId")} - {None}
+            queued.add_done_callback(launching.pop)
+        task = schedule(attach(info["targetId"], queued))
         starting[task] = info.get("parentFrameId") or info["targetId"]
         task.add_done_callback(starting.pop)
 
@@ -1009,6 +1025,14 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
                 return
             if not media.discovery_finished:
                 redirect_chains[event["requestId"]] = ((*previous, url), explicit)
+        if not media.discovery_finished and event["resourceType"] == "Other":
+            # A dedicated worker's main script (classic or module) is "Other"
+            # and comes from its parent frame, or from its parent worker.
+            # Until a worker answers it is not running, so its attach cannot
+            # finish; release the script once observation is queued.
+            launches = [queued for queued, parents in launching.items() if event.get("frameId") in parents]
+            if launches:
+                await asyncio.wait(launches, timeout=REQUEST_GRACE)
         if media.discovery_finished or event["resourceType"] not in {"Fetch", "XHR"}:
             with suppress(browser_error):
                 await network.send("Fetch.continueRequest", {"requestId": event["requestId"]})
@@ -1095,7 +1119,7 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
 
         client.on("Target.attachedToTarget", watch_target)
         await client.send("Target.setAutoAttach", watch_workers)
-    patterns = [{}] if block_ad else [{"resourceType": kind} for kind in ("Fetch", "XHR")]
+    patterns = [{}] if block_ad else [{"resourceType": kind} for kind in ("Fetch", "XHR", "Other")]
     await network.send("Fetch.enable", {"patterns": patterns})
 
 

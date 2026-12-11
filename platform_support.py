@@ -13,7 +13,7 @@ import platform
 import signal
 import subprocess
 import sys
-from threading import Lock
+from threading import Event, Lock, Thread
 
 WINDOWS = os.name == "nt"
 MACOS = sys.platform == "darwin"
@@ -57,32 +57,45 @@ def process_table():
     return rows
 
 
+SAMPLE_SECONDS = 0.5
+
+
 class ProcessSession:
     """Stop a POSIX worker session together with every descendant, including detached ones.
 
     The worker leads its own session. yt-dlp, FFmpeg and the Playwright driver
     stay in its process group, but Playwright starts each browser in a new
-    session of its own. Stopping the worker's group first keeps it from starting
-    or reaping anything while its descendants are listed. Every listed process,
-    and each process group led by one of them, is then killed.
+    session of its own. If the driver exits first, the browser is re-parented
+    to launchd and no longer descends from the worker. So the process table is
+    sampled during the run, and every process group led by a descendant is
+    recorded until none of its recorded members remains.
+
+    Stopping the worker's group first keeps it from starting or reaping
+    anything while its descendants are listed. Every listed process and each
+    recorded group is then killed. close() returns False, and can be called
+    again, when the processes could not be listed.
     """
 
-    def __init__(self, process):
+    def __init__(self, process, *, interval=SAMPLE_SECONDS):
         self.group = process.pid
         self.lock = Lock()
         self.closed = False
+        self.tracked = {}  # process group -> its members at the last listing
+        self.stopping = Event()
+        Thread(target=self.sample, args=(interval,), daemon=True).start()
 
-    def close(self):
-        with self.lock:
-            if self.closed:
-                return
-            self.closed = True
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(self.group, signal.SIGSTOP)
-        try:
-            table = process_table()
-        except (OSError, subprocess.SubprocessError):
-            table = []
+    def sample(self, interval):
+        while not self.stopping.wait(interval):
+            try:
+                table = process_table()
+            except (OSError, subprocess.SubprocessError):
+                continue
+            with self.lock:
+                if not self.closed:
+                    self.record(table)
+
+    def record(self, table):
+        """Return the worker's descendants in table and update the recorded groups."""
         children = defaultdict(list)
         groups = {}
         for pid, parent, group in table:
@@ -96,13 +109,39 @@ class ProcessSession:
                     found.add(child)
                     pending.append(child)
         # Only groups led by a descendant: those cannot contain unrelated processes.
-        led = {groups[pid] for pid in found if groups[pid] == pid}
-        for group in {self.group} | led:
+        led = {pid for pid in found if groups[pid] == pid and pid != self.group}
+        members = defaultdict(set)
+        for pid, group in groups.items():
+            if group in led or group in self.tracked:
+                members[group].add(pid)
+        # A recorded group stays recorded while one of its recorded members
+        # remains in it, so a reused group number is never signalled.
+        self.tracked = {group: members[group] for group in led | set(self.tracked)
+                        if group in led or members[group] & self.tracked[group]}
+        return found
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return True
             with suppress(ProcessLookupError, PermissionError):
-                os.killpg(group, signal.SIGKILL)
-        for pid in found:
-            with suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
+                os.killpg(self.group, signal.SIGSTOP)
+            try:
+                table = process_table()
+            except (OSError, subprocess.SubprocessError):
+                table = None
+            found = self.record(table) if table is not None else set()
+            for group in {self.group} | set(self.tracked):
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, signal.SIGKILL)
+            for pid in found:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            if table is None:
+                return False  # Incomplete: another close() lists the processes again.
+            self.closed = True
+            self.stopping.set()
+            return True
 
 
 def open_path(path):
