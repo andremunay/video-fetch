@@ -4,6 +4,8 @@ Double-click the Windows launcher, paste one HTTP(S) page URL, and see progress 
 
 On Windows, install the Python dependencies from the project folder with `py -3 -m pip install -r requirements.txt`. Video Fetch uses the Windows certificate store for page and media requests. For generic scripted players, install Chromium with `py -3 -m playwright install chromium --only-shell`. Vimeo discovery uses installed Chrome or Microsoft Edge. The Windows package uses an installed browser for generic scripted pages as well. It tries Edge first, then Chrome. If neither opens, it retains the original HTML and shows how to install or repair a supported browser. Static pages and direct media can proceed without a browser when they supply a usable source.
 
+On macOS, Video Fetch is a notarized app for Apple silicon, downloaded as a `.dmg` from andremunay.com and the GitHub Release. It is signed with the owner's Developer ID and is not in the Mac App Store. It bundles the same downloader and media tools, validates HTTPS with the macOS trust store, and uses installed Chrome, then Edge, for scripted pages. If neither opens, it keeps the original HTML and shows which browser to install. Users update the app by downloading the new version.
+
 ## What to save and how to find the video
 
 For an HTML page, save the original response body after HTTP content decoding as page.dump in the run's output folder. Preserve it even if discovery fails. Use the final response URL and document base when resolving relative links. Look for media sources in markup and player configuration. A direct media URL can proceed straight to the downloader.
@@ -18,7 +20,7 @@ Deduplicate sources belonging to the same video and prefer its master playlist o
 
 ## Quality and outputs
 
-Use yt-dlp's best available video and audio under its quality ordering, allowing separate streams and combined formats. Use FFmpeg for merging when required and retain source quality. Record selected format identifiers and output path. A successful run has a finished playable file, including sound when supplied. Proposed default destination is a fresh folder per run under the user's Downloads/Video Fetch directory. Repeated runs preserve earlier files.
+Use yt-dlp's best available video and audio under its quality ordering, allowing separate streams and combined formats. Use FFmpeg for merging when required and retain source quality. Record selected format identifiers and output path. A successful run has a finished playable file, including sound when supplied. Proposed default destination is a fresh folder per run under the user's Downloads/Video Fetch directory on both Windows and macOS. Repeated runs preserve earlier files.
 
 ## Public sample
 

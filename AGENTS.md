@@ -1,6 +1,6 @@
 # Video Fetch
 
-Build a Windows utility for someone who has a video page URL and wants the best available playable download. Read [the release specification](docs/product.md), then [the numbered plan](PLAN.md).
+Build a Windows and macOS utility for someone who has a video page URL and wants the best available playable download. Read [the release specification](docs/product.md), then [the numbered plan](PLAN.md).
 
 All runtime decisions must work without an LLM, API key or manual developer tools. Keep the original HTML available to the user. Treat discovery and quality selection as separate decisions. Use a master playlist when available and let yt-dlp evaluate the formats it offers.
 
