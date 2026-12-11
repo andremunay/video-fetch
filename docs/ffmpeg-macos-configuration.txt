@@ -1,0 +1,11 @@
+ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers
+built with Apple clang version 21.0.0 (clang-2100.4.1.1)
+configuration: --arch=aarch64 --target-os=darwin --cc=clang --extra-cflags='-mmacosx-version-min=13.5' --extra-ldflags='-mmacosx-version-min=13.5' --pkg-config=pkgconf --pkg-config-flags=--static --disable-autodetect --disable-debug --disable-doc --disable-ffplay --disable-avdevice --disable-everything --enable-libdav1d --enable-securetransport --enable-decoder='h264,hevc,libdav1d,vp8,vp9,mpeg4,mpeg2video,mpeg1video,mjpeg,theora,flv' --enable-decoder='aac,aac_latm,ac3,eac3,alac,flac,opus,vorbis,mp3,mp2,pcm_s16le,pcm_s24le,pcm_f32le' --enable-encoder='wrapped_avframe,pcm_s16le,aac' --enable-parsers --enable-bsfs --enable-demuxer='mov,hls,mpegts,matroska,aac,ac3,eac3,mp3,ogg,flac,flv,mpegvideo,mpegps,wav,concat' --enable-muxer='mp4,mov,ipod,matroska,webm,mpegts,null,adts,ogg,opus,flac,mp3,wav' --enable-filter='aformat,aresample,format,scale,trim,atrim,null,anull' --enable-protocol='file,pipe,http,https,tcp,tls,crypto,data'
+libavutil      61. 19.100 / 61. 19.100
+libavcodec     63. 24.100 / 63. 24.100
+libavformat    63. 16.100 / 63. 16.100
+libavfilter    12.  8.100 / 12.  8.100
+libswscale     10.  5.100 / 10.  5.100
+libswresample   7.  6.100 /  7.  6.100
+
+Exiting with exit code 0

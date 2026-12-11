@@ -1,0 +1,50 @@
+Video Fetch 1.1.0.0 for macOS (Apple silicon): how to get the source
+
+This app includes ffmpeg and ffprobe (FFmpeg 9.1 with dav1d 1.5.5), licensed
+under the GNU Lesser General Public License, version 2.1 or later
+(LGPL-2.1-or-later). dav1d is under the BSD 2-Clause License.
+
+You can download their complete corresponding source at no charge. The
+archive also contains the build script, configuration and build records used
+for this app, so you can rebuild the media tools with modified libraries.
+
+Download
+  Release page: https://github.com/andremunay/video-fetch/releases/tag/v1.1.0.0
+
+  Video-Fetch-1.1.0.0-arm64-media-tools-sources.zip
+    FFmpeg 9.1 and dav1d 1.5.5 sources, the build script, configuration
+    and build records for ffmpeg and ffprobe (Mac, Apple silicon).
+
+  The release notes on that page list the SHA-256 of the archive. Its
+  media-tools.tsv lists the upstream URL and SHA-256 of each source download
+  it contains.
+
+  yt-dlp, Playwright, PyObjC, truststore, greenlet and the Python standard
+  library are included in the app as the Python files they were installed
+  from. Their native parts and the bundled Python and Node.js runtimes come
+  from the upstream releases listed in docs/macos-dependencies.md, under
+  permissive licenses.
+
+If a download does not work
+  Open an issue at https://github.com/andremunay/video-fetch/issues and ask
+  for the source of Video Fetch 1.1.0.0 for macOS. The publisher will provide
+  the same archive at no charge. It stays available for as long as this
+  version is distributed, and for at least three years after that.
+
+Your rights
+  You may copy, modify and redistribute FFmpeg and ffprobe under
+  LGPL-2.1-or-later. This includes changing the FFmpeg libraries, relinking
+  ffmpeg and ffprobe with your changed libraries, and reverse engineering
+  those programs to debug your changes. Re-signing a changed program with
+  your own identity, or running it unsigned, is up to you.
+
+  The license terms for Video Fetch do not restrict these rights. Each
+  component is governed by its own license.
+
+More information
+  docs/macos-dependencies.md     What the app contains, where each part comes
+                                 from and how the media tools are built.
+  python/, python-packages/,     The license and notice files of each
+  playwright-driver/, ffmpeg/,   component, as published upstream.
+  dav1d/
+  Video-Fetch-LICENSE.txt        The MIT License for Video Fetch's own code.

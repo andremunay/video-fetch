@@ -1,1 +1,5 @@
 /scripts/build-store-ffmpeg.sh text eol=lf
+/scripts/build-macos-app.sh text eol=lf
+/scripts/build-macos-ffmpeg.sh text eol=lf
+/packaging/macos/yt-dlp text eol=lf
+/scripts/stage-macos-sources.sh text eol=lf

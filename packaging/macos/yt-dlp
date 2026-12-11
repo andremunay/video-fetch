@@ -1,0 +1,5 @@
+#!/bin/sh
+# Contents/Resources/bin/yt-dlp: the pinned yt-dlp in the app's Python, isolated
+# from the user's Python settings, with the macOS trust store for HTTPS.
+resources=$(cd "$(dirname "$0")/.." && pwd -P) || exit 1
+exec "$resources/python/bin/python3.14" -I -B "$resources/app/yt_dlp_main.py" "$@"
