@@ -22,9 +22,9 @@ NODE_SHA256 = "f5109dc868ec38703ad8f305e0aceece717cb60d4889873f434017af4e96cccb"
 NOTICES_SHA256 = "94729b090ada08bd0b02b625c1057d25a06ec475c4f164a95887e81e64aa133f"
 APP_FILES = (
     "browser_discovery.py", "browser_download.py", "browser_observer.js", "download_video.py",
-    "hls_body.py", "http_transport.py", "package_runtime.py", "playback.py", "process_output.py",
-    "progress_events.py", "progress_window.py", "site_pages.py", "video_fetch.py", "vimeo_player.py", "win32_ui.py",
-    "windows_job.py",
+    "hls_body.py", "http_transport.py", "package_runtime.py", "platform_support.py", "playback.py",
+    "process_output.py", "progress_events.py", "progress_window.py", "run_session.py", "site_pages.py",
+    "video_fetch.py", "vimeo_player.py", "win32_ui.py", "windows_job.py",
 )
 
 

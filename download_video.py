@@ -17,6 +17,7 @@ from secrets import token_urlsafe
 import shutil
 import signal
 import subprocess
+import sys
 from tempfile import SpooledTemporaryFile, TemporaryDirectory
 from threading import Lock, Thread
 from time import monotonic
@@ -610,20 +611,21 @@ def player_formats(candidate, stack, executable, ffprobe):
 
 
 def download(candidate, folder):
-    executable = package_runtime.tool("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+    name = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
+    executable = package_runtime.tool(name)
     if not executable:
-        raise DownloadError("Install yt-dlp.exe and make it available on PATH, then open Video Fetch again.", failure="dependency-missing")
+        raise DownloadError(f"Install {name} and make it available on PATH, then open Video Fetch again.", failure="dependency-missing")
     ffmpeg = package_runtime.tool("ffmpeg")
     ffprobe = package_runtime.tool("ffprobe")
     if not ffmpeg or not ffprobe:
         raise DownloadError("Install FFmpeg and make ffmpeg and ffprobe available on PATH, then open Video Fetch again.", failure="dependency-missing")
 
-    # On Windows even direct downloads use the relay so every redirect uses
-    # the same native certificate verifier as the initial page request.
+    # On Windows and macOS even direct downloads use the relay so every redirect
+    # uses the same native certificate verifier as the initial page request.
     playback = candidate.playback
     path = urlsplit(candidate.url).path.lower()
     suffix = ".m3u8" if candidate.kind.startswith("HLS") else ".mp4"
-    direct = (os.name != "nt" and candidate.browser_mp4 is None
+    direct = (os.name != "nt" and sys.platform != "darwin" and candidate.browser_mp4 is None
               and candidate.ad_filter is None and not candidate.alternatives
               and suffix == ".mp4" and path.endswith(suffix)
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
@@ -684,7 +686,10 @@ def download(candidate, folder):
             status = run_downloader(args)
         if status:
             message = f"yt-dlp exited with status {status}."
-            if candidate.kind == "YouTube" and package_runtime.ROOT:
+            if candidate.kind == "YouTube" and package_runtime.MAC_APP:
+                message += (" Check the extractor message above and check "
+                            f"{package_runtime.MAC_DOWNLOAD_PAGE} for a newer Video Fetch.")
+            elif candidate.kind == "YouTube" and package_runtime.ROOT:
                 message += " Check the extractor message above and check the Microsoft Store for Video Fetch updates."
             elif candidate.kind == "YouTube":
                 message += " Check the yt-dlp message above and make sure yt-dlp and Deno are up to date."

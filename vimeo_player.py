@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+import os
 from urllib.parse import urlsplit
 
 from browser_discovery import DISCOVERY_TIMEOUT, playwright_driver, save_rendered
@@ -30,7 +31,8 @@ def discover_vimeo(url, video_id, rendered_path):
     try:
         import playwright.async_api as api
     except ImportError:
-        report("note", "Install Playwright with py -3 -m pip install -r requirements.txt for browser playback.")
+        command = "py -3" if os.name == "nt" else "python3"
+        report("note", f"Install Playwright with {command} -m pip install -r requirements.txt for browser playback.")
         return None
 
     def matches(response):

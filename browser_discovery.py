@@ -1277,13 +1277,20 @@ async def playwright_driver(api):
             await asyncio.wait([startup], timeout=0.5)
 
 
+def installed_browsers():
+    """Return the installed browser channels the package tries, in order."""
+    channels = (("msedge", "Microsoft Edge"), ("chrome", "Google Chrome"))
+    # Chrome is the more common browser on a Mac; Windows always includes Edge.
+    return channels[::-1] if package_runtime.MAC_APP else channels
+
+
 async def launch_browser(chromium, api, deadline):
     if package_runtime.ROOT:
         timed_out = []
-        channels = (("msedge", "Microsoft Edge"), ("chrome", "Google Chrome"))
+        channels = installed_browsers()
         for index, (channel, name) in enumerate(channels):
             # A cold start can take several seconds. Share the remaining discovery
-            # time, returning any unused Edge budget to Chrome.
+            # time, returning any unused budget of the first browser to the second.
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError
@@ -1300,7 +1307,7 @@ async def launch_browser(chromium, api, deadline):
         if timed_out:
             message = f"Timed out starting {' and '.join(timed_out)}. Retry after the browser finishes starting."
         else:
-            message = "Install or repair Microsoft Edge or Google Chrome, then retry."
+            message = f"Install or repair {' or '.join(name for _, name in channels)}, then retry."
         raise BrowserDiscoveryError(f"{message} Choose View HTML to open the saved original page.",
                                     failure="unexpected" if timed_out else "browser-missing")
 
@@ -1535,7 +1542,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
     async def scan():
         nonlocal browser, page, context, rendered_html, stage
         playwright = await driver.enter_async_context(playwright_driver(playwright_api))
-        stage = "launching Microsoft Edge or Google Chrome" if package_runtime.ROOT else "launching Chromium"
+        stage = (f"launching {' or '.join(name for _, name in installed_browsers())}" if package_runtime.ROOT
+                 else "launching Chromium")
         browser = await launch_browser(playwright.chromium, playwright_api, deadline)
         stage = "setting up browser observation"
         context = await browser.new_context()

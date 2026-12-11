@@ -265,12 +265,15 @@ class WindowWorkerTests(unittest.TestCase):
 
     def fixture_worker(self, script, url="fixture"):
         import progress_window
+        import run_session
 
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         path = Path(temporary.name) / "worker.py"
         path.write_text(dedent(script), encoding="utf-8")
-        with patch.object(progress_window, "__file__", str(path)):
+        # The window's RunWorker is the shared one, which starts its own module as the worker.
+        self.assertIs(progress_window.RunWorker, run_session.RunWorker)
+        with patch.object(run_session, "__file__", str(path)):
             worker = progress_window.RunWorker(url)
         self.addCleanup(worker.stop)
         return worker
