@@ -48,11 +48,13 @@ To notarize, set up the profile once in Terminal (the password is an app-specifi
 xcrun notarytool store-credentials video-fetch-notary --apple-id APPLE_ID --team-id 88K8R9BVAR
 ```
 
-`codesign` and `notarytool` need the login keychain unlocked. Over SSH it stays locked, and `codesign` fails with `errSecInternalComponent`, so run the signed build in Terminal on the Mac.
+`codesign` and `notarytool` need the login keychain unlocked. Over SSH it stays locked, and `codesign` fails with `errSecInternalComponent`, so run the signed build in Terminal on the Mac. Build the release from the commit that is tagged `v1.1.0.0`.
 
 Without `--identity` the script signs ad hoc for local testing. An ad hoc signature has no Team ID, and the hardened runtime then refuses the bundle's own ad hoc signed libraries. Ad hoc builds therefore add `com.apple.security.cs.disable-library-validation` to the Python executable and the launcher only (`packaging/macos/adhoc-library-validation.entitlements`). Developer ID builds never use it.
 
 ### Check a signed build
+
+Record the results of these checks against the SHA of the commit that is tagged, which is the commit the signed build was made from.
 
 ```sh
 app=~/build/video-fetch-1.1.0.0/"Video Fetch.app"; dmg=~/build/video-fetch-1.1.0.0/Video-Fetch-1.1.0.0-macOS-arm64.dmg

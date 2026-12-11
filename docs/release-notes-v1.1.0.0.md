@@ -1,6 +1,6 @@
 # Video Fetch 1.1.0.0: draft release notes
 
-Draft for the GitHub Release `v1.1.0.0`. Fill in the values marked PENDING from the signed build's output before publishing.
+Draft for the GitHub Release `v1.1.0.0`. Fill in the values marked PENDING from the signed build's output before publishing. The build must come from the commit that the `v1.1.0.0` tag names.
 
 ---
 
