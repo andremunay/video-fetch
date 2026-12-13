@@ -14,6 +14,9 @@ title with Return when a chooser appears, and records every status, announcement
 It then walks the window's accessibility tree, tabs through every control and copies the support
 summary with Space. VoiceOver speech, the Downloads prompt and opening files stay manual checks.
 
+Prefix a URL with its expected result, as in Completed=URL or Failed=URL, and the check fails
+unless the run ends that way. A URL without a prefix only records its result.
+
 Before each URL the check lists Downloads/Video Fetch, and after the run it reports what the run
 added. A completed run must add exactly the video it reports, and a failed or cancelled run must
 add nothing: no partial download, page dump or hidden work folder.
@@ -36,6 +39,16 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+
+RESULTS = ("Completed", "Failed", "Cancelled")
+
+
+def expected_result(spec):
+    """Split an optional "Result=" prefix from a URL argument."""
+    outcome, separator, url = spec.partition("=")
+    return (outcome, url) if separator and outcome in RESULTS else (None, spec)
 
 
 def launch(args):
@@ -200,7 +213,7 @@ def inside(args):
             report["failures"].append(f"The title chooser is not named {mac_window.TITLE_LABEL!r}")
         report["accessibility"] = flatten(ax_tree(win), [])
         if args.quit_during_discovery:
-            quit_during_discovery(args.urls[0])
+            quit_during_discovery(expected_result(args.urls[0])[1])
             return
         statuses = []
         set_status = window.set_status
@@ -215,7 +228,8 @@ def inside(args):
         def listing():
             return {path.name for path in output.iterdir()} if output.is_dir() else set()
 
-        for url in args.urls:
+        for spec in args.urls:
+            outcome, url = expected_result(spec)
             # What this run adds, observed against the folder as it was just before it.
             before = listing()
             statuses.clear()
@@ -253,6 +267,8 @@ def inside(args):
                 report["failures"].append(f"{url} ended {window.result} but added {added} to Downloads/Video Fetch")
             if removed:
                 report["failures"].append(f"{url} removed {removed} from Downloads/Video Fetch")
+            if outcome and window.result != outcome:
+                report["failures"].append(f"{url} ended {window.result}, expected {outcome}")
             report["runs"].append(run)
         order, back = tab_cycle()
         report["tab_order"] = order
