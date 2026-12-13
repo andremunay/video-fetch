@@ -179,7 +179,7 @@ class MacWindow:
         self.retained = []
         self.timer = None
         self.active = None
-        self.folder = self.html = self.rendered = self.video = None
+        self.video = None
         self.discovering_since = None
         self.stage = "URL entry"
         self.outcome = self.code = self.formats = self.input_kind = self.result = None
@@ -283,9 +283,6 @@ class MacWindow:
         self.format_label = label("Selected format")
         self.format_label.show(False)
         self.format = field(title=self.format_label, visible=False)
-        self.view = button("View HTML", lambda: self.view_html(self.html), enabled=False, visible=False)
-        self.rendered_view = button("View rendered HTML", lambda: self.view_html(self.rendered),
-                                    enabled=False, visible=False)
         self.history_label = label("Activity", wrap=False)
         self.copyright = label(copyright_line(), wrap=False)
         scroll = NSTextView.scrollableTextView()
@@ -356,9 +353,6 @@ class MacWindow:
         item(run, "Copy Support Summary", "c", self.copy_support_summary, lambda: self.copy_summary.enabled(),
              modifiers=command | option)
         item(run, "Show or Hide Details", "i", self.toggle_details)
-        item(run, "View HTML", "", lambda: self.view_html(self.html), lambda: self.view.enabled())
-        item(run, "View Rendered HTML", "", lambda: self.view_html(self.rendered),
-             lambda: self.rendered_view.enabled())
         window = submenu("Window")
         item(window, "Minimize", "m", action="performMiniaturize:")
         item(window, "Close", "w", action="performClose:")
@@ -436,8 +430,7 @@ class MacWindow:
             actions.append(self.notices)
         y = flow(actions + [self.cancel], y) + GAP
         if self.details_open:
-            y = field_row(self.format_label, self.format, None, y) + SMALL
-            y = flow([self.view, self.rendered_view], y) + GAP
+            y = field_row(self.format_label, self.format, None, y) + GAP
         notice_width = size(self.copyright)[0]
         label_width, label_height = size(self.history_label)
         if inner - notice_width - GAP >= label_width:
@@ -526,7 +519,7 @@ class MacWindow:
         if self.active:
             return
         self.history_text.setString_("")
-        self.folder = self.html = self.rendered = self.video = None
+        self.video = None
         self.last_transfer = self.outcome = self.code = self.formats = self.input_kind = self.result = None
         self.discovering_since = None
         self.announced_bucket = self.announced_at = None
@@ -536,7 +529,7 @@ class MacWindow:
         self.stopping = False
         self.stage = "URL entry"
         self.submitted = self.url.text()
-        for control in (self.open, self.open_video, self.view, self.rendered_view, self.copy_summary):
+        for control in (self.open, self.open_video, self.copy_summary):
             self.set_enabled(control, False)
         self.format.set_text("")
         self.location.set_text("")
@@ -630,20 +623,9 @@ class MacWindow:
         kind = event["kind"]
         message = event["message"]
         if kind == "folder":
-            self.folder = Path(event["folder"])
-            self.show_location("Run folder", self.folder)
-            return
-        if kind == "html":
-            self.html = Path(event["path"])
-            self.folder = self.html.parent
-            self.input_kind = "page"
-            self.view.enable(True)
-            self.show_location("Run folder", self.folder)
-        if kind == "rendered":
-            self.rendered = Path(event["path"])
-            self.rendered_view.enable(True)
-        if event.get("input") == "direct media":
-            self.input_kind = "direct media"
+            return  # The run's hidden work folder. Only the finished video is shown.
+        if event.get("input") in {"direct media", "page"}:
+            self.input_kind = event["input"]
         if stage := event.get("stage"):
             if stage != self.stage:
                 self.announced_bucket = self.announced_at = None
@@ -740,8 +722,10 @@ class MacWindow:
             self.format.set_text(self.formats or "")
             if self.video:
                 self.show_location("Saved video", self.video)
-                self.open_video.enable(self.video.is_file())
-                if self.open_video.enabled():
+                saved = self.video.is_file()
+                self.open_video.enable(saved)
+                self.open.enable(saved)
+                if saved:
                     focus = self.open_video
             status = "Verified · Download complete"
         else:
@@ -749,30 +733,13 @@ class MacWindow:
             self.log(f"{result} during {self.stage}. Run incomplete.")
             if self.outcome is None and not cancelled:
                 self.log(f"The worker stopped with exit code {code}.")
-            if self.folder and self.folder.is_dir():
-                self.log(f"Run folder: {self.folder}")
-                for path in sorted(self.folder.iterdir()):
-                    if path.is_file():
-                        self.log(f"Retained: {path}")
-                        if path.name == "page.dump":
-                            self.html = path
-                            self.view.enable(True)
-                        elif path.name == "rendered-retry.dump" or (path.name == "rendered.dump" and not self.rendered):
-                            self.rendered = path
-                            self.rendered_view.enable(True)
             if not cancelled and not self.code:
                 self.code = "unexpected"
             status = f"{result} · {self.stage}"
             if not cancelled:
                 status += f". {next_action(self.code)}"
-            if self.html and not cancelled and self.code in {"no-media", "browser-missing", "unexpected"}:
-                self.toggle_details(open_=True)
-                if self.code == "no-media":
-                    focus = self.view
-        if self.folder and self.folder.is_dir():
-            self.open.enable(True)
-            if not succeeded:
-                self.show_location("Run folder", self.folder)
+            if self.code == "no-media" and not cancelled:
+                focus = self.copy_summary
         self.copy_summary.enable(True)
         self.set_status(status)
         self.layout()
@@ -788,8 +755,8 @@ class MacWindow:
 
     def closed(self):
         # Closing the last window or quitting ends in exit() right after this
-        # returns. Finish the worker's cleanup first, so its scratch folder
-        # and browser profile do not stay behind.
+        # returns. Finish the worker's cleanup first, so its scratch folder,
+        # browser profile and partial download do not stay behind.
         if self.timer is not None:
             self.timer.invalidate()
             self.timer = None
@@ -801,7 +768,7 @@ class MacWindow:
     def toggle_details(self, open_=None):
         self.details_open = (not self.details_open) if open_ is None else open_
         self.details.set_text("Hide details" if self.details_open else "Show details")
-        for control in (self.format_label, self.format, self.view, self.rendered_view):
+        for control in (self.format_label, self.format):
             self.set_visible(control, self.details_open, fallback=self.details)
         self.layout()
 
@@ -823,14 +790,6 @@ class MacWindow:
         # Confirm the copy without replacing the run result.
         self.set_detail("Support summary copied", announce_text=True)
 
-    def view_html(self, path):
-        if path is None:
-            return
-        try:
-            platform_support.view_text(path)
-        except (OSError, ValueError) as error:
-            self.log(f"Could not open HTML: {error}")
-
     def open_notices(self):
         if package_runtime.ROOT is None:
             return
@@ -840,10 +799,11 @@ class MacWindow:
             self.log(f"Could not open notices: {error}")
 
     def open_folder(self):
-        if not self.open.enabled():
+        """Show the saved video selected in Finder."""
+        if not self.open.enabled() or not self.video:
             return
         try:
-            platform_support.open_path(self.folder)
+            platform_support.reveal_path(self.video)
         except (OSError, ValueError) as error:
             self.log(f"Could not open folder: {error}")
 

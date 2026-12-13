@@ -1,4 +1,4 @@
-"""Save the original page, discover its video and download the selected title."""
+"""Read the page in memory, discover its video and save the selected title under its name."""
 
 import codecs
 import ctypes
@@ -13,9 +13,11 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
+import shutil
 import sys
 from tempfile import mkdtemp
 from threading import Thread
+from time import sleep, time
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request
@@ -27,6 +29,7 @@ from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_po
 from browser_download import BrowserMP4, browser_downloads, release_unused_browsers
 from progress_events import failure_code, report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
+from output_name import claim_name, file_title
 from site_pages import POST_EXTRACTORS, PostEntry, PublishedPlayer, post_id, post_site, post_target, vimeo_video_id
 
 
@@ -97,6 +100,10 @@ class Candidate:
     ad_filter: AdFilter | None = field(default=None, compare=False, repr=False)
     browser_mp4: BrowserMP4 | None = field(default=None, compare=False, repr=False)
     post_entry: PostEntry | None = None
+    # Title of the rendered page a browser found this source on, and the
+    # Content-Disposition file name of a direct media response. Both name the file.
+    page_title: str = field(default="", compare=False, repr=False)
+    file_name: str = field(default="", compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -190,7 +197,7 @@ def fetch(url: str) -> Candidate | FetchedPage:
                     playback.manifests[final_url] = (final_url, body)
                 except ManifestTooLarge:
                     pass  # Stream the selected playlist through the relay after discovery.
-            return Candidate(final_url, kind, playback=playback)
+            return Candidate(final_url, kind, playback=playback, file_name=disposition_name(response.headers))
         if mime not in HTML_TYPES and mime not in GENERIC_TYPES:
             raise ValueError(f"Unsupported response type: {mime}.")
         body = prefix + response.read()
@@ -284,24 +291,68 @@ def downloads_folder() -> Path:
             ole.CoUninitialize()
 
 
-def create_run_folder() -> Path:
-    output = downloads_folder() / "Video Fetch"
+def disposition_name(headers) -> str:
+    try:
+        name = headers.get_filename()
+    except (TypeError, ValueError, LookupError):
+        return ""
+    return name if isinstance(name, str) else ""
+
+
+OUTPUT_FOLDER = "Video Fetch"
+WORK_PREFIX = ".video-fetch-"
+STALE_WORK_SECONDS = 24 * 60 * 60
+
+
+def output_folder() -> Path:
+    return downloads_folder() / OUTPUT_FOLDER
+
+
+def is_work_folder(path) -> bool:
+    """Return whether path names a run's hidden work folder inside a Video Fetch folder."""
+    path = Path(path)
+    return path.is_absolute() and path.name.startswith(WORK_PREFIX) and path.parent.name == OUTPUT_FOLDER
+
+
+def remove_work_folder(folder, *, attempts=1):
+    """Delete a run's work folder and anything yt-dlp left in it. Return whether it is gone."""
+    for attempt in range(attempts):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.lexists(folder):
+            return True
+        if attempt + 1 < attempts:
+            # A stopped downloader can release its last file handle a moment later.
+            sleep(0.1)
+    return False
+
+
+def remove_stale_work_folders(output):
+    """Delete work folders that an earlier run left behind when it could not clean up."""
+    try:
+        entries = list(os.scandir(output))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if (entry.name.startswith(WORK_PREFIX) and entry.is_dir(follow_symlinks=False)
+                    and time() - entry.stat(follow_symlinks=False).st_mtime > STALE_WORK_SECONDS):
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def create_work_folder() -> Path:
+    """Create the run's hidden work folder in Downloads/Video Fetch, on the same volume as the saved video."""
+    output = output_folder()
     output.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_")
-    folder = Path(mkdtemp(prefix=stamp, dir=output))
+    remove_stale_work_folders(output)
+    folder = Path(mkdtemp(prefix=WORK_PREFIX, dir=output))
+    if os.name == "nt":
+        # The dot hides it in Finder. File Explorer needs the attribute.
+        ctypes.windll.kernel32.SetFileAttributesW(str(folder), 0x2)  # FILE_ATTRIBUTE_HIDDEN
+    # The window removes this folder if the worker stops before it can.
     report("folder", folder=str(folder))
     return folder
-
-
-def save_dump(body: bytes) -> Path:
-    dump = create_run_folder() / "page.dump"
-    partial = dump.with_suffix(".dump.part")
-    try:
-        partial.write_bytes(body)
-        partial.replace(dump)
-    finally:
-        partial.unlink(missing_ok=True)
-    return dump
 
 
 @dataclass(eq=False)
@@ -520,6 +571,60 @@ class MediaMarkup(HTMLParser):
             self.sources.append((url, mime, title))
 
 
+class PageTitle(HTMLParser):
+    """Read a document's title: og:title or twitter:title, else the first <title> text."""
+
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+        self.parts = None
+        self.text = None
+        self.foreign = 0
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "meta":
+            key = (attributes.get("property") or attributes.get("name") or "").lower()
+            if key in {"og:title", "twitter:title"} and key not in self.meta:
+                self.meta[key] = attributes.get("content") or ""
+        elif tag in {"svg", "math"}:
+            self.foreign += 1  # Their <title> elements describe a drawing, not the page.
+        elif tag == "title" and not self.foreign and self.text is None:
+            self.parts = []
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "meta":
+            self.handle_starttag(tag, attrs)
+
+    def handle_data(self, data):
+        if self.parts is not None:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in {"svg", "math"} and self.foreign:
+            self.foreign -= 1
+        elif tag == "title" and self.parts is not None:
+            self.text, self.parts = "".join(self.parts), None
+
+    def title(self):
+        for value in (self.meta.get("og:title"), self.meta.get("twitter:title"),
+                      self.text if self.text is not None else "".join(self.parts or ())):
+            if label := display_label(value or ""):
+                return label
+        return ""
+
+
+def page_title(html: str) -> str:
+    """Return the title a page gives itself, or "" if it has none."""
+    parser = PageTitle()
+    try:
+        parser.feed(html)
+        parser.close()
+    except (AssertionError, ValueError):
+        pass
+    return parser.title()
+
+
 def decode_html(body: bytes, charset: str | None) -> str:
     for bom, encoding in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
         if body.startswith(bom):
@@ -645,7 +750,7 @@ def prompt_retry_unfiltered(allow_continue=False):
         print(prompt.rstrip(": "))
 
 
-def browser_candidates(url, dump, ad_filter, retry_unfiltered):
+def browser_candidates(url, ad_filter, retry_unfiltered):
     from browser_discovery import BrowserDiscoveryError, NoBrowserMedia, discover_browser
 
     candidates = []
@@ -653,7 +758,7 @@ def browser_candidates(url, dump, ad_filter, retry_unfiltered):
         if not ad_filter.browser_attempted:
             ad_filter.browser_attempted = True
             try:
-                candidates = discover_browser(url, dump.with_name("rendered.dump"), ad_filter=ad_filter)
+                candidates = discover_browser(url, ad_filter=ad_filter)
             except NoBrowserMedia as error:
                 if not ad_filter.matched:
                     raise
@@ -671,14 +776,13 @@ def browser_candidates(url, dump, ad_filter, retry_unfiltered):
             report("retry", "No video was found after filtering likely ads. Retrying will allow those requests.")
             decision = retry_unfiltered()
         if not decision:
-            report("cancelled", f"Download cancelled. Original HTML: {dump}")
+            report("cancelled", "Download cancelled.")
             return None
         release_unused_browsers([])
         report("stage", "Checking the player in Chromium with filtering disabled...", stage="Browser discovery")
-        return discover_browser(url, dump.with_name("rendered-retry.dump"))
+        return discover_browser(url)
     except (BrowserDiscoveryError, OSError) as error:
         report("error", f"Browser discovery failed: {error}", code=failure_code(error, "unexpected"))
-        report("note", f"Original HTML: {dump}")
         return None
 
 
@@ -688,7 +792,7 @@ def page_playback(page):
     return replace(context, page=page.url, referrer_policy=policy or context.referrer_policy)
 
 
-def site_video(site, page, html, dump, *, target=None):
+def site_video(site, page, html, *, target=None):
     target = target or page.url
     parts = urlsplit(target)
     playback = None
@@ -719,7 +823,7 @@ def site_video(site, page, html, dump, *, target=None):
 
         embedded = parts.netloc.lower() == "player.vimeo.com"
         video_id = vimeo_video_id(target)
-        if source := discover_vimeo(target, video_id, dump.with_name("rendered.dump")):
+        if source := discover_vimeo(target, video_id):
             return source
         if not embedded:
             player = PublishedPlayer(site, video_id)
@@ -731,6 +835,7 @@ def site_video(site, page, html, dump, *, target=None):
 
 
 def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
+    """Return the page's titles and its own title, or None. The page stays in memory; nothing is saved."""
     from download_video import DownloadError, discover_post_entries, group_static_candidates
 
     try:
@@ -739,33 +844,25 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
         report("error", f"HTTP content decoding failed: {error}", code="http-error")
         return None
     try:
-        dump = save_dump(body)
-    except OSError as error:
-        report("error", f"Could not save page.dump: {error}", stage="Saving original HTML", code="output-folder")
-        return None
-
-    report("html", f"Saved HTML: {dump}", path=str(dump))
-    try:
         html = decode_html(body, result.headers.get_content_charset())
     except (AssertionError, ValueError) as error:
-        report("error", f"Could not read the saved HTML: {display_label(str(error))}. Original HTML: {dump}",
-               code="unexpected")
+        report("error", f"Could not read the page: {display_label(str(error))}", code="unexpected")
         return None
+    title = page_title(html)
     target = post_target(url, result.url)
     if site := post_site(target):
         report("stage", f"Looking up the video identified by this {site} page.", stage="Site discovery")
         try:
-            source = site_video(site, result, html, dump, target=target)
+            source = site_video(site, result, html, target=target)
             candidates = (discover_post_entries(source, site)
                           if source.kind == "Site video" and site in POST_EXTRACTORS else [source])
-            return candidates, dump.parent
+            return candidates, title
         except HTTPError as error:
             error.close()
-            report("error", f"{site} player returned HTTP {error.code}. Original HTML: {dump}", code="http-error")
+            report("error", f"{site} player returned HTTP {error.code}.", code="http-error")
         except (DownloadError, OSError, HTTPException, EOFError, zlib.error, ValueError, AssertionError) as error:
             default = "network" if isinstance(error, (OSError, HTTPException)) else "unexpected"
-            report("error", f"Could not read the {site} player: {error}. Original HTML: {dump}",
-                   code=failure_code(error, default))
+            report("error", f"Could not read the {site} player: {error}", code=failure_code(error, default))
         return None
 
     report("stage", "Inspecting the page for media", stage="Static discovery")
@@ -790,11 +887,11 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
         reason = "no eligible sources after filtering likely ads" if ad_filter.matched else "no HLS or MP4 sources"
         report("stage", f"Static discovery found {reason}. Checking the player in Chromium...",
                stage="Browser discovery")
-        candidates = browser_candidates(url, dump, ad_filter, retry_unfiltered)
+        candidates = browser_candidates(url, ad_filter, retry_unfiltered)
         if candidates is None:
             return None
         report("note", "Browser candidates:")
-    return candidates, dump.parent
+    return candidates, title
 
 
 def candidate_label(candidate):
@@ -826,8 +923,7 @@ def select_candidate(candidates, *, confirm_single=False):
 
 @browser_downloads()
 def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) -> int:
-    from download_video import DownloadError, download
-
+    started = datetime.now()
     try:
         url = http_url(url.strip())
     except ValueError:
@@ -850,64 +946,95 @@ def run(url, choose=select_candidate, retry_unfiltered=prompt_retry_unfiltered) 
         report("error", f"Page retrieval failed: {error}", code="http-error" if isinstance(error, ValueError) else "network")
         return 1
 
-    report("note", f"Final URL: {result.url}")
     if isinstance(result, Candidate):
+        report("note", f"Final URL: {result.url}")
         report("note", f"Direct media ({result.kind}): {result.url}", input="direct media")
+    else:
+        report("note", f"Final URL: {result.url}", input="page")
+    try:
+        folder = create_work_folder()
+    except OSError as error:
+        report("error", f"Could not create the download folder: {error}", stage="Output folder", code="output-folder")
+        return 1
+    try:
+        return download_title(url, result, folder, started, choose, retry_unfiltered)
+    finally:
+        # Only the finished video stays. Partial downloads go with the work folder.
+        remove_work_folder(folder, attempts=20)
+
+
+def download_title(url, result, folder, started, choose, retry_unfiltered) -> int:
+    from download_video import DownloadError, download
+
+    title = ""
+    candidates = []
+    if isinstance(result, Candidate):
         selected = result
-        try:
-            folder = create_run_folder()
-        except OSError as error:
-            report("error", f"Could not create the download folder: {error}", stage="Output folder", code="output-folder")
-            return 1
     else:
         discovery = discover_page(url, result, retry_unfiltered)
         if discovery is None:
             return 1
-        candidates, folder = discovery
+        candidates, title = discovery
     confirm_single = False
     while True:
         if not isinstance(result, Candidate):
             if not candidates:
-                report("error", f"No downloadable title found. Run folder: {folder}", code="no-media")
+                report("error", "No downloadable title found.", code="no-media")
                 return 1
             report("stage", f"Stream found ({len(candidates)} title{'s' if len(candidates) != 1 else ''})",
                    stage="Title selection")
             selected = choose(candidates, confirm_single=True) if confirm_single else choose(candidates)
             if selected is None:
-                report("cancelled", f"Download cancelled. Run folder: {folder}")
+                report("cancelled", "Download cancelled.")
                 return 1
             selection = "Automatically selected" if len(candidates) == 1 and not confirm_single else "Selected title"
             report("note", f"{selection}: {candidate_label(selected)}")
         report("stage", f"Downloading from {selected.url}", stage="Preparing download")
         try:
-            formats, video = download(selected, folder)
+            formats, video, extractor_title = download(selected, folder)
             break
         except KeyboardInterrupt:
-            report("cancelled", f"\nDownload interrupted. Run incomplete. Run folder: {folder}")
+            report("cancelled", "\nDownload interrupted. Run incomplete.")
             return 1
         except (DownloadError, OSError) as error:
             ad_filter = selected.ad_filter
             if not ad_filter or not any(ad_filter.rejected_root(option.url, option.playback)
                                         for option in (selected, *selected.alternatives)):
-                report("error", f"Download failed: {error}\nRun incomplete. Run folder: {folder}",
-                       code=failure_code(error, "download-failed"))
+                report("error", f"Download failed: {error}\nRun incomplete.", code=failure_code(error, "download-failed"))
                 return 1
         report("note", "The selected source redirected to a likely ad.")
         remaining = []
-        for title in candidates:
-            options = [option for option in (title, *title.alternatives)
+        for item in candidates:
+            options = [option for option in (item, *item.alternatives)
                        if not ad_filter.rejected_root(option.url, option.playback)]
             if options:
-                remaining.append(replace(options[0], label=title.label, alternatives=tuple(options[1:])))
+                remaining.append(replace(options[0], label=item.label, alternatives=tuple(options[1:])))
         confirm_single = len(candidates) > 1 or confirm_single
         candidates = remaining
         release_unused_browsers(candidates)
         if not candidates:
             report("stage", "Checking the player for another source...", stage="Browser discovery")
-            candidates = browser_candidates(url, folder / "page.dump", ad_filter, retry_unfiltered)
+            candidates = browser_candidates(url, ad_filter, retry_unfiltered)
             if candidates is None:
                 return 1
-    report("success", f"Selected formats: {display_label(formats)}\nSaved video: {video}", path=str(video))
+    chose = len(candidates) > 1 or confirm_single
+    direct = isinstance(result, Candidate)
+    stem = file_title(
+        started=started,
+        extractor_title=extractor_title if selected.kind in {"Site video", "YouTube"} else "",
+        chosen_label=selected.label if chose else "",
+        page_title=selected.page_title or title,
+        single_label="" if chose else selected.label,
+        direct_file_name=result.file_name if direct else "",
+        direct_url=result.url if direct else "",
+    )
+    try:
+        saved = claim_name(video, folder.parent, stem, video.suffix)
+    except OSError as error:
+        report("error", f"Could not save the video in {folder.parent}: {error}\nRun incomplete.",
+               stage="Output folder", code="output-folder")
+        return 1
+    report("success", f"Selected formats: {display_label(formats)}\nSaved video: {saved}", path=str(saved))
     return 0
 
 

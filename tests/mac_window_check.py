@@ -14,9 +14,13 @@ title with Return when a chooser appears, and records every status, announcement
 It then walks the window's accessibility tree, tabs through every control and copies the support
 summary with Space. VoiceOver speech, the Downloads prompt and opening files stay manual checks.
 
+After each run the report lists what Downloads/Video Fetch holds: the saved video after a success,
+and nothing new after a failure.
+
 With --quit-during-discovery the check starts the first URL, waits until the browser has opened and
 quits the app through NSApplication terminate:, as Command-Q does. The report then says whether the
-run's scratch folder (with the browser profile) was left behind.
+run's scratch folder (with the browser profile) or its hidden work folder in Downloads/Video Fetch
+was left behind.
 
 The check exits 1 if the report lists failures.
 """
@@ -65,10 +69,14 @@ def launch(args):
         raise SystemExit(f"No report. See {out}.log")
     report = json.loads(out.read_text(encoding="utf-8"))
     if "quit_scratch" in report:
-        # The app has exited; its run folder must be gone.
+        # The app has exited; its scratch and work folders must be gone.
         report["quit_scratch_left"] = Path(report["quit_scratch"]).exists()
         if report["quit_scratch_left"]:
             report.setdefault("failures", []).append("The scratch folder stayed after quitting")
+        work = report.get("quit_work_folder")
+        report["quit_work_folder_left"] = bool(work) and Path(work).exists()
+        if report["quit_work_folder_left"]:
+            report.setdefault("failures", []).append("The work folder stayed after quitting")
         out.write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
     print(json.dumps(report, indent=1, default=str))
     if report.get("failures") or report.get("error"):
@@ -218,11 +226,16 @@ def inside(args):
                 window.choice.view.selectItemAtIndex_(min(1, len(run["choices"]) - 1))
                 key("\r", 36)
             wait(lambda: not window.active, 120)
+            output = Path.home() / "Downloads" / "Video Fetch"
+            saved = sorted(path.name for path in output.iterdir()) if output.is_dir() else []
             run.update(statuses=list(statuses), announcements=list(announcements),
                        status=window.status.text(), focus_after=name(win.firstResponder()),
                        location=window.location.text(), open_video=window.open_video.enabled(),
                        open_folder=window.open.enabled(), details_open=window.details_open,
-                       view_html=window.view.enabled(), history_tail=window.history_lines()[-4:])
+                       history_tail=window.history_lines()[-4:], video_fetch_folder=saved)
+            hidden = [entry for entry in saved if entry.startswith(".video-fetch-") or entry.endswith(".dump")]
+            if hidden:
+                report["failures"].append(f"{url} left {hidden} in Downloads/Video Fetch")
             report["runs"].append(run)
         order, back = tab_cycle()
         report["tab_order"] = order
@@ -263,6 +276,7 @@ def inside(args):
             return
         scratch = Path(window.active.scratch.name)
         report["quit_scratch"] = str(scratch)
+        report["quit_work_folder"] = str(window.active.work_folder or "")
         report["quit_scratch_entries_before"] = sorted(path.name for path in scratch.iterdir())
         Path(args.out).write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
         # As Command-Q: applicationWillTerminate: runs, then the process exits.

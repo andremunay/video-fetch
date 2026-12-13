@@ -274,7 +274,7 @@ def describe(server):
     lines = [server.origin + path for path in PATHS]
     for name, html in (("/watch", WATCH_HTML), ("/choice", CHOICE), ("/interrupt", SLOW), ("/invalid", BROKEN),
                        ("/truncated", TRUNCATED)):
-        lines.append(f"{name} page.dump SHA-256: {sha256(html).hexdigest()}")
+        lines.append(f"{name} page SHA-256: {sha256(html).hexdigest()}")
     return lines + ["Ready"]
 
 

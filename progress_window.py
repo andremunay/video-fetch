@@ -51,7 +51,7 @@ class ProgressWindow:
         self.live_regions = [self.annotations.live_region(control.hwnd) for control in (self.status, self.detail)]
         self.annotations.name(self.progress.hwnd, "Download progress")
         self.active = None
-        self.folder = self.html = self.rendered = self.video = None
+        self.video = None
         self.discovering_since = None
         self.stage = "URL entry"
         self.outcome = None
@@ -122,9 +122,6 @@ class ProgressWindow:
         self.cancel = button("&Cancel", self.interrupt, enabled=False)
         self.format_label = ui.Control(child, "STATIC", "Selected format", ui.SS_LEFT | ui.SS_NOPREFIX)
         self.format = field(ui.ES_READONLY, visible=False)
-        self.view = button("View &HTML", lambda: self.view_html(self.html), visible=False, enabled=False)
-        self.rendered_view = button("View re&ndered HTML", lambda: self.view_html(self.rendered),
-                                    visible=False, enabled=False)
         # Created before the Activity label, so Narrator reads it first and the label
         # stays directly before the Activity log.
         self.copyright = label(copyright_line(), ui.SS_NOPREFIX)
@@ -139,8 +136,8 @@ class ProgressWindow:
         self.text_controls = [self.url_label, self.url, self.start_button, self.progress, self.detail, self.elapsed,
                               self.choice_label, self.choice, self.select_button, self.retry, self.continue_titles,
                               self.location_label, self.location, self.open_video, self.open, self.copy_summary,
-                              self.details, self.cancel, self.format_label, self.format, self.view,
-                              self.rendered_view, self.copyright, self.history_label, self.history]
+                              self.details, self.cancel, self.format_label, self.format, self.copyright,
+                              self.history_label, self.history]
         if self.notices:
             self.text_controls.append(self.notices)
 
@@ -365,8 +362,7 @@ class ProgressWindow:
                 actions.append(self.notices)
             y = flow(actions + [self.cancel], y) + gap
             if self.details_open:
-                y = field_row(self.format_label, self.format, None, y) + small
-                y = flow([self.view, self.rendered_view], y) + gap
+                y = field_row(self.format_label, self.format, None, y) + gap
             # The copyright line shares the Activity label's row when it fits. Otherwise it
             # wraps on its own lines above the label, which stays directly above the log.
             notice_width = measure.width(self.copyright.text()) + self.scaled(4)
@@ -570,7 +566,7 @@ class ProgressWindow:
         if self.active:
             return
         self.history.set_text("")
-        self.folder = self.html = self.rendered = self.video = None
+        self.video = None
         self.last_transfer = self.outcome = self.code = self.formats = self.input_kind = self.result = None
         self.discovering_since = None
         self.announced_bucket = self.announced_at = None
@@ -580,7 +576,7 @@ class ProgressWindow:
         self.stopping = False
         self.stage = "URL entry"
         self.submitted = self.url.text()
-        for control in (self.open, self.open_video, self.view, self.rendered_view, self.copy_summary):
+        for control in (self.open, self.open_video, self.copy_summary):
             self.set_enabled(control, False)
         self.format.set_text("")
         self.location.set_text("")
@@ -666,20 +662,9 @@ class ProgressWindow:
         kind = event["kind"]
         message = event["message"]
         if kind == "folder":
-            self.folder = Path(event["folder"])
-            self.show_location("Run folder", self.folder)
-            return
-        if kind == "html":
-            self.html = Path(event["path"])
-            self.folder = self.html.parent
-            self.input_kind = "page"
-            self.view.enable(True)
-            self.show_location("Run folder", self.folder)
-        if kind == "rendered":
-            self.rendered = Path(event["path"])
-            self.rendered_view.enable(True)
-        if event.get("input") == "direct media":
-            self.input_kind = "direct media"
+            return  # The run's hidden work folder. Only the finished video is shown.
+        if event.get("input") in {"direct media", "page"}:
+            self.input_kind = event["input"]
         if stage := event.get("stage"):
             if stage != self.stage:
                 self.announced_bucket = self.announced_at = None
@@ -773,8 +758,10 @@ class ProgressWindow:
             self.format.set_text(self.formats or "")
             if self.video:
                 self.show_location("Saved video", self.video)
-                self.open_video.enable(self.video.is_file())
-                if self.open_video.enabled():
+                saved = self.video.is_file()
+                self.open_video.enable(saved)
+                self.open.enable(saved)
+                if saved:
                     focus = self.open_video
             self.set_status("Verified · Download complete")
         else:
@@ -782,31 +769,14 @@ class ProgressWindow:
             self.log(f"{result} during {self.stage}. Run incomplete.")
             if self.outcome is None and not cancelled:
                 self.log(f"The worker stopped with exit code {code}.")
-            if self.folder and self.folder.is_dir():
-                self.log(f"Run folder: {self.folder}")
-                for path in sorted(self.folder.iterdir()):
-                    if path.is_file():
-                        self.log(f"Retained: {path}")
-                        if path.name == "page.dump":
-                            self.html = path
-                            self.view.enable(True)
-                        elif path.name == "rendered-retry.dump" or (path.name == "rendered.dump" and not self.rendered):
-                            self.rendered = path
-                            self.rendered_view.enable(True)
             if not cancelled and not self.code:
                 self.code = "unexpected"
             status = f"{result} · {self.stage}"
             if not cancelled:
                 status += f". {next_action(self.code)}"
-            if self.html and not cancelled and self.code in {"no-media", "browser-missing", "unexpected"}:
-                self.toggle_details(open_=True)
-                if self.code == "no-media":
-                    focus = self.view
+            if self.code == "no-media" and not cancelled:
+                focus = self.copy_summary
             self.set_status(status)
-        if self.folder and self.folder.is_dir():
-            self.open.enable(True)
-            if not succeeded:
-                self.show_location("Run folder", self.folder)
         self.copy_summary.enable(True)
         self.refresh_layout()
         self.focus_control(focus)
@@ -838,7 +808,7 @@ class ProgressWindow:
     def toggle_details(self, open_=None):
         self.details_open = (not self.details_open) if open_ is None else open_
         self.details.set_text("Hide d&etails" if self.details_open else "Show d&etails")
-        for control in (self.format_label, self.format, self.view, self.rendered_view):
+        for control in (self.format_label, self.format):
             self.set_visible(control, self.details_open, fallback=self.details)
         self.refresh_layout()
 
@@ -866,12 +836,6 @@ class ProgressWindow:
         # Confirm the copy without replacing the run result.
         self.set_detail(text, announce=True)
 
-    def view_html(self, path):
-        try:
-            platform_support.view_text(path)
-        except OSError as error:
-            self.log(f"Could not open HTML: {error}")
-
     def open_notices(self):
         if package_runtime.ROOT is None:
             return
@@ -881,8 +845,11 @@ class ProgressWindow:
             self.log(f"Could not open notices: {error}")
 
     def open_folder(self):
+        """Show the saved video selected in its folder."""
+        if not self.video:
+            return
         try:
-            platform_support.open_path(self.folder)
+            platform_support.reveal_path(self.video)
         except OSError as error:
             self.log(f"Could not open folder: {error}")
 

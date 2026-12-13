@@ -2,7 +2,8 @@
 
 The workflow and its worker protocol are the same on both systems. This module
 holds what differs: how the worker's process tree is contained and stopped, how
-saved files open, and how the system version appears in the support summary.
+a saved video opens and is shown in its folder, and how the system version
+appears in the support summary.
 """
 
 from collections import defaultdict
@@ -157,15 +158,15 @@ def open_path(path):
         raise OSError(result.stderr.strip() or f"open exited with status {result.returncode}")
 
 
-def view_text(path):
-    """Show a saved HTML dump as plain text."""
+def reveal_path(path):
+    """Show a saved video selected in File Explorer or Finder."""
     if WINDOWS:
-        subprocess.Popen(["notepad.exe", str(path)])
+        # Explorer reads its own command line. Windows paths cannot contain quotes.
+        subprocess.Popen(f'explorer.exe /select,"{os.fspath(path)}"')
         return
     if not MACOS:
-        raise OSError("Viewing files is supported on Windows and macOS.")
-    # TextEdit shows page.dump as text; a browser would run the page's scripts.
-    result = subprocess.run(["/usr/bin/open", "-e", os.fspath(path)], stdin=subprocess.DEVNULL,
+        raise OSError("Showing files is supported on Windows and macOS.")
+    result = subprocess.run(["/usr/bin/open", "-R", os.fspath(path)], stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise OSError(result.stderr.strip() or f"open exited with status {result.returncode}")

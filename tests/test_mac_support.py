@@ -1,6 +1,7 @@
 """The macOS parts of the shared workflow. Most run on any system; process control needs POSIX."""
 
 from importlib.util import find_spec
+import json
 import os
 from pathlib import Path
 import posixpath
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -103,8 +105,11 @@ class MacMessagesTests(unittest.TestCase):
 class StubWorker:
     """A run whose receive thread is still busy, as when the app quits during browser discovery."""
 
-    def __init__(self, scratch, finish_in=None):
+    remove_work_folder = run_session.RunWorker.remove_work_folder
+
+    def __init__(self, scratch, finish_in=None, work_folder=None):
         self.scratch = scratch
+        self.work_folder = work_folder
         self.stops = 0
         self.release = Event()
         self.receiver = Thread(target=self.receive, args=(finish_in,), daemon=True)
@@ -121,16 +126,52 @@ class StubWorker:
 
 
 class CloseWorkerTests(unittest.TestCase):
-    def test_closing_window_cleans_scratch_when_the_receive_thread_does_not_finish(self):
+    def test_closing_window_cleans_scratch_and_work_folder_when_the_receive_thread_does_not_finish(self):
         scratch = TemporaryDirectory(prefix="video-fetch-run-")
         (Path(scratch.name) / "chrome-profile").mkdir()
-        worker = StubWorker(scratch)
+        downloads = TemporaryDirectory()
+        self.addCleanup(downloads.cleanup)
+        work = Path(downloads.name) / "Video Fetch" / ".video-fetch-closing"
+        work.mkdir(parents=True)
+        (work / "video.mp4.part").write_bytes(b"partial")
+        worker = StubWorker(scratch, work_folder=work)
         self.addCleanup(worker.release.set)
         started = monotonic()
         run_session.close_worker(worker, timeout=0.2)
         self.assertLess(monotonic() - started, 2)
         self.assertEqual(worker.stops, 1)
         self.assertFalse(Path(scratch.name).exists())
+        self.assertEqual(list((Path(downloads.name) / "Video Fetch").iterdir()), [])
+
+    def test_a_stopped_worker_leaves_no_work_folder_and_only_work_folders_are_accepted(self):
+        downloads = TemporaryDirectory()
+        self.addCleanup(downloads.cleanup)
+        output = Path(downloads.name) / "Video Fetch"
+        work = output / ".video-fetch-stopped"
+        script = Path(downloads.name) / "worker.py"
+        script.write_text(dedent("""\
+            import json, time
+            from pathlib import Path
+            folder = Path(json.loads(input()))
+            folder.mkdir(parents=True)
+            (folder / "video.mp4.part").write_bytes(b"partial")
+            print(json.dumps({"kind": "folder", "message": "", "folder": str(folder)}), flush=True)
+            time.sleep(30)
+            """), encoding="utf-8")
+        with patch.object(run_session, "__file__", str(script)):
+            worker = run_session.RunWorker(str(work))
+        self.addCleanup(worker.stop)
+        self.assertEqual(worker.events.get(timeout=20)["kind"], "folder")
+        self.assertTrue(work.is_dir())
+        worker.stop()
+        while worker.events.get(timeout=20)["kind"] != "exit":
+            pass
+        worker.receiver.join(10)
+        self.assertEqual(list(output.iterdir()), [])
+        for folder in (str(output), str(output / "video-fetch-x"), str(Path(downloads.name) / ".video-fetch-x"),
+                       ".video-fetch-x", "Video Fetch/.video-fetch-x"):
+            with self.subTest(folder=folder), self.assertRaises(ValueError):
+                run_session.worker_event(json.dumps({"kind": "folder", "message": "", "folder": folder}))
 
     def test_closing_window_waits_for_the_receive_thread_cleanup(self):
         scratch = TemporaryDirectory(prefix="video-fetch-run-")

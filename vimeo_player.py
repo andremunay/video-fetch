@@ -1,11 +1,10 @@
 """Read the HLS master published to the signed-out Vimeo player."""
 
 import asyncio
-from contextlib import suppress
 import os
 from urllib.parse import urlsplit
 
-from browser_discovery import DISCOVERY_TIMEOUT, playwright_driver, save_rendered
+from browser_discovery import DISCOVERY_TIMEOUT, playwright_driver
 import package_runtime
 from playback import Playback
 from progress_events import report
@@ -27,7 +26,7 @@ def config_master(config, video_id):
     return None
 
 
-def discover_vimeo(url, video_id, rendered_path):
+def discover_vimeo(url, video_id):
     try:
         import playwright.async_api as api
     except ImportError:
@@ -56,23 +55,18 @@ def discover_vimeo(url, video_id, rendered_path):
                 return None
             async with browser:
                 page = await browser.new_page()
-                try:
-                    async with page.expect_response(matches, timeout=DISCOVERY_TIMEOUT * 1000) as pending:
-                        await page.goto(url, wait_until="commit")
-                    response = await pending.value
-                    config = await response.json()
-                    master = config_master(config, video_id)
-                    if master:
-                        playback = Playback(page=response.request.frame.url)
-                        playback.user_agent = await page.evaluate("navigator.userAgent")
-                        playback.browser_cookies(await page.context.cookies([master]))
-                        title = config["video"].get("title")
-                        return Candidate(master, "HLS", display_label(title) if isinstance(title, str) else "Vimeo video",
-                                         playback=playback)
-                finally:
-                    if page.url != "about:blank":
-                        with suppress(api.Error, asyncio.TimeoutError):
-                            save_rendered(await asyncio.wait_for(page.content(), 1), rendered_path)
+                async with page.expect_response(matches, timeout=DISCOVERY_TIMEOUT * 1000) as pending:
+                    await page.goto(url, wait_until="commit")
+                response = await pending.value
+                config = await response.json()
+                master = config_master(config, video_id)
+                if master:
+                    playback = Playback(page=response.request.frame.url)
+                    playback.user_agent = await page.evaluate("navigator.userAgent")
+                    playback.browser_cookies(await page.context.cookies([master]))
+                    title = config["video"].get("title")
+                    return Candidate(master, "HLS", display_label(title) if isinstance(title, str) else "Vimeo video",
+                                     playback=playback)
         return None
 
     report("stage", "Opening the Vimeo player in a signed-out browser window.", stage="Browser discovery")

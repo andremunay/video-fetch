@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from browser_discovery import BrowserDiscoveryError, MAX_MANIFEST_BYTES, ObservedMedia, discover_browser, inspect_response
+from saved_output import fake_download, saved_files
 from step2_fixture import MASTER, PlayerHandler, PlayerServer
 from video_fetch import Candidate, SNIFF_BYTES
 import browser_discovery
@@ -576,7 +577,7 @@ class DriverOwnershipTests(unittest.TestCase):
             # connect only after its cancelled startup has left the scan.
             with patch.object(loop, "subprocess_exec", delay_driver):
                 scan = asyncio.create_task(browser_discovery.browser_session(
-                    "http://127.0.0.1/", Path("unused.dump"), 10, async_api))
+                    "http://127.0.0.1/", 10, async_api))
                 await asyncio.wait_for(entered.wait(), 2)
                 unrelated = await asyncio.create_subprocess_exec(sys.executable, "-c",
                     "import sys; sys.stdin.read()", "run-driver", stdin=asyncio.subprocess.PIPE)
@@ -639,7 +640,7 @@ class DriverOwnershipTests(unittest.TestCase):
             with patch.object(asyncio, "create_subprocess_exec", withhold_handshake), \
                  patch.object(asyncio, "wait_for", controlled_deadline):
                 task = asyncio.create_task(browser_discovery.browser_session(
-                    "http://127.0.0.1/", Path("unused.dump"), budget, async_api))
+                    "http://127.0.0.1/", budget, async_api))
                 try:
                     await wait_for(started.wait(), 30)
                     self.assertTrue(handle)
@@ -687,12 +688,30 @@ class BrowserPlayerTests(unittest.TestCase):
         self.server.routes = {}
         output = TemporaryDirectory()
         self.addCleanup(output.cleanup)
-        self.rendered = Path(output.name) / "rendered.dump"
+        self.downloads = Path(output.name)
+        self.rendered_html = None
+
+    @contextlib.contextmanager
+    def reading_rendered_page(self):
+        """Keep the page's final DOM, read just before discovery closes its browser. Nothing is saved."""
+        from playwright.async_api import Browser
+        close = Browser.close
+
+        async def read_then_close(browser, *args, **kwargs):
+            for context in browser.contexts:
+                for page in context.pages:
+                    if page.url != "about:blank":
+                        with contextlib.suppress(Exception):
+                            self.rendered_html = await asyncio.wait_for(page.content(), 1)
+            return await close(browser, *args, **kwargs)
+
+        with patch.object(Browser, "close", read_then_close):
+            yield
 
     def scan(self, path, timeout=12):
-        with contextlib.redirect_stdout(StringIO()):
+        with contextlib.redirect_stdout(StringIO()), self.reading_rendered_page():
             try:
-                return discover_browser(self.origin + path, self.rendered, timeout=timeout)
+                return discover_browser(self.origin + path, timeout=timeout)
             except BrowserDiscoveryError as error:
                 if "Chromium is missing" in str(error):
                     self.skipTest(str(error))
@@ -700,7 +719,7 @@ class BrowserPlayerTests(unittest.TestCase):
 
     def test_play_returns_issued_master_after_real_embedded_video_starts(self):
         self.assertEqual(self.scan("/watch"), [Candidate(self.origin + self.server.master, "HLS master")])
-        self.assertIn('data-player="playing"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-player="playing"', self.rendered_html)
         self.assertEqual(
             [path for path in self.server.requests if path != "/favicon.ico"],
             ["/watch", "/frame", "/on-load", "/play", self.server.master, "/stream/low/index.m3u8",
@@ -769,7 +788,7 @@ class BrowserPlayerTests(unittest.TestCase):
             Candidate(self.origin + "/catalog/trailer.m3u8", "HLS", "Independent trailer"),
         ])
         self.assertIn("/startup", self.server.requests)
-        self.assertIn('data-player="playing"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-player="playing"', self.rendered_html)
         self.assertNotIn("/unexpected-click", self.server.requests)
 
     def page(self, html, path="/case"):
@@ -914,7 +933,7 @@ class BrowserPlayerTests(unittest.TestCase):
             xhr.send(); fetch('/child'); fetch('/independent');</script>""")
         self.assertCountEqual(self.scan("/case"), [Candidate(self.origin + "/large-master", "HLS master"),
                                                    Candidate(self.origin + "/independent", "HLS")])
-        self.assertIn(f'data-bytes="{len(master)}"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn(f'data-bytes="{len(master)}"', self.rendered_html)
 
     def test_partial_manifest_uri_across_page_worker_and_native_body_readers(self):
         partial = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/independent"
@@ -965,7 +984,7 @@ class BrowserPlayerTests(unittest.TestCase):
             candidates = self.scan("/case")
         self.assertCountEqual(candidates, [*(Candidate(self.origin + path, "HLS master") for path in paths),
                                            Candidate(self.origin + "/independent", "HLS")])
-        self.assertIn(f'data-size="{len(partial) + 2 + MAX_MANIFEST_BYTES}"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn(f'data-size="{len(partial) + 2 + MAX_MANIFEST_BYTES}"', self.rendered_html)
 
     def test_worker_start_does_not_hold_concurrent_page_request(self):
         self.page("""<body><script>
@@ -991,7 +1010,7 @@ class BrowserPlayerTests(unittest.TestCase):
                                                        Candidate(self.origin + "/worker-master", "HLS master")])
         self.assertEqual(self.server.requests.count("/worker-master"), 1)
         self.assertNotIn("/trailer", self.server.requests)
-        self.assertIn('data-feature="low/index.m3u8"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-feature="low/index.m3u8"', self.rendered_html)
 
     def test_worker_compressed_text_masters_preserve_bom_and_transcoded_member_uri(self):
         self.page("""<script>new Worker('/worker.js');</script>""")
@@ -1041,7 +1060,7 @@ class BrowserPlayerTests(unittest.TestCase):
         with patch.object(CDPSession, "send", slow_attach):
             self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/master", "HLS master")])
         self.assertNotIn("/master", self.server.requests)
-        self.assertIn('data-child="#EXTM3U', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-child="#EXTM3U', self.rendered_html)
 
     def test_service_worker_original_compressed_and_synthetic_native_masters(self):
         for single_use in (False, True):
@@ -1078,7 +1097,7 @@ class BrowserPlayerTests(unittest.TestCase):
                                                            Candidate(self.origin + "/synthetic", "HLS master")])
                 self.assertNotIn("/synthetic", self.server.requests)
                 self.assertEqual(self.server.requests.count("/once"), 1)
-                self.assertIn('data-child="part.ts"', self.rendered.read_text(encoding="utf-8"))
+                self.assertIn('data-child="part.ts"', self.rendered_html)
 
     def test_service_worker_identity_responses_reach_dedicated_worker_fetch_and_xhr(self):
         self.page("""<body><script>
@@ -1118,7 +1137,7 @@ class BrowserPlayerTests(unittest.TestCase):
         for path in ("/master", "/child", "/movie"):
             self.assertNotIn(path, self.server.requests)
             self.assertEqual(sum(url == self.origin + path for url, size in copies), 1)
-        self.assertIn('data-results="part.ts:12"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-results="part.ts:12"', self.rendered_html)
 
     def test_play_owned_worker_keeps_playing_after_typed_mp4_or_identity_manifest(self):
         clip = self.movie[:-(MAX_MANIFEST_BYTES + 8)]
@@ -1153,7 +1172,7 @@ class BrowserPlayerTests(unittest.TestCase):
                 self.assertEqual(self.scan("/case"), [Candidate(self.origin + "/feature", expected)])
             self.assertEqual(self.server.requests.count("/attempt"), 1)
             self.assertEqual(self.server.requests.count("/feature"), 1)
-            self.assertIn('data-playing="yes"', self.rendered.read_text(encoding="utf-8"))
+            self.assertIn('data-playing="yes"', self.rendered_html)
 
     def test_rendered_media_fragment_and_network_request_report_one_labeled_resource(self):
         self.page("""<body><script>
@@ -1279,7 +1298,7 @@ class BrowserPlayerTests(unittest.TestCase):
             Candidate(self.origin + "/ad", "HLS master"), Candidate(self.origin + "/feature", "HLS master"),
         ])
         self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"], ["/case", "/ad", "/feature"])
-        self.assertIn('data-feature="#EXTM3U"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-feature="#EXTM3U"', self.rendered_html)
 
     def test_preview_before_play_control_mounts_reveals_feature(self):
         self.page("""<body><script>
@@ -1473,7 +1492,7 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertIn("/stream/low/init.mp4", self.server.requests)
         self.assertEqual(posted, [("POST", b"issued-ticket")])
         self.assertEqual(self.server.requests.count("/large"), 1)
-        self.assertIn(f'data-worker="{len(large)}"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn(f'data-worker="{len(large)}"', self.rendered_html)
 
     def test_cross_origin_frame_blob_worker_fetches_issued_master_at_startup(self):
         frame_origin = self.origin.replace("127.0.0.1", "localhost")
@@ -1590,7 +1609,7 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertEqual(seen, [("ticket=issued", "yes", None)])
         self.assertEqual(len(lengths), 1)
         self.assertLessEqual(lengths[0], SNIFF_BYTES)
-        self.assertIn('data-playing="yes"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-playing="yes"', self.rendered_html)
 
     def test_compressed_post_and_large_decoded_binary_never_copy_whole_responses(self):
         self.page("""<script>
@@ -1662,7 +1681,7 @@ class BrowserPlayerTests(unittest.TestCase):
                 </script>""" % json.dumps(response_type))
                 candidates = self.scan("/case")
                 self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"], ["/case", "/first", "/next"])
-                self.assertIn('data-playlists="next,part.ts"', self.rendered.read_text(encoding="utf-8"))
+                self.assertIn('data-playlists="next,part.ts"', self.rendered_html)
                 self.assertEqual(candidates, [Candidate(self.origin + "/first", "HLS master")])
 
     def test_large_decoded_xhr_samples_only_binary_prefixes(self):
@@ -1696,7 +1715,7 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertCountEqual(samples, [(url, SNIFF_BYTES, False) for url in urls])
         self.assertEqual([p for p in self.server.requests if p != "/favicon.ico"],
                          ["/case", "/text", "/arraybuffer", "/blob"])
-        self.assertIn('data-done="yes"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-done="yes"', self.rendered_html)
 
     def test_single_use_native_extensionless_mp4_plays_from_the_original_response(self):
         seen = []
@@ -1731,7 +1750,7 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertLessEqual(lengths[0], SNIFF_BYTES)
         self.assertGreater(sum(packets), 0)
         self.assertLess(sum(packets), MAX_MANIFEST_BYTES)
-        self.assertIn('data-playing="yes"', self.rendered.read_text(encoding="utf-8"))
+        self.assertIn('data-playing="yes"', self.rendered_html)
 
     def test_reused_native_source_and_ignored_range_nonmedia_do_not_generate_probes(self):
         seen = []
@@ -1841,7 +1860,7 @@ class BrowserPlayerTests(unittest.TestCase):
                 for size in traffic.values():
                     self.assertGreater(size, 0)
                     self.assertLess(size, MAX_MANIFEST_BYTES)
-                html = self.rendered.read_text(encoding="utf-8")
+                html = self.rendered_html
                 for i, playable in enumerate(media_flags):
                     if playable:
                         self.assertIn(f'data-p{i}="yes"', html)
@@ -1889,57 +1908,46 @@ class BrowserPlayerTests(unittest.TestCase):
         self.assertEqual(reached, ["ticket=private"])
         self.assertNotIn("/unexpected", self.server.requests)
 
-    def test_rendered_unicode_surrogate_and_original_bytes(self):
-        self.page(r"""<p>雪🎬</p><script>document.querySelector('p').append('\ud800');
-            fetch('/startup');</script>""")
-        expected = self.server.routes["/case"][1]
+    def test_rendered_title_names_the_file_and_no_html_is_saved(self):
+        # The script sets a title with a CJK character, an emoji and a colon, and adds a lone surrogate.
+        self.page(r"""<title>Static title</title><p>Player</p><script>
+            document.title = 'Rendered \u96ea\ud83c\udfac title: part 1';
+            document.querySelector('p').append('\ud800'); fetch('/startup');</script>""")
         with patch("builtins.input", return_value=self.origin + "/case"), patch.object(
-            video_fetch, "downloads_folder", return_value=self.rendered.parent
-        ), patch("download_video.download", return_value=("test", self.rendered.parent / "video.mp4")) as downloader, \
+            video_fetch, "downloads_folder", return_value=self.downloads
+        ), patch("download_video.download", side_effect=fake_download()) as downloader, \
                 contextlib.redirect_stdout(StringIO()):
             self.assertEqual(video_fetch.main(), 0)
-        dump, = self.rendered.parent.glob("Video Fetch/*/page.dump")
         selected, folder = downloader.call_args.args
         self.assertEqual(selected, Candidate(self.origin + self.server.master, "HLS master"))
-        self.assertEqual(folder, dump.parent)
-        self.assertEqual(dump.read_bytes(), expected)
-        self.assertIn("雪🎬�", dump.with_name("rendered.dump").read_text(encoding="utf-8"))
+        self.assertEqual(selected.page_title, "Rendered \u96ea\U0001f3ac title: part 1")
+        self.assertTrue(folder.name.startswith(video_fetch.WORK_PREFIX))
+        self.assertEqual(saved_files(self.downloads), ["Rendered \u96ea\U0001f3ac title - part 1.mp4"])
 
-    def test_dump_failure_preserves_candidates_and_no_media_timeout(self):
+    def test_no_media_timeout_saves_nothing(self):
         self.page("<script>fetch('/startup');</script>")
-        for path, expected in (("/case", 0), ("/no-media", 1)):
-            with self.subTest(path=path):
-                def save_in_directory(body):
-                    dump = self.rendered.parent / "page.dump"
-                    dump.write_bytes(body)
-                    self.rendered.mkdir(exist_ok=True)
-                    return dump
-                output = StringIO()
-                async def after_ready(controls, page, browser_error):
-                    self.assertEqual(await page.title(), "Empty player")
-                    raise asyncio.TimeoutError
-                ready_deadline = (patch.object(browser_discovery.PlayControls, "activate", after_ready)
-                                  if expected else contextlib.nullcontext())
-                with patch("builtins.input", return_value=self.origin + path), patch.object(
-                    video_fetch, "save_dump", side_effect=save_in_directory
-                ), patch("download_video.download", return_value=("test", self.rendered.parent / "video.mp4")), \
-                        patch.object(browser_discovery, "discover_browser", side_effect=lambda url, dest, **kwargs:
-                    discover_browser(url, dest, timeout=15, **kwargs)), ready_deadline, contextlib.redirect_stdout(output):
-                    self.assertEqual(video_fetch.main(), expected)
-                self.assertIn("Could not save rendered.dump:", output.getvalue())
-                self.assertNotIn("Rendered HTML:", output.getvalue())
-                self.assertIn("Saved HTML:", output.getvalue())
-                if expected:
-                    self.assertIn("No HLS or MP4 source found within 15 seconds", output.getvalue())
-                else:
-                    self.assertIn(self.origin + self.server.master, output.getvalue())
+        output = StringIO()
 
-    def test_real_no_media_timeout_still_saves_rendered_page(self):
+        async def after_ready(controls, page, browser_error):
+            self.assertEqual(await page.title(), "Empty player")
+            raise asyncio.TimeoutError
+
+        with patch("builtins.input", return_value=self.origin + "/no-media"), \
+                patch.object(video_fetch, "downloads_folder", return_value=self.downloads), \
+                patch.object(browser_discovery.PlayControls, "activate", after_ready), \
+                patch.object(browser_discovery, "discover_browser", side_effect=lambda url, **kwargs:
+                             discover_browser(url, timeout=15, **kwargs)), contextlib.redirect_stdout(output):
+            self.assertEqual(video_fetch.main(), 1)
+        self.assertIn("No HLS or MP4 source found within 15 seconds", output.getvalue())
+        self.assertNotIn("HTML", output.getvalue())
+        self.assertEqual(saved_files(self.downloads), [])
+
+    def test_real_no_media_timeout_reads_the_rendered_page(self):
         with self.assertRaisesRegex(BrowserDiscoveryError, "No HLS or MP4 source found within 8 seconds"):
             self.scan("/no-media", timeout=8)
-        self.assertIn("Empty player", self.rendered.read_text(encoding="utf-8"))
+        self.assertIn("Empty player", self.rendered_html)
 
-    def test_pre_navigation_deadlines_report_stage_and_original_dump_at_entry_point(self):
+    def test_pre_navigation_deadlines_report_stage_at_entry_point_and_save_nothing(self):
         from playwright.async_api import Browser, BrowserType, Page
         self.page("<p>Waiting for the player</p>")
         cases = ((None, BrowserType, "launch", "launching Chromium"),
@@ -1950,11 +1958,11 @@ class BrowserPlayerTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 output = StringIO()
                 with patch("builtins.input", return_value=self.origin + "/case"), contextlib.redirect_stdout(output), \
-                     patch.object(video_fetch, "downloads_folder", return_value=self.rendered.parent), \
+                     patch.object(video_fetch, "downloads_folder", return_value=self.downloads), \
                      patch.object(browser_discovery.package_runtime, "ROOT", root), \
                      patch.object(target, method, AsyncMock(side_effect=asyncio.TimeoutError)):
                     self.assertEqual(video_fetch.main(), 1)
                 self.assertIn(stage, output.getvalue())
                 self.assertNotIn("No HLS or MP4", output.getvalue())
-                dump = Path(output.getvalue().split("Original HTML: ")[1].strip())
-                self.assertEqual(dump.read_bytes(), self.server.routes["/case"][1])
+                self.assertNotIn("Original HTML", output.getvalue())
+                self.assertEqual(saved_files(self.downloads), [])

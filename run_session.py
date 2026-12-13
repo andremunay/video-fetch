@@ -25,7 +25,7 @@ import package_runtime
 import platform_support
 from process_output import output_lines
 from progress_events import ERROR_CODES, event_sink, report
-from video_fetch import candidate_label, run
+from video_fetch import candidate_label, is_work_folder, remove_work_folder, run
 
 
 def worker():
@@ -67,8 +67,7 @@ def worker_event(line):
     if not isinstance(event, dict) or not text(event.get("kind")):
         raise ValueError("Expected a worker event with a kind")
     kind = event["kind"]
-    if kind not in {"folder", "html", "rendered", "stage", "note", "choices", "retry", "transfer",
-                    "success", "cancelled", "error"}:
+    if kind not in {"folder", "stage", "note", "choices", "retry", "transfer", "success", "cancelled", "error"}:
         raise ValueError(f"Unknown worker event: {kind}")
     if event.get("message") != "" and not text(event.get("message")):
         raise ValueError("Expected a message")
@@ -76,13 +75,13 @@ def worker_event(line):
         raise ValueError("Expected a stage")
     if "code" in event and (kind != "error" or not isinstance(event["code"], str) or event["code"] not in ERROR_CODES):
         raise ValueError("Unknown error code")
-    if "input" in event and event["input"] != "direct media":
+    if "input" in event and event["input"] not in {"direct media", "page"}:
         raise ValueError("Unknown input type")
     if "formats" in event and not text(event["formats"]):
         raise ValueError("Expected format text")
-    if kind == "folder" and not text(event.get("folder")):
-        raise ValueError("Expected a run folder")
-    if kind in {"html", "rendered", "success"} and not text(event.get("path")):
+    if kind == "folder" and not (text(event.get("folder")) and is_work_folder(event["folder"])):
+        raise ValueError("Expected a work folder")
+    if kind == "success" and not text(event.get("path")):
         raise ValueError("Expected a file path")
     if kind == "choices":
         titles = event.get("titles")
@@ -100,6 +99,9 @@ class RunWorker:
     def __init__(self, url):
         self.events = SimpleQueue()
         self.input_lock = Lock()
+        # The hidden folder in Downloads/Video Fetch the worker downloads into.
+        # It is removed with the scratch folder once the process tree stops.
+        self.work_folder = None
         self.scratch = TemporaryDirectory(prefix="video-fetch-run-")
         # Keep temporary downloader metadata and Chromium profiles under a
         # parent-owned directory, including when the worker cannot unwind.
@@ -143,7 +145,10 @@ class RunWorker:
         try:
             with self.process.stdout:
                 for line in output_lines(self.process):
-                    self.events.put(worker_event(line))
+                    event = worker_event(line)
+                    if event["kind"] == "folder":
+                        self.work_folder = Path(event["folder"])
+                    self.events.put(event)
         except (ValueError, OSError, RecursionError) as error:
             self.events.put({"kind": "error", "message": f"Could not read worker progress: {error}",
                              "code": "unexpected"})
@@ -176,7 +181,18 @@ class RunWorker:
                         self.events.put({"kind": "note", "message": f"Could not clean {self.scratch.name}: {error}"})
                     else:
                         sleep(0.1)
+            if not self.remove_work_folder(attempts=21):
+                self.events.put({"kind": "note", "message": f"Could not remove {self.work_folder}"})
             self.events.put({"kind": "exit", "status": status})
+
+    def remove_work_folder(self, *, attempts=1):
+        """Remove the worker's work folder, with any partial download. Return whether it is gone.
+
+        A finished worker has already moved its video out and removed the
+        folder. A stopped one leaves it for its parent.
+        """
+        folder = self.work_folder
+        return folder is None or remove_work_folder(folder, attempts=attempts)
 
     def stop(self):
         """Stop the process tree. Return False if the tree could not be listed completely."""
@@ -188,7 +204,7 @@ CLOSE_JOIN_SECONDS = 5
 
 
 def close_worker(worker, timeout=CLOSE_JOIN_SECONDS):
-    """Stop a run whose window is closing and remove its scratch folder before returning.
+    """Stop a run whose window is closing and remove its scratch and work folders before returning.
 
     On macOS the application exits right after its window closes, without
     waiting for the background receive thread that would clean up.
@@ -200,6 +216,7 @@ def close_worker(worker, timeout=CLOSE_JOIN_SECONDS):
             worker.scratch.cleanup()
         except OSError:
             pass  # The receive thread retries while the process lives.
+        worker.remove_work_folder()
 
 
 POLL_MS = 75
@@ -211,7 +228,7 @@ NEXT_ACTIONS = {
     "invalid-url": "Check that the link is complete and try again.",
     "http-error": "The site did not return a usable page. Open the link in a web browser to check it, then try again.",
     "network": "Check your internet connection, then try again.",
-    "no-media": "This page has no downloadable video. Choose View HTML to see what was saved.",
+    "no-media": "This page has no downloadable video Video Fetch can find.",
     "browser-missing": "Install or repair Microsoft Edge or Google Chrome, then try again.",
     "dependency-missing": "Repair or reinstall Video Fetch from Settings > Apps.",
     "download-failed": "Try again later. If it fails again, choose Copy support summary and report the problem.",
@@ -235,7 +252,7 @@ MAC_SOURCE_OUTPUT_ACTION = ("Check that your Downloads folder is available and h
                             "access, open System Settings > Privacy & Security > Files & Folders, turn on Downloads "
                             "Folder under Terminal, then try again.")
 KNOWN_STAGES = {
-    "URL entry", "Page retrieval", "Saving original HTML", "Site discovery", "Static discovery", "Browser discovery",
+    "URL entry", "Page retrieval", "Site discovery", "Static discovery", "Browser discovery",
     "Title selection", "Preparing download", "Browser download", "Merging video and audio", "FFmpeg verification",
     "Output folder",
 }

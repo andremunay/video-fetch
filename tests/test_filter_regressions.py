@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 import browser_discovery
 from browser_download import BrowserMP4, browser_downloads, discover_in_session
 import download_video
+from saved_output import fake_download, saved_files
 from step3_fixture import generate
 from test_step3_regressions import FixtureHandler
 import video_fetch
@@ -55,8 +56,7 @@ class FilteredPlayerTests(unittest.TestCase):
 
     def scan(self, path="/watch", timeout=8):
         try:
-            return browser_discovery.discover_browser(self.origin + path, self.folder / "rendered.dump",
-                                                     timeout=timeout, ad_filter=self.ad_filter)
+            return browser_discovery.discover_browser(self.origin + path, timeout=timeout, ad_filter=self.ad_filter)
         except browser_discovery.BrowserDiscoveryError as error:
             if "Install Playwright" in str(error) or "Chromium is missing" in str(error):
                 self.skipTest(str(error))
@@ -67,12 +67,13 @@ class FilteredPlayerTests(unittest.TestCase):
         output = StringIO()
         with patch("builtins.input", side_effect=[self.origin + "/watch", *answers]), redirect_stdout(output), \
                 patch.object(video_fetch, "downloads_folder", return_value=self.folder), \
-                patch.object(browser_discovery, "discover_browser", side_effect=lambda url, rendered, **opts:
-                             discover_browser(url, rendered, timeout=timeout, **opts)):
+                patch.object(browser_discovery, "discover_browser", side_effect=lambda url, **opts:
+                             discover_browser(url, timeout=timeout, **opts)):
             status = video_fetch.main()
         log = output.getvalue()
         if "Install Playwright" in log or "Chromium is missing" in log:
             self.skipTest(log)
+        self.assertFalse([name for name in saved_files(self.folder) if name.startswith(".") or name.endswith(".dump")])
         return status, log
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("yt-dlp", "ffprobe", "ffmpeg")), "Needs download tools")
@@ -117,10 +118,9 @@ class FilteredPlayerTests(unittest.TestCase):
         self.assertEqual(status, 0, log)
         self.assertIn("Automatically selected: Fixture feature", log)
         self.assertIn("browser session", log)
-        folder, = (self.folder / "Video Fetch").iterdir()
-        self.assertEqual((folder / "video.mp4").read_bytes(), self.movie)
-        self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
-        self.assertTrue((folder / "rendered.dump").is_file())
+        saved, = (self.folder / "Video Fetch").iterdir()
+        self.assertEqual(saved.name, "Fixture feature.mp4")
+        self.assertEqual(saved.read_bytes(), self.movie)
         self.assertNotIn("/session/feature", self.paths())
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("yt-dlp", "ffprobe", "ffmpeg")), "Needs download tools")
@@ -171,10 +171,9 @@ class FilteredPlayerTests(unittest.TestCase):
                 self.server.requests.clear()
                 status, log = self.run_cli(timeout=browser_discovery.DISCOVERY_TIMEOUT)
                 self.assertEqual(status, 0, log)
-                folder, = set(runs.iterdir()) - previous
+                saved, = set(runs.iterdir()) - previous
                 expected = other_movie if mode == "network" else self.movie
-                self.assertEqual(sha256((folder / "video.mp4").read_bytes()).digest(), sha256(expected).digest(), log)
-                self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
+                self.assertEqual(sha256(saved.read_bytes()).digest(), sha256(expected).digest(), log)
                 self.assertEqual("/opaque" in self.paths(), mode == "network")
 
     def test_stalled_worker_lookups_share_deadline_and_keep_browser_transport(self):
@@ -218,7 +217,7 @@ class FilteredPlayerTests(unittest.TestCase):
             finally:
                 released.set()
             return [candidate]
-        def discover(url, path, **opts):
+        def discover(url, **opts):
             if "ad_filter" in opts:
                 opts["ad_filter"].interrupted_play = True
                 return discover_in_session(scan)
@@ -226,8 +225,7 @@ class FilteredPlayerTests(unittest.TestCase):
             self.assertFalse(any(t.name == "Video Fetch browser" for t in threads()))
             return [video_fetch.Candidate(self.origin + "/retry", "MP4")]
         with browser_downloads(), patch.object(browser_discovery, "discover_browser", side_effect=discover):
-            result = video_fetch.browser_candidates(self.origin, self.folder / "page.dump", self.ad_filter,
-                                                    lambda **opts: True)
+            result = video_fetch.browser_candidates(self.origin, self.ad_filter, lambda **opts: True)
             self.assertEqual(result[0].url, self.origin + "/retry")
 
     def test_ad_redirect_discards_session_only_after_its_last_candidate(self):
@@ -246,17 +244,21 @@ class FilteredPlayerTests(unittest.TestCase):
                 self.assertFalse(released.is_set())
                 self.ad_filter.reject_root(candidate.url, candidate.playback)
                 raise download_video.DownloadError("Filtered redirect")
-            return "mp4", folder / "video.mp4"
+            return fake_download("mp4")(candidate, folder)
         def rediscover(*args):
             self.assertTrue(released.is_set())
             self.assertFalse(any(t.name == "Video Fetch browser" for t in threads()))
             return [video_fetch.Candidate(self.origin + "/new", "MP4")]
         self.page("<title>Worker feature</title>")
-        with (patch.object(video_fetch, "discover_page", side_effect=lambda *args: (discover_in_session(scan), self.folder)),
+        with (patch.object(video_fetch, "discover_page",
+                           side_effect=lambda *args: (discover_in_session(scan), "Worker feature")),
+              patch.object(video_fetch, "downloads_folder", return_value=self.folder),
               patch.object(video_fetch, "browser_candidates", side_effect=rediscover) as retry,
               patch.object(download_video, "download", side_effect=download)):
             self.assertEqual(video_fetch.run(self.origin + "/watch", choose=lambda items, **opts: items[0]), 0)
             retry.assert_called_once()
+        # Both titles were offered, so the page title names the source found afterwards.
+        self.assertEqual(saved_files(self.folder), ["Worker feature.mp4"])
 
     def test_native_redirect_chain_and_redirected_script_do_not_reach_ads_or_selection(self):
         self.page("""<body><a href="/feature.mp4">Feature</a><script src="/control"></script>
@@ -361,16 +363,13 @@ class FilteredPlayerTests(unittest.TestCase):
         self.page("""<body><a href="/a.m3u8">A</a><a href="/b.m3u8">B</a></body>""")
         for path in ("/a.m3u8", "/b.m3u8"):
             self.routes[path] = lambda h: h.redirect("/ads/title.m3u8")
-        with patch("download_video.download", return_value=("test", self.folder / "video.mp4")) as download:
+        with patch("download_video.download", side_effect=fake_download()) as download:
             status, log = self.run_cli("r", "2", timeout=5)
         self.assertEqual(status, 0, log)
         self.assertEqual(log.count("Chromium opened"), 2)
         self.assertEqual(download.call_args.args[0].url, self.origin + "/b.m3u8")
         self.assertNotIn("/ads/title.m3u8", self.paths())
-        folder, = (self.folder / "Video Fetch").iterdir()
-        self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
-        for name in ("rendered.dump", "rendered-retry.dump"):
-            self.assertTrue((folder / name).is_file())
+        self.assertEqual(saved_files(self.folder), ["B.mp4"])
 
     def test_mixed_static_grouping_loss_reports_no_eligible_titles(self):
         self.page('<a href="/ad.mp4">Ad</a><a href="/a.m3u8">A</a><a href="/b.m3u8">B</a>')
@@ -436,7 +435,7 @@ class FilteredPlayerTests(unittest.TestCase):
                 await (await fetch('/feature')).text();
             };</script>""")
         self.routes["/feature"] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant.m3u8\n", "application/vnd.apple.mpegurl"
-        with patch("download_video.download", return_value=("test", self.folder / "video.mp4")) as download:
+        with patch("download_video.download", side_effect=fake_download()) as download:
             status, log = self.run_cli()
         self.assertEqual(status, 0, log)
         self.assertNotIn("A Play request was filtered", log)
@@ -454,7 +453,8 @@ class FilteredPlayerTests(unittest.TestCase):
         for answers, chosen in [(("c",), "/trailer.mp4"), (("q",), None), (("r", "1"), "/feature")]:
             with self.subTest(answers=answers):
                 self.server.requests.clear()
-                with patch("download_video.download", return_value=("test", self.folder / "video.mp4")) as download:
+                before = set(saved_files(self.folder))
+                with patch("download_video.download", side_effect=fake_download()) as download:
                     status, log = self.run_cli(*answers, timeout=7)
                 self.assertIn("A Play request was filtered", log)
                 self.assertEqual(status, 0 if chosen else 1, log)
@@ -463,10 +463,7 @@ class FilteredPlayerTests(unittest.TestCase):
                 else:
                     download.assert_not_called()
                 self.assertEqual("/preroll/enable" in self.paths(), answers[0] == "r")
-                folder = max((self.folder / "Video Fetch").iterdir(), key=lambda p: p.stat().st_ctime_ns)
-                self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
-                self.assertTrue((folder / "rendered.dump").is_file())
-                self.assertEqual((folder / "rendered-retry.dump").exists(), answers[0] == "r")
+                self.assertEqual(len(set(saved_files(self.folder)) - before), int(chosen is not None))
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("yt-dlp", "ffprobe", "ffmpeg")), "Needs download tools")
     def test_blocked_play_script_with_trailer_prompts_before_downloading(self):
@@ -486,20 +483,14 @@ class FilteredPlayerTests(unittest.TestCase):
         for answers, chosen in [(('q',), None), (('c',), "/trailer.mp4"), (('r', '1'), "/feature")]:
             with self.subTest(answers=answers):
                 self.server.requests.clear()
+                before = set(saved_files(self.folder))
                 status, log = self.run_cli(*answers, timeout=7)
                 self.assertIn("A Play request was filtered", log)
                 self.assertEqual(status, int(chosen is None), log)
                 self.assertEqual("/preroll/bootstrap.js" in self.paths(), answers[0] == "r")
                 self.assertEqual("/trailer.mp4" in self.paths(), chosen == "/trailer.mp4")
                 self.assertEqual("/feature" in self.paths(), chosen == "/feature")
-                folder = max((self.folder / "Video Fetch").iterdir(), key=lambda p: p.stat().st_ctime_ns)
-                self.assertEqual((folder / "page.dump").read_bytes(), self.routes["/watch"][0])
-                self.assertNotIn(b'data-player="playing"', (folder / "rendered.dump").read_bytes())
-                self.assertEqual((folder / "video.mp4").exists(), chosen is not None)
-                retry = folder / "rendered-retry.dump"
-                self.assertEqual(retry.exists(), answers[0] == "r")
-                if retry.exists():
-                    self.assertIn(b'data-player="playing"', retry.read_bytes())
+                self.assertEqual(len(set(saved_files(self.folder)) - before), int(chosen is not None))
 
     def test_delayed_play_script_redirect_stays_attributed_to_play(self):
         self.page("""<body><button>Play</button><a href="/trailer.mp4">Trailer</a><script>

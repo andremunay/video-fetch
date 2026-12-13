@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 import browser_discovery
-from step5_fixture import RECOVERY, WATCH, Step5Server
+from saved_output import fake_download, saved_files
+from step5_fixture import Step5Server
 import video_fetch
 
 
@@ -62,23 +63,29 @@ class AdFilterWorkflowTests(unittest.TestCase):
         discover = browser_discovery.discover_browser
         with patch("builtins.input", side_effect=(source, *answers)), contextlib.redirect_stdout(output), \
                 patch.object(video_fetch, "downloads_folder", return_value=self.downloads), \
-                patch.object(browser_discovery, "discover_browser", side_effect=lambda url, rendered, **kwargs:
-                             discover(url, rendered, timeout=12, **kwargs)), \
-                patch("download_video.download", return_value=("fixture", self.downloads / "video.mp4")) as download:
+                patch.object(browser_discovery, "discover_browser", side_effect=lambda url, **kwargs:
+                             discover(url, timeout=12, **kwargs)), \
+                patch("download_video.download", side_effect=fake_download("fixture")) as download:
             status = video_fetch.main()
         result = output.getvalue()
         if "Install Playwright with" in result or "Chromium is missing" in result:
             self.skipTest("Requires Playwright and Chromium")
-        folder, = (self.downloads / "Video Fetch").iterdir()
-        return status, result, folder, download
+        # Downloads/Video Fetch holds the saved video, or nothing after a failure.
+        return status, result, saved_files(self.downloads), download
+
+    def assert_work_folder(self, folder):
+        self.assertEqual(folder.parent, self.downloads / "Video Fetch")
+        self.assertTrue(folder.name.startswith(video_fetch.WORK_PREFIX))
+        self.assertFalse(folder.exists())
 
     def test_early_frame_ad_is_blocked_and_play_discovers_sole_feature_master(self):
-        status, output, folder, download = self.run_fixture("/watch")
+        status, output, saved, download = self.run_fixture("/watch")
         self.assertEqual(status, 0, output)
-        self.assertEqual((folder / "page.dump").read_bytes(), WATCH)
-        self.assertIn('data-player="playing"', (folder / "rendered.dump").read_text(encoding="utf-8"))
+        # The rendered page's title names the file.
+        self.assertEqual(saved, ["Feature with a pre-roll.mp4"])
         chosen, target = download.call_args.args
-        self.assertEqual(target, folder)
+        self.assert_work_folder(target)
+        self.assertEqual(chosen.page_title, "Feature with a pre-roll")
         self.assertEqual(chosen.url, self.server.origin + "/feature/manifest?ticket=step5")
         self.assertEqual(chosen.kind, "HLS master")
         self.assertIn("Stream found (1 title)", output)
@@ -89,9 +96,9 @@ class AdFilterWorkflowTests(unittest.TestCase):
         self.assertLess(paths.index("/play"), paths.index("/feature/manifest?ticket=step5"))
 
     def test_choice_keeps_unrelated_cross_origin_and_partial_word_urls(self):
-        status, output, folder, download = self.run_fixture("/choice", "1")
+        status, output, saved, download = self.run_fixture("/choice", "1")
         self.assertEqual(status, 0, output)
-        self.assertEqual((folder / "page.dump").read_bytes(), self.server.choice)
+        self.assertEqual(saved, ["Third-party clip.mp4"])
         self.assertIn("Stream found (2 titles)", output)
         self.assertIn("Third-party clip", output)
         self.assertIn("Road trip", output)
@@ -99,16 +106,18 @@ class AdFilterWorkflowTests(unittest.TestCase):
         self.assertEqual([path for _, _, path in self.server.requests], ["/choice"])
 
     def test_static_playlist_probe_does_not_follow_an_ad_redirect(self):
-        status, output, _, download = self.run_fixture("/redirect-choice", "2")
+        status, output, saved, download = self.run_fixture("/redirect-choice", "2")
         self.assertEqual(status, 0, output)
+        self.assertEqual(saved, ["Road trip.mp4"])
         self.assertIn("Stream found (2 titles)", output)
         self.assertNotIn("Static ad playlist", output)
         self.assertEqual(download.call_args.args[0].url, self.server.origin + "/catalog/road-trip.mp4?topic=ads")
         self.assertEqual([path for _, _, path in self.server.requests], ["/redirect-choice", "/go.m3u8"])
 
     def test_browser_does_not_offer_the_entry_url_of_a_blocked_ad_redirect(self):
-        status, output, _, _ = self.run_fixture("/browser-redirect")
+        status, output, saved, _ = self.run_fixture("/browser-redirect")
         self.assertEqual(status, 0, output)
+        self.assertEqual(saved, ["Feature with a pre-roll.mp4"])
         self.assertIn("Stream found (1 title)", output)
         self.assertIn("Automatically selected: Main feature", output)
         paths = [path for _, _, path in self.server.requests]
@@ -116,32 +125,29 @@ class AdFilterWorkflowTests(unittest.TestCase):
         self.assertNotIn("/AdVeRtS/browser.mp4", paths)
 
     def test_direct_ad_looking_url_is_an_explicit_user_choice(self):
-        status, output, folder, download = self.run_fixture("/AD.mp4")
+        status, output, saved, download = self.run_fixture("/AD.mp4")
         self.assertEqual(status, 0, output)
         self.assertEqual(download.call_args.args[0].url, self.server.origin + "/AD.mp4")
-        self.assertFalse((folder / "page.dump").exists())
+        self.assertEqual(saved, ["AD.mp4"])
 
-    def test_declining_retry_preserves_both_dumps_without_fetching_gate(self):
-        status, output, folder, download = self.run_fixture("/recover", "q")
+    def test_declining_retry_saves_nothing_without_fetching_gate(self):
+        status, output, saved, download = self.run_fixture("/recover", "q")
         self.assertEqual(status, 1, output)
         self.assertIn("No video was found after filtering likely ads", output)
         self.assertIn("Download cancelled", output)
-        self.assertEqual((folder / "page.dump").read_bytes(), RECOVERY)
-        self.assertTrue((folder / "rendered.dump").is_file())
+        self.assertEqual(saved, [])
         self.assertNotIn("/preroll/enable", [path for _, _, path in self.server.requests])
         download.assert_not_called()
 
     def test_retry_opens_fresh_browser_and_plays_with_filtering_disabled(self):
-        status, output, folder, download = self.run_fixture("/recover", "r", "1")
+        status, output, saved, download = self.run_fixture("/recover", "r", "1")
         self.assertEqual(status, 0, output)
         self.assertEqual(output.count("Chromium opened"), 2)
-        self.assertEqual((folder / "page.dump").read_bytes(), RECOVERY)
-        self.assertTrue((folder / "rendered.dump").is_file())
-        self.assertIn('data-player="playing"', (folder / "rendered-retry.dump").read_text(encoding="utf-8"))
         self.assertIn("Stream found (2 titles)", output)
         self.assertIn("Static pre-roll", output)
         chosen, target = download.call_args.args
-        self.assertEqual(target, folder)
+        self.assert_work_folder(target)
+        self.assertEqual(saved, [f"{chosen.label}.mp4"])
         self.assertEqual(chosen.url, self.server.origin + "/feature/manifest?ticket=step5")
         paths = [path for _, _, path in self.server.requests]
         self.assertEqual(paths.count("/recover"), 3)  # Static fetch and two Chromium sessions.

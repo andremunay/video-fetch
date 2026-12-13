@@ -21,7 +21,8 @@ import package_runtime
 from progress_events import report
 from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
 from video_fetch import (AD_FILENAME_STEMS, AD_MEDIA_EXTENSIONS, AD_PATH_COMPONENTS, Candidate, GENERIC_TYPES,
-                         MEDIA_TYPES, SNIFF_BYTES, discover, display_label, http_url, resolve_url, resource_url, sniff_media)
+                         MEDIA_TYPES, SNIFF_BYTES, discover, display_label, http_url, page_title, resolve_url,
+                         resource_url, sniff_media)
 
 
 DISCOVERY_TIMEOUT = 30
@@ -1332,8 +1333,7 @@ async def launch_browser(chromium, api, deadline):
             message = f"Timed out starting {' and '.join(timed_out)}. Retry after the browser finishes starting."
         else:
             message = f"Install or repair {' or '.join(name for _, name in channels)}, then retry."
-        raise BrowserDiscoveryError(f"{message} Choose View HTML to open the saved original page.",
-                                    failure="unexpected" if timed_out else "browser-missing")
+        raise BrowserDiscoveryError(message, failure="unexpected" if timed_out else "browser-missing")
 
     try:
         browser = await chromium.launch()
@@ -1348,7 +1348,7 @@ async def launch_browser(chromium, api, deadline):
     return browser
 
 
-async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_filter=None, retain=None):
+async def browser_session(url, timeout, playwright_api, *, ad_filter=None, retain=None):
     media = ObservedMedia(ad_filter)
     driver = AsyncExitStack()
     browser = page = context = None
@@ -1636,7 +1636,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
                     }""")
                     documents_ready &= ready
                     if frame == page.main_frame and frame.url != "about:blank":
-                        rendered_html = html
+                        rendered_html = html  # Read for its title only. Nothing is saved.
                     ancestor = frame
                     policy = document_policies.get(frame) or playback.referrer_policy
                     if document_url.startswith("about:") and frame.parent_frame:
@@ -1762,7 +1762,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
             return replace(item, playback=context or playback, browser_mp4=browser_mp4,
                            label=item.label or label,
                            alternatives=tuple(with_context(option) for option in item.alternatives))
-        results = [with_context(item) for item in candidates]
+        title = page_title(rendered_html) if rendered_html else ""
+
+        def with_title(item):
+            return replace(item, page_title=title, alternatives=tuple(with_title(option) for option in item.alternatives))
+        results = [with_title(with_context(item)) for item in candidates]
         if options & browser_sources.keys():
             # Keep request filtering active while the chooser or yt-dlp owns
             # the session. Discovery has finished collecting its snapshots.
@@ -1772,44 +1776,21 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
         return results
     finally:
         try:
-            if page and page.url != "about:blank":
-                with suppress(asyncio.TimeoutError, browser_error):
-                    rendered_html = await asyncio.wait_for(page.content(), 1)
-            if rendered_html is not None:
-                save_rendered(rendered_html, rendered_path)
+            if retained:
+                await retain(retained)
         finally:
+            player_tasks = {task for source in browser_sources.values() for task in (source.player, source.title)}
+            for task in pending | set(header_tasks.values()) | player_tasks:
+                task.cancel()
             try:
-                if retained:
-                    await retain(retained)
+                if browser:
+                    with suppress(asyncio.TimeoutError, browser_error):
+                        await asyncio.wait_for(browser.close(), 1)
             finally:
-                player_tasks = {task for source in browser_sources.values() for task in (source.player, source.title)}
-                for task in pending | set(header_tasks.values()) | player_tasks:
-                    task.cancel()
-                try:
-                    if browser:
-                        with suppress(asyncio.TimeoutError, browser_error):
-                            await asyncio.wait_for(browser.close(), 1)
-                finally:
-                    await driver.aclose()
+                await driver.aclose()
 
 
-def save_rendered(html, path):
-    # JavaScript strings may contain lone UTF-16 surrogates.
-    data = re.sub(r"[\ud800-\udfff]", "\ufffd", html).encode("utf-8")
-    temporary = path.with_name(path.name + ".tmp")
-    try:
-        temporary.write_bytes(data)
-        temporary.replace(path)
-    except OSError as error:
-        report("note", f"Could not save {path.name}: {error}")
-    else:
-        report("rendered", f"Rendered HTML: {path}", path=str(path))
-    finally:
-        with suppress(OSError):
-            temporary.unlink(missing_ok=True)
-
-
-def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT, *, ad_filter=None) -> list[Candidate]:
+def discover_browser(url: str, timeout=DISCOVERY_TIMEOUT, *, ad_filter=None) -> list[Candidate]:
     try:
         import playwright.async_api as playwright_api
     except ImportError as error:
@@ -1820,7 +1801,7 @@ def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT, *
         ) from error
     try:
         return discover_in_session(lambda retain: browser_session(
-            url, rendered_path, timeout, playwright_api, ad_filter=ad_filter, retain=retain))
+            url, timeout, playwright_api, ad_filter=ad_filter, retain=retain))
     except BrowserDiscoveryError:
         raise
     except Exception as error:
