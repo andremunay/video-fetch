@@ -14,8 +14,9 @@ title with Return when a chooser appears, and records every status, announcement
 It then walks the window's accessibility tree, tabs through every control and copies the support
 summary with Space. VoiceOver speech, the Downloads prompt and opening files stay manual checks.
 
-After each run the report lists what Downloads/Video Fetch holds: the saved video after a success,
-and nothing new after a failure.
+Before each URL the check lists Downloads/Video Fetch, and after the run it reports what the run
+added. A completed run must add exactly the video it reports, and a failed or cancelled run must
+add nothing: no partial download, page dump or hidden work folder.
 
 With --quit-during-discovery the check starts the first URL, waits until the browser has opened and
 quits the app through NSApplication terminate:, as Command-Q does. The report then says whether the
@@ -209,7 +210,14 @@ def inside(args):
             set_status(text)
 
         window.set_status = recording_status
+        output = Path.home() / "Downloads" / "Video Fetch"
+
+        def listing():
+            return {path.name for path in output.iterdir()} if output.is_dir() else set()
+
         for url in args.urls:
+            # What this run adds, observed against the folder as it was just before it.
+            before = listing()
             statuses.clear()
             announcements.clear()
             win.makeFirstResponder_(window.url.view)
@@ -225,17 +233,26 @@ def inside(args):
                 run["focus_at_choice"] = name(win.firstResponder())
                 window.choice.view.selectItemAtIndex_(min(1, len(run["choices"]) - 1))
                 key("\r", 36)
-            wait(lambda: not window.active, 120)
-            output = Path.home() / "Downloads" / "Video Fetch"
-            saved = sorted(path.name for path in output.iterdir()) if output.is_dir() else []
+            if not wait(lambda: not window.active, 120):
+                report["failures"].append(f"{url} did not finish within 120 seconds")
+            after = listing()
+            added, removed = sorted(after - before), sorted(before - after)
             run.update(statuses=list(statuses), announcements=list(announcements),
                        status=window.status.text(), focus_after=name(win.firstResponder()),
                        location=window.location.text(), open_video=window.open_video.enabled(),
                        open_folder=window.open.enabled(), details_open=window.details_open,
-                       history_tail=window.history_lines()[-4:], video_fetch_folder=saved)
-            hidden = [entry for entry in saved if entry.startswith(".video-fetch-") or entry.endswith(".dump")]
-            if hidden:
-                report["failures"].append(f"{url} left {hidden} in Downloads/Video Fetch")
+                       history_tail=window.history_lines()[-4:], result=window.result,
+                       video=str(window.video or ""), added=added, removed=removed)
+            # A completed run adds exactly the video it reports; any other run adds nothing.
+            # Neither a partial download, a page dump nor a hidden work folder may stay.
+            if window.result == "Completed":
+                expected = [window.video.name] if window.video and window.video.parent == output else None
+                if added != expected:
+                    report["failures"].append(f"{url} reported {window.video} but added {added} to Downloads/Video Fetch")
+            elif added:
+                report["failures"].append(f"{url} ended {window.result} but added {added} to Downloads/Video Fetch")
+            if removed:
+                report["failures"].append(f"{url} removed {removed} from Downloads/Video Fetch")
             report["runs"].append(run)
         order, back = tab_cycle()
         report["tab_order"] = order
