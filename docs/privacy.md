@@ -1,6 +1,6 @@
 # Video Fetch privacy
 
-Last updated December 10, 2026. This page covers Video Fetch 1.0.0.0 for Windows from Microsoft Store, Video Fetch 1.1.0.0 for Mac, and both run from this repository.
+Last updated December 13, 2026. This page covers Video Fetch 1.0.0.0 for Windows from Microsoft Store, Video Fetch 1.1.1.0 for Mac, and both run from this repository. Video Fetch 1.0.0.0 for Windows still saves each run in its own folder with the page's HTML, as described under [Earlier versions](#earlier-versions).
 
 Video Fetch runs on your computer. It has no account, advertising or telemetry, and it sends nothing to its publisher. The publisher receives information only when you choose to send it, for example in a [GitHub issue](https://github.com/andremunay/video-fetch/issues).
 
@@ -15,22 +15,19 @@ Video Fetch connects only to the sites needed for the link you paste.
 
 Video Fetch doesn't contact the publisher, Microsoft, Apple or any other service on its own. It doesn't check for updates; Microsoft Store does that on Windows. On a Mac, check [the Video Fetch page](https://andremunay.com/video-fetch) for a newer version. When you first open the Mac app, macOS checks its notarization with Apple, as it does for other downloaded apps.
 
-Cookies that a site sets during a run are used only for that run. Video Fetch doesn't save them in the run folder.
+Cookies that a site sets during a run are used only for that run. Video Fetch doesn't save them.
 
 ## Files saved on your computer
 
-Each run creates a new folder under your Downloads folder, in **Video Fetch**, named with the date, time and a random suffix. Earlier runs are kept. The folder can contain:
+Video Fetch 1.1.1.0 for Mac, and Video Fetch run from this repository, save only the finished video, in the **Video Fetch** folder inside your Downloads folder. The video is named after the video's title, for example `Big Buck Bunny.mp4`. A new video never replaces an earlier one: a name already in use gets ` (2)`, ` (3)` and so on. Video Fetch reads the page you paste in memory to find the video and its title. It doesn't save the page's HTML.
 
-- `page.dump`: the original HTML of the page you pasted, as the site sent it
-- `rendered.dump` and `rendered-retry.dump`: the page as the browser rendered it, for scripted pages
-- `video.mp4` or another video file: the downloaded video
-- files ending in `.part`: an unfinished download, if a run was cancelled or failed
+While a run is in progress, the download is kept in a hidden folder whose name starts with `.video-fetch-`, inside **Video Fetch**. When the video is verified, Video Fetch moves it to its name and deletes the hidden folder. It also deletes the hidden folder when a run fails or is cancelled, or when you close the window. If one is left behind, for example after a power cut, the next run deletes it once it is more than a day old.
 
 While a run is in progress, Video Fetch and the browser it opens keep working files, including the temporary browser profile, in your temporary folder (on a Mac, the folder named by `$TMPDIR`). Video Fetch tries to delete them when the run ends. If **Activity** shows `Could not clean` and a folder name, you can delete that folder yourself. yt-dlp may also keep a small cache of site data, such as YouTube player code, in the `.cache\yt-dlp` folder of your Windows user profile, or `~/.cache/yt-dlp` on a Mac.
 
 Video Fetch keeps no history, settings or logs. The **Activity** list disappears when you close the window.
 
-Saved HTML and links can contain account information. If you paste a private or signed-in link, its address, `page.dump` and `rendered.dump` can include names, email addresses, session tokens or other details from that page. Check these files before you share them.
+Links can contain account information. If you paste a private or signed-in link, its address can include names, email addresses, session tokens or other details.
 
 ## Support summary
 
@@ -38,11 +35,15 @@ After a run, **Copy support summary** copies a short text to the clipboard. Noth
 
 ## Delete your data
 
-- To delete a download, delete its run folder under **Downloads → Video Fetch**, or the whole **Video Fetch** folder.
+- To delete a download, delete the video in **Downloads → Video Fetch**, or the whole **Video Fetch** folder.
 - To remove the yt-dlp cache, delete `.cache\yt-dlp` in your user profile folder, or `~/.cache/yt-dlp` on a Mac, if it exists.
-- Uninstalling Video Fetch from **Settings → Apps** removes the app. On a Mac, drag **Video Fetch** from **Applications** to the Trash. Your saved videos and HTML stay in Downloads until you delete them.
+- Uninstalling Video Fetch from **Settings → Apps** removes the app. On a Mac, drag **Video Fetch** from **Applications** to the Trash. Your saved videos stay in Downloads until you delete them.
 - On a Mac, the Downloads permission you gave Video Fetch is listed in **System Settings → Privacy & Security → Files & Folders**, where you can turn it off.
+
+## Earlier versions
+
+Video Fetch 1.0.0.0 for Windows and 1.1.0.0 for Mac create a new folder for each run under **Downloads → Video Fetch**, named with the date, time and a random suffix. Besides the video (`video.mp4` or another video file), the folder can contain `page.dump`, the original HTML of the page you pasted, and `rendered.dump` and `rendered-retry.dump`, the page as the browser rendered it. An unfinished download leaves files ending in `.part`. For a private or signed-in link, these files can include names, email addresses, session tokens or other details from that page. Check them before you share them, and delete the run folder to delete them.
 
 ## Contact
 
-Ask questions about this page or report a problem in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). Don't post private links, saved HTML or personal information there. If a page or video is private, describe the problem without it, or use a [public example](product.md#public-sample).
+Ask questions about this page or report a problem in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). Don't post private links or personal information there. If a page or video is private, describe the problem without it, or use a [public example](product.md#public-sample).

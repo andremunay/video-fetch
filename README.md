@@ -1,10 +1,10 @@
 # Video Fetch
 
-Video Fetch saves a playable video and the original page HTML from a public, on-demand video link on Windows and macOS. Paste a page or direct media URL. For a scripted player, Video Fetch can open a temporary browser and press Play. When a page offers several titles, choose one. The app gives the master playlist to yt-dlp when available so it can select the best available video and audio. See the [release scope](docs/product.md) and [tested sites](docs/site-compatibility.md).
+Video Fetch saves a playable video from a public, on-demand video link on Windows and macOS. Paste a page or direct media URL. For a scripted player, Video Fetch can open a temporary browser and press Play. When a page offers several titles, choose one. The app gives the master playlist to yt-dlp when available so it can select the best available video and audio. See the [release scope](docs/product.md) and [tested sites](docs/site-compatibility.md).
 
 **[Get Video Fetch from Microsoft Store](https://apps.microsoft.com/detail/9NG9TST18H9N)** (free, Windows 11 x64, build 26200 or later). The [Video Fetch page on andremunay.com](https://andremunay.com/video-fetch) shows how to use it, a licensed example and the tested sites.
 
-**Download Video Fetch for Mac** (free, Apple silicon, macOS 13.5 or later; tested on macOS 27.2.1): `Video-Fetch-1.1.0.0-macOS-arm64.dmg` from the [v1.1.0.0 release](https://github.com/andremunay/video-fetch/releases/tag/v1.1.0.0) or the [Video Fetch page](https://andremunay.com/video-fetch). Open the disk image and drag **Video Fetch** to **Applications**. The app is signed with the publisher's Developer ID and notarized by Apple. The first time you open it, macOS asks to confirm that you want to open an app downloaded from the internet, and the first download asks for access to your Downloads folder. Video Fetch for Mac uses Google Chrome or Microsoft Edge, already installed, for scripted pages.
+**Download Video Fetch for Mac** (free, Apple silicon, macOS 13.5 or later; tested on macOS 27.2.1): `Video-Fetch-1.1.1.0-macOS-arm64.dmg` from the [v1.1.1.0 release](https://github.com/andremunay/video-fetch/releases/tag/v1.1.1.0) or the [Video Fetch page](https://andremunay.com/video-fetch). Open the disk image and drag **Video Fetch** to **Applications**. The app is signed with the publisher's Developer ID and notarized by Apple. The first time you open it, macOS asks to confirm that you want to open an app downloaded from the internet, and the first download asks for access to your Downloads folder. Video Fetch for Mac uses Google Chrome or Microsoft Edge, already installed, for scripted pages.
 
 ![Video Fetch on Windows after it selected Main feature and verified a local fixture download.](docs/windows-fixture.png)
 
@@ -28,9 +28,9 @@ Video Fetch saves a playable video and the original page HTML from a public, on-
    py -3 -m playwright install chromium --only-shell
    ```
 
-4. In File Explorer, double-click **Video Fetch.cmd**. Paste the link into **Paste the link to a video page or video file** and press Enter or choose **Download**. If the page offers several titles, choose one from the list and press Enter. After **Verified · Download complete**, the window shows where the video was saved. Choose **Open video** to play it or **Open folder** to find it again. Each run gets its own folder under your Windows **Downloads → Video Fetch**.
+4. In File Explorer, double-click **Video Fetch.cmd**. Paste the link into **Paste the link to a video page or video file** and press Enter or choose **Download**. If the page offers several titles, choose one from the list and press Enter. After **Verified · Download complete**, the window shows where the video was saved. Choose **Open video** to play it or **Open folder** to show it in File Explorer. Videos are saved in your Windows **Downloads → Video Fetch**, named after their title. A new video never replaces an earlier one; a name already in use gets ` (2)`.
 
-   **Show details** offers **View HTML** for the original page (`page.dump`), **View rendered HTML** when browser discovery saved `rendered.dump`, and the selected format. The original HTML stays available when discovery fails. A failed run names the stage and a next step. Every control has an access key (hold Alt to see it), and Tab moves between them. The window works with Narrator and follows the Windows **Text size** setting.
+   **Show details** shows the selected format. Video Fetch saves only the video, never the page's HTML. A failed run names the stage and a next step and leaves nothing in the folder. Every control has an access key (hold Alt to see it), and Tab moves between them. The window works with Narrator and follows the Windows **Text size** setting.
 
 ## Run from source on a Mac
 
@@ -46,7 +46,7 @@ Video Fetch saves a playable video and the original page HTML from a public, on-
    .venv/bin/python -m playwright install chromium --only-shell
    ```
 
-4. Run `PATH="$PWD/.venv/bin:$PATH" .venv/bin/python mac_window.py`. The window works as described for Windows. Press Return to start, Tab and Shift-Tab to move between controls, Space to press a button and Escape to cancel. **Open video** and **Open folder** use Finder's default apps, and **View HTML** opens the saved page as text in TextEdit. Runs are saved under **Downloads → Video Fetch**. Because Terminal starts the window, macOS asks whether Terminal may use Downloads.
+4. Run `PATH="$PWD/.venv/bin:$PATH" .venv/bin/python mac_window.py`. The window works as described for Windows. Press Return to start, Tab and Shift-Tab to move between controls, Space to press a button and Escape to cancel. **Open video** uses Finder's default app, and **Open folder** shows the video in Finder. Videos are saved in **Downloads → Video Fetch**. Because Terminal starts the window, macOS asks whether Terminal may use Downloads.
 
 Run the suite with `.venv/bin/python -m unittest discover -s tests -v`. Tests that need Windows are skipped.
 
@@ -60,7 +60,7 @@ See [Build Video Fetch for macOS](docs/macos-build.md) for the pinned build, Dev
 
 ## Verify a checkout
 
-Run `py -3 tests/step5_fixture.py` from the project directory. Paste the printed local URL ending in `/watch` into the launcher. The window should automatically select **Main feature** and verify the download. In its output folder, compare `Get-FileHash page.dump -Algorithm SHA256` with the hash printed by the fixture. Run `ffprobe -v error -show_entries stream=codec_name,width,height -of compact video.mp4` to see 384×216 H.264 video and AAC audio. Stop the fixture with Ctrl+C.
+Run `py -3 tests/step5_fixture.py` from the project directory. Paste the printed local URL ending in `/watch` into the launcher. The window should automatically select **Main feature**, verify the download and show where it was saved. In **Downloads → Video Fetch**, run `ffprobe -v error -show_entries stream=codec_name,width,height -of compact "Feature with a pre-roll.mp4"` (the file takes the page title) to see 384×216 H.264 video and AAC audio. Stop the fixture with Ctrl+C.
 
 Run the full suite from the project directory with `py -3 -m unittest discover -s tests -v`.
 
@@ -68,6 +68,6 @@ For a public example, paste the [Mux test index](https://test-streams.mux.dev/) 
 
 ## Support and license
 
-Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build or macOS version, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Saved HTML and private page links can contain account information. The [privacy statement](docs/privacy.md) describes the app's network requests and saved files. The [Video Fetch page](https://andremunay.com/video-fetch) also links the Store listing, privacy statement and Issues.
+Report problems in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). After a run finishes, choose **Copy support summary** and paste it into the report. It lists the app version, Windows build or macOS version, outcome, failed stage, error code, input type and site host name only. It leaves out the full link, query tokens, cookies, file paths and page contents. Add a public example or local fixture that reproduces the problem. Private page links can contain account information. The [privacy statement](docs/privacy.md) describes the app's network requests and saved files. The [Video Fetch page](https://andremunay.com/video-fetch) also links the Store listing, privacy statement and Issues.
 
 The original Video Fetch code is available under the [MIT License](LICENSE). The [Windows](docs/windows-dependencies.md) and [macOS](docs/macos-dependencies.md) dependency inventories identify the separate terms for upstream components.
