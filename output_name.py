@@ -4,10 +4,14 @@ These helpers only compute names and claim one in the destination folder. The
 run decides which title texts it has; file_title picks the first usable one.
 """
 
+import ctypes
 from datetime import datetime
+import errno
+from functools import cache
 import os
 from pathlib import Path
 import re
+import sys
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
@@ -138,26 +142,58 @@ def file_title(*, started, extractor_title="", chosen_label="", page_title="", s
     return fallback_name(started)
 
 
+WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
+RENAME_EXCL = 0x00000004  # <sys/stdio.h>: fail with EEXIST instead of replacing the destination.
+# Errors with which renamex_np says this volume cannot rename exclusively.
+RENAME_UNSUPPORTED = {errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL, errno.ENOSYS}
+
+
+@cache
+def _renamex_np():
+    """Return macOS libc's renamex_np, or None where it is unavailable."""
+    if not MACOS:
+        return None
+    try:
+        function = ctypes.CDLL(None, use_errno=True).renamex_np
+    except (OSError, AttributeError):
+        return None
+    function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    function.restype = ctypes.c_int
+    return function
+
+
+def _rename_exclusive(source, target) -> bool:
+    """Rename source to target in one step unless target exists. Return False if the volume cannot."""
+    rename = _renamex_np()
+    if rename is None:
+        return False
+    if rename(os.fsencode(source), os.fsencode(target), RENAME_EXCL) == 0:
+        return True
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        raise FileExistsError(error, os.strerror(error), str(target))
+    if error in RENAME_UNSUPPORTED:
+        return False
+    raise OSError(error, os.strerror(error), str(source), None, str(target))
+
+
 def _claim(source, target):
-    """Move source to target. Raise FileExistsError instead of replacing a file."""
-    if os.name == "nt":
+    """Move source to target. Raise FileExistsError instead of replacing a file.
+
+    The final name never appears before the whole video is there, so a run
+    stopped at any moment leaves no empty or partial file under it.
+    """
+    if WINDOWS:
         os.rename(source, target)  # Fails if target exists, in any letter case.
         return
-    try:
-        os.link(source, target)
-    except FileExistsError:
-        raise
-    except OSError:
-        # Some volumes, such as exFAT, have no hard links. Reserve the name,
-        # then replace only the empty file this run created.
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        os.close(descriptor)
-        try:
-            os.replace(source, target)
-        except BaseException:
-            Path(target).unlink(missing_ok=True)
-            raise
+    # macOS renames without replacing in one step, on volumes with or without
+    # hard links, such as exFAT.
+    if _rename_exclusive(source, target):
         return
+    # Elsewhere a hard link claims the name only if it is free. A volume with
+    # neither fails here rather than risk replacing a file.
+    os.link(source, target)
     Path(source).unlink()
 
 

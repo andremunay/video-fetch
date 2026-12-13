@@ -1,6 +1,9 @@
+import ctypes
 from datetime import datetime
+import errno
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -147,15 +150,85 @@ class ClaimNameTests(unittest.TestCase):
         self.assertEqual(saved.name, "Clip (2).mp4")
         self.assertEqual((self.folder / "clip.mp4").read_bytes(), b"existing")
 
-    @unittest.skipIf(os.name == "nt", "POSIX hard links")
-    def test_a_volume_without_hard_links_reserves_the_name_first(self):
+    def mac_rename(self, *, error=None):
+        """Stand in for macOS renamex_np: rename without replacing, or fail with error."""
+        calls = []
+
+        def renamex_np(source, target, flags):
+            calls.append((os.fsdecode(source), os.fsdecode(target), flags))
+            if error is None and not os.path.lexists(target):
+                os.rename(source, target)
+                return 0
+            ctypes.set_errno(error or errno.EEXIST)
+            return -1
+        return calls, renamex_np
+
+    def on_mac(self, renamex_np):
+        return (patch.object(output_name, "WINDOWS", False), patch.object(output_name, "MACOS", True),
+                patch.object(output_name, "_renamex_np", return_value=renamex_np))
+
+    def test_on_a_mac_the_video_is_renamed_in_one_step_without_replacing_a_file(self):
         (self.folder / "Clip.mp4").write_bytes(b"existing")
-        with patch.object(output_name.os, "link", side_effect=PermissionError("no links")):
+        calls, renamex_np = self.mac_rename()
+        created = []
+        real_open = os.open
+
+        def watch_open(path, flags, *args):
+            created.append(os.fspath(path))
+            return real_open(path, flags, *args)
+
+        mac, platform, rename = self.on_mac(renamex_np)
+        with (mac, platform, rename, patch.object(output_name.os, "link") as link,
+              patch.object(output_name.os, "open", side_effect=watch_open)):
             saved = claim_name(self.video(b"new"), self.folder, "Clip", ".mp4")
         self.assertEqual(saved.name, "Clip (2).mp4")
         self.assertEqual(saved.read_bytes(), b"new")
         self.assertEqual((self.folder / "Clip.mp4").read_bytes(), b"existing")
+        self.assertEqual([(Path(target).name, flags) for _, target, flags in calls],
+                         [("Clip.mp4", output_name.RENAME_EXCL), ("Clip (2).mp4", output_name.RENAME_EXCL)])
+        link.assert_not_called()
+        self.assertEqual(created, [])  # No placeholder file is ever made under the final name.
+        self.assertEqual(list(self.work.iterdir()), [])
 
+    def test_a_mac_volume_that_cannot_rename_exclusively_uses_a_hard_link(self):
+        calls, renamex_np = self.mac_rename(error=errno.ENOTSUP)
+        mac, platform, rename = self.on_mac(renamex_np)
+        with mac, platform, rename, patch.object(output_name.os, "link", wraps=os.link) as link:
+            saved = claim_name(self.video(b"new"), self.folder, "Clip", ".mp4")
+        self.assertEqual(saved.name, "Clip.mp4")
+        self.assertEqual(saved.read_bytes(), b"new")
+        self.assertEqual(len(calls), 1)
+        link.assert_called_once()
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_other_rename_errors_are_reported_and_leave_the_video_in_place(self):
+        calls, renamex_np = self.mac_rename(error=errno.EACCES)
+        source = self.video(b"new")
+        mac, platform, rename = self.on_mac(renamex_np)
+        with mac, platform, rename, self.assertRaises(PermissionError):
+            claim_name(source, self.folder, "Clip", ".mp4")
+        self.assertEqual(source.read_bytes(), b"new")
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), [".video-fetch-test"])
+
+    def test_without_exclusive_rename_or_hard_links_nothing_appears_under_the_final_name(self):
+        source = self.video(b"new")
+        with (patch.object(output_name, "WINDOWS", False), patch.object(output_name, "_renamex_np", return_value=None),
+              patch.object(output_name.os, "link", side_effect=PermissionError("no links")),
+              self.assertRaises(PermissionError)):
+            claim_name(source, self.folder, "Clip", ".mp4")
+        self.assertEqual(source.read_bytes(), b"new")
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), [".video-fetch-test"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS renamex_np")
+    def test_the_real_renamex_np_never_replaces_a_file(self):
+        self.assertIsNotNone(output_name._renamex_np())
+        (self.folder / "Clip.mp4").write_bytes(b"existing")
+        saved = claim_name(self.video(b"new"), self.folder, "Clip", ".mp4")
+        self.assertEqual(saved.name, "Clip (2).mp4")
+        self.assertEqual(saved.read_bytes(), b"new")
+        self.assertEqual((self.folder / "Clip.mp4").read_bytes(), b"existing")
+        with self.assertRaises(FileExistsError):
+            output_name._rename_exclusive(self.video(b"third"), self.folder / "Clip.mp4")
 
 if __name__ == "__main__":
     unittest.main()
