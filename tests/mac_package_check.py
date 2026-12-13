@@ -3,8 +3,8 @@
 Run it with the app's own Python so the packaged paths are used:
 
     APP="/Applications/Video Fetch.app"
-    "$APP/Contents/Resources/python/bin/python3.14" -I tests/mac_package_check.py --app "$APP" run URL [--choose N | --choose-title TEXT]
-    "$APP/Contents/Resources/python/bin/python3.14" -I tests/mac_package_check.py --app "$APP" cancel URL --when transfer
+    "$APP/Contents/Resources/python/bin/python3.14" -I -B tests/mac_package_check.py --app "$APP" run URL [--choose N | --choose-title TEXT]
+    "$APP/Contents/Resources/python/bin/python3.14" -I -B tests/mac_package_check.py --app "$APP" cancel URL --when transfer
 
 run prints each worker event and, after a success, the saved video's streams from the bundled ffprobe.
 It exits 1 unless the worker exits with status 0 and ffprobe reads a video stream from the saved file.
