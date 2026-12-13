@@ -59,7 +59,7 @@ yt-dlp uses the same Node for its JavaScript challenges, as on Windows: `--no-js
 
 | External component | Role |
 | --- | --- |
-| Installed Google Chrome or Microsoft Edge | The app tries Chrome first and Edge second in a temporary signed-out profile. The browser vendor supplies and updates it. Without either, the run keeps the page's HTML and names both browsers. |
+| Installed Google Chrome or Microsoft Edge | The app tries Chrome first and Edge second in a temporary signed-out profile. The browser vendor supplies and updates it. Without either, the run saves nothing and names both browsers. |
 
 ## yt-dlp
 

@@ -31,7 +31,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>13.5</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Video Fetch saves each video and the page's original HTML in a new folder under Downloads, in Video Fetch.</string>
+	<string>Video Fetch saves each finished video in the Video Fetch folder in Downloads.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
