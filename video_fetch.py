@@ -14,6 +14,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
 import shutil
+import stat
 import sys
 from tempfile import mkdtemp
 from threading import Thread
@@ -353,7 +354,14 @@ def delete_work_folder(folder):
 
     The marker goes last: while a file such as a partial download is still open
     on Windows, the marker stays, so a later run's stale cleanup can finish.
+    A path that is now a link or junction is left alone, so nothing it points to is deleted.
     """
+    try:
+        status = os.lstat(folder)
+    except OSError:
+        return
+    if not stat.S_ISDIR(status.st_mode) or getattr(status, "st_file_attributes", 0) & 0x400:  # Reparse point
+        return
     try:
         entries = list(os.scandir(folder))
     except OSError:
@@ -1143,7 +1151,8 @@ def download_title(url, result, folder, started, choose, retry_unfiltered) -> in
         page_title=selected.page_title or title,
         single_label="" if chose else selected.label,
         direct_file_name=result.file_name if direct else "",
-        direct_url=result.url if direct else "",
+        # Last, the media file's own name: Holiday.mp4, but not master.m3u8. A post's URL names no file.
+        direct_url=result.url if direct else "" if selected.kind in {"Site video", "YouTube"} else selected.url,
     )
     try:
         saved = claim_name(video, folder.parent, stem, video.suffix)

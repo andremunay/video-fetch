@@ -539,6 +539,43 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertEqual(download.call_args.args[0].url, "https://example.test/media/Feature.mp4")
         self.assertEqual(self.saved_video(output).name, "Feature.mp4")
 
+    def test_an_untitled_page_names_its_single_video_after_the_media_file(self):
+        url = "https://example.test/watch"
+        cases = ((b'<video src="/media/Holiday.mp4"></video>', "Holiday.mp4"),
+                 (b'<video src="/media/master.m3u8"></video>', None))
+        for body, expected in cases:
+            with self.subTest(expected=expected):
+                page = video_fetch.FetchedPage(url, Message(), body)
+                capture = StringIO()
+                with (patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+                      patch.object(video_fetch, "downloads_folder", return_value=self.downloads),
+                      patch("download_video.group_static_candidates",
+                            side_effect=lambda candidates, playback, **kwargs: candidates),
+                      patch("download_video.download", side_effect=fake_download()),
+                      contextlib.redirect_stdout(capture)):
+                    status = video_fetch.run(url)
+                self.assertEqual(status, 0, capture.getvalue())
+                name = self.saved_video(capture.getvalue()).name
+                if expected:
+                    self.assertEqual(name, expected)
+                else:
+                    self.assertRegex(name, r"^Video \d{4}-\d\d-\d\d \d\d-\d\d-\d\d\.mp4$")
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "Needs symbolic links")
+    def test_cleanup_leaves_a_work_folder_path_that_became_a_link(self):
+        output = self.downloads / "Video Fetch"
+        target = Path(self.downloads) / "Elsewhere"
+        target.mkdir(parents=True)
+        (target / "keep.txt").write_text("keep")
+        output.mkdir(parents=True, exist_ok=True)
+        link = output / f"{video_fetch.WORK_PREFIX}moved"
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"Cannot create a symbolic link here: {error}")
+        video_fetch.delete_work_folder(link)
+        self.assertTrue((target / "keep.txt").is_file())
+
     def test_a_direct_responses_content_disposition_names_the_file(self):
         class MediaResponse(BytesIO):
             url = "https://cdn.example.test/0f3a9c1e7b2d4a6f8e0c1d2e.mp4"
