@@ -348,12 +348,42 @@ def release_lock(descriptor, locked=True):
         os.close(descriptor)
 
 
+def delete_work_folder(folder):
+    """Delete a work folder's contents, then its lock marker, then the folder.
+
+    The marker goes last: while a file such as a partial download is still open
+    on Windows, the marker stays, so a later run's stale cleanup can finish.
+    """
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name == WORK_LOCK:
+            continue
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.unlink(entry.path)
+        except OSError:
+            pass
+    try:
+        if any(entry.name != WORK_LOCK for entry in os.scandir(folder)):
+            return
+        if os.path.lexists(os.path.join(folder, WORK_LOCK)):
+            os.unlink(os.path.join(folder, WORK_LOCK))
+        os.rmdir(folder)
+    except OSError:
+        pass
+
+
 def remove_work_folder(folder, *, attempts=1):
     """Delete a run's work folder and anything yt-dlp left in it. Return whether it is gone."""
     if (descriptor := held_work_locks.pop(os.fspath(folder), None)) is not None:
         release_lock(descriptor)
     for attempt in range(attempts):
-        shutil.rmtree(folder, ignore_errors=True)
+        delete_work_folder(folder)
         if not os.path.lexists(folder):
             return True
         if attempt + 1 < attempts:
@@ -389,7 +419,7 @@ def remove_stale_work_folders(output):
             if (entry.name.startswith(WORK_PREFIX) and entry.is_dir(follow_symlinks=False)
                     and time() - entry.stat(follow_symlinks=False).st_mtime > STALE_WORK_SECONDS
                     and abandoned_work_folder(entry.path)):
-                shutil.rmtree(entry.path, ignore_errors=True)
+                delete_work_folder(entry.path)
         except OSError:
             continue
 

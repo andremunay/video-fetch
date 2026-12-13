@@ -499,6 +499,27 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertTrue(video_fetch.remove_work_folder(folder))
         self.assertFalse(folder.exists())
 
+    def test_cleanup_keeps_the_marker_until_a_locked_partial_file_is_gone(self):
+        with patch.object(video_fetch, "downloads_folder", return_value=self.downloads), \
+                contextlib.redirect_stdout(StringIO()):
+            folder = video_fetch.create_work_folder()
+        (folder / "video.mp4.part").write_bytes(b"partial")
+        unlink = os.unlink
+
+        def still_open(path, *args, **kwargs):
+            if os.path.basename(path) == "video.mp4.part":
+                raise PermissionError(13, "The file is in use", path)
+            return unlink(path, *args, **kwargs)
+
+        with patch("os.unlink", side_effect=still_open):
+            self.assertFalse(video_fetch.remove_work_folder(folder))
+        self.assertTrue((folder / video_fetch.WORK_LOCK).is_file())
+        # Once the handle is gone, a later run's stale cleanup finishes the job.
+        old = time.time() - video_fetch.STALE_WORK_SECONDS - 60
+        os.utime(folder, (old, old))
+        video_fetch.remove_stale_work_folders(folder.parent)
+        self.assertFalse(folder.exists())
+
     def test_picking_an_unlabeled_title_names_the_video_after_the_file_name_the_chooser_showed(self):
         url = "https://example.test/watch"
         page = video_fetch.FetchedPage(url, Message(), b'<video src="/media/Trailer.mp4"></video>'
