@@ -6,6 +6,8 @@ from io import BytesIO, StringIO
 from pathlib import Path
 import re
 import socket
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
@@ -407,19 +409,25 @@ class LauncherProgramTests(unittest.TestCase):
 
     def test_stale_work_folders_go_and_the_new_one_is_hidden_while_the_run_lasts(self):
         output = self.downloads / "Video Fetch"
-        stale, recent = output / ".video-fetch-stale", output / ".video-fetch-recent"
-        for folder in (stale, recent):
+        abandoned, recent = output / ".video-fetch-abandoned", output / ".video-fetch-recent"
+        unmarked = output / ".video-fetch-photos"  # A person's own folder with the same prefix.
+        for folder in (abandoned, recent, unmarked):
             folder.mkdir(parents=True)
             (folder / "video.mp4.part").write_bytes(b"partial")
+        for folder in (abandoned, recent):
+            (folder / video_fetch.WORK_LOCK).write_bytes(b"")
         (output / "Earlier video.mp4").write_bytes(b"kept")
         old = time.time() - video_fetch.STALE_WORK_SECONDS - 60
-        os.utime(stale, (old, old))
+        for folder in (abandoned, unmarked):
+            os.utime(folder, (old, old))
         seen = []
 
         def download(candidate, folder):
             seen.append(folder)
             self.assertEqual(folder.parent, output)
             self.assertTrue(folder.name.startswith(video_fetch.WORK_PREFIX))
+            self.assertTrue((folder / video_fetch.WORK_LOCK).is_file())
+            self.assertIn(os.fspath(folder), video_fetch.held_work_locks)
             if os.name == "nt":
                 import ctypes
                 self.assertTrue(ctypes.windll.kernel32.GetFileAttributesW(str(folder)) & 0x2)  # Hidden
@@ -427,9 +435,53 @@ class LauncherProgramTests(unittest.TestCase):
 
         status, output_text = self.run_program(f"{self.origin}/direct.mp4?download=1", download)
         self.assertEqual(status, 0, output_text)
-        self.assertFalse(stale.exists())
+        self.assertFalse(abandoned.exists())
         self.assertFalse(seen[0].exists())
-        self.assertEqual(saved_files(self.downloads), [".video-fetch-recent", "Earlier video.mp4", "direct.mp4"])
+        self.assertEqual(video_fetch.held_work_locks, {})
+        self.assertEqual(saved_files(self.downloads),
+                         [".video-fetch-photos", ".video-fetch-recent", "Earlier video.mp4", "direct.mp4"])
+        self.assertTrue((unmarked / "video.mp4.part").is_file())
+
+    def test_cleanup_keeps_a_running_runs_work_folder_however_old_and_removes_it_once_the_run_stops(self):
+        output = self.downloads / "Video Fetch"
+        old = time.time() - video_fetch.STALE_WORK_SECONDS - 60
+        # Another process owns this run, as another window's worker would.
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", (
+                "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[2]); import video_fetch\n"
+                "video_fetch.downloads_folder = lambda: Path(sys.argv[1])\n"
+                "folder = video_fetch.create_work_folder()\n"
+                "(folder / 'video.mp4.part').write_bytes(b'partial')\n"
+                "print('READY', folder, flush=True)\n"
+                "sys.stdin.read()\n"), str(self.downloads), str(Path(video_fetch.__file__).parent)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            line = next(line for line in child.stdout if line.startswith("READY "))
+            running = Path(line.removeprefix("READY ").strip())
+            os.utime(running, (old, old))
+            video_fetch.remove_stale_work_folders(output)
+            self.assertTrue((running / "video.mp4.part").is_file())
+            self.assertTrue((running / video_fetch.WORK_LOCK).is_file())
+        finally:
+            child.stdin.close()
+            child.wait(30)
+            child.stdout.close()
+        # The owner stopped without cleaning up: its folder is now abandoned.
+        os.utime(running, (old, old))
+        video_fetch.remove_stale_work_folders(output)
+        self.assertFalse(running.exists())
+
+    def test_cleanup_keeps_this_processs_own_running_work_folder(self):
+        with patch.object(video_fetch, "downloads_folder", return_value=self.downloads), \
+                contextlib.redirect_stdout(StringIO()):
+            folder = video_fetch.create_work_folder()
+        self.addCleanup(video_fetch.remove_work_folder, folder)
+        old = time.time() - video_fetch.STALE_WORK_SECONDS - 60
+        os.utime(folder, (old, old))
+        video_fetch.remove_stale_work_folders(folder.parent)
+        self.assertTrue((folder / video_fetch.WORK_LOCK).is_file())
+        self.assertTrue(video_fetch.remove_work_folder(folder))
+        self.assertNotIn(os.fspath(folder), video_fetch.held_work_locks)
 
     def test_a_direct_responses_content_disposition_names_the_file(self):
         class MediaResponse(BytesIO):
@@ -546,10 +598,11 @@ class LauncherProgramTests(unittest.TestCase):
             self.assertEqual(html.encode("cp1252"), BASED_HTML)
             self.assertEqual(final_url, f"{self.origin}/pages/watch/index.html")
             self.assertEqual(playback.page, final_url)
-            # Only the run's hidden work folder exists while it runs.
+            # Only the run's hidden work folder, holding just its lock file, exists while it runs.
             work, = saved_files(self.downloads)
             self.assertTrue(work.startswith(video_fetch.WORK_PREFIX))
-            self.assertEqual(list((self.downloads / "Video Fetch" / work).iterdir()), [])
+            self.assertEqual([path.name for path in (self.downloads / "Video Fetch" / work).iterdir()],
+                             [video_fetch.WORK_LOCK])
             raise AssertionError("unknown status keyword in marked section")
 
         with patch.object(video_fetch, "discover", side_effect=discovery_failure):

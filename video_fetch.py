@@ -301,7 +301,13 @@ def disposition_name(headers) -> str:
 
 OUTPUT_FOLDER = "Video Fetch"
 WORK_PREFIX = ".video-fetch-"
+# The run that owns a work folder holds an exclusive lock on this file inside
+# it until the run ends. The system drops the lock when that process exits.
+WORK_LOCK = ".video-fetch.lock"
+# Cleanup also leaves newer folders alone, including one whose run has not locked it yet.
 STALE_WORK_SECONDS = 24 * 60 * 60
+# This process's work folders and their held lock files.
+held_work_locks = {}
 
 
 def output_folder() -> Path:
@@ -314,8 +320,38 @@ def is_work_folder(path) -> bool:
     return path.is_absolute() and path.name.startswith(WORK_PREFIX) and path.parent.name == OUTPUT_FOLDER
 
 
+def lock_file(descriptor) -> bool:
+    """Take an exclusive lock on an open file without waiting. Return whether this descriptor holds it."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False  # Held elsewhere, or a volume without locks.
+    return True
+
+
+def release_lock(descriptor, locked=True):
+    """Unlock and close a lock file. Windows refuses to delete it while it is open."""
+    try:
+        if locked and os.name == "nt":
+            import msvcrt
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass  # Closing releases it too.
+    finally:
+        os.close(descriptor)
+
+
 def remove_work_folder(folder, *, attempts=1):
     """Delete a run's work folder and anything yt-dlp left in it. Return whether it is gone."""
+    if (descriptor := held_work_locks.pop(os.fspath(folder), None)) is not None:
+        release_lock(descriptor)
     for attempt in range(attempts):
         shutil.rmtree(folder, ignore_errors=True)
         if not os.path.lexists(folder):
@@ -324,6 +360,22 @@ def remove_work_folder(folder, *, attempts=1):
             # A stopped downloader can release its last file handle a moment later.
             sleep(0.1)
     return False
+
+
+def abandoned_work_folder(path) -> bool:
+    """Return whether path is a run's work folder whose run has stopped.
+
+    Only a folder with the run's lock file counts, and only while no process
+    holds its lock. Any other folder, including one a person named with the
+    same prefix, is left alone.
+    """
+    try:
+        descriptor = os.open(os.path.join(path, WORK_LOCK), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    locked = lock_file(descriptor)
+    release_lock(descriptor, locked)
+    return locked
 
 
 def remove_stale_work_folders(output):
@@ -335,18 +387,32 @@ def remove_stale_work_folders(output):
     for entry in entries:
         try:
             if (entry.name.startswith(WORK_PREFIX) and entry.is_dir(follow_symlinks=False)
-                    and time() - entry.stat(follow_symlinks=False).st_mtime > STALE_WORK_SECONDS):
+                    and time() - entry.stat(follow_symlinks=False).st_mtime > STALE_WORK_SECONDS
+                    and abandoned_work_folder(entry.path)):
                 shutil.rmtree(entry.path, ignore_errors=True)
         except OSError:
             continue
 
 
 def create_work_folder() -> Path:
-    """Create the run's hidden work folder in Downloads/Video Fetch, on the same volume as the saved video."""
+    """Create the run's hidden work folder in Downloads/Video Fetch, on the same volume as the saved video.
+
+    The folder holds this run's lock until remove_work_folder, or until the
+    process exits, so another run's cleanup leaves it alone meanwhile.
+    """
     output = output_folder()
     output.mkdir(parents=True, exist_ok=True)
     remove_stale_work_folders(output)
     folder = Path(mkdtemp(prefix=WORK_PREFIX, dir=output))
+    try:
+        descriptor = os.open(folder / WORK_LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    # The descriptor is not inherited by the downloader or browser. If this
+    # volume has no locks, cleanup cannot take the lock either and keeps the folder.
+    lock_file(descriptor)
+    held_work_locks[os.fspath(folder)] = descriptor
     if os.name == "nt":
         # The dot hides it in Finder. File Explorer needs the attribute.
         ctypes.windll.kernel32.SetFileAttributesW(str(folder), 0x2)  # FILE_ATTRIBUTE_HIDDEN
