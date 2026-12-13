@@ -409,10 +409,17 @@ def create_work_folder() -> Path:
     except OSError:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    # The descriptor is not inherited by the downloader or browser. If this
-    # volume has no locks, cleanup cannot take the lock either and keeps the folder.
-    lock_file(descriptor)
-    held_work_locks[os.fspath(folder)] = descriptor
+    # The descriptor is not inherited by the downloader or browser. Without the
+    # lock the marker goes, so stale cleanup never treats this folder as abandoned.
+    if lock_file(descriptor):
+        held_work_locks[os.fspath(folder)] = descriptor
+    else:
+        os.close(descriptor)
+        try:
+            os.unlink(folder / WORK_LOCK)
+        except OSError:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
     if os.name == "nt":
         # The dot hides it in Finder. File Explorer needs the attribute.
         ctypes.windll.kernel32.SetFileAttributesW(str(folder), 0x2)  # FILE_ATTRIBUTE_HIDDEN
@@ -1101,6 +1108,7 @@ def download_title(url, result, folder, started, choose, retry_unfiltered) -> in
         started=started,
         extractor_title=extractor_title if selected.kind in {"Site video", "YouTube"} else "",
         # Among several titles, an unlabeled one is known by the file name the chooser showed.
+        # A single title the user only confirmed keeps the page title, as when it is chosen automatically.
         chosen_label=(chosen_title(selected) if len(candidates) > 1 else selected.label) if chose else "",
         page_title=selected.page_title or title,
         single_label="" if chose else selected.label,

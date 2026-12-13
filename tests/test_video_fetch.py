@@ -483,6 +483,22 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertTrue(video_fetch.remove_work_folder(folder))
         self.assertNotIn(os.fspath(folder), video_fetch.held_work_locks)
 
+    def test_work_folder_without_its_lock_has_no_marker_for_stale_cleanup(self):
+        with patch.object(video_fetch, "downloads_folder", return_value=self.downloads), \
+                patch.object(video_fetch, "lock_file", return_value=False), \
+                contextlib.redirect_stdout(StringIO()):
+            folder = video_fetch.create_work_folder()
+        self.addCleanup(video_fetch.remove_work_folder, folder)
+        self.assertTrue(folder.is_dir())
+        self.assertFalse((folder / video_fetch.WORK_LOCK).exists())
+        self.assertNotIn(os.fspath(folder), video_fetch.held_work_locks)
+        old = time.time() - video_fetch.STALE_WORK_SECONDS - 60
+        os.utime(folder, (old, old))
+        video_fetch.remove_stale_work_folders(folder.parent)
+        self.assertTrue(folder.is_dir())
+        self.assertTrue(video_fetch.remove_work_folder(folder))
+        self.assertFalse(folder.exists())
+
     def test_picking_an_unlabeled_title_names_the_video_after_the_file_name_the_chooser_showed(self):
         url = "https://example.test/watch"
         page = video_fetch.FetchedPage(url, Message(), b'<video src="/media/Trailer.mp4"></video>'
