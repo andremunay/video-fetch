@@ -27,8 +27,8 @@ NODE_SHA256 = "266dec4dce3a6cdcf5cdc38722a00cf5ae6a12cc51068d2a227655bbb75751ec"
 # Shared with the Windows package, plus the macOS window and the yt-dlp entry point.
 APP_FILES = (
     "browser_discovery.py", "browser_download.py", "browser_observer.js", "download_video.py",
-    "hls_body.py", "http_transport.py", "mac_window.py", "package_runtime.py", "platform_support.py", "playback.py",
-    "process_output.py", "progress_events.py", "run_session.py", "site_pages.py", "video_fetch.py",
+    "hls_body.py", "http_transport.py", "mac_window.py", "output_name.py", "package_runtime.py", "platform_support.py",
+    "playback.py", "process_output.py", "progress_events.py", "run_session.py", "site_pages.py", "video_fetch.py",
     "vimeo_player.py",
 )
 # Standard library folders the app never imports, as in the Windows runtime.
