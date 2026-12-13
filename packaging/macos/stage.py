@@ -33,7 +33,7 @@ APP_FILES = (
 )
 # Standard library folders the app never imports, as in the Windows runtime.
 STDLIB_OMIT = ("ensurepip", "idlelib", "site-packages", "test", "turtledemo", "venv", f"config-{PYTHON_VERSION}-darwin")
-SOURCE_RELEASE = "1.1.0.0-arm64"
+SOURCE_RELEASE = "1.1.1.0-arm64"
 # The inventory and every file it links to, at their checkout paths so its links resolve in
 # Notices. scripts/stage-macos-sources.sh puts the same files in the media tools source archive.
 NOTICE_FILES = ("docs/macos-dependencies.md", "docs/macos-build.md", "docs/ffmpeg-macos-configuration.txt",

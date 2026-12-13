@@ -5,7 +5,7 @@ The app runs on Apple silicon Macs with macOS 13.5 or later. That minimum comes 
 | Bundle property | Value |
 | --- | --- |
 | Bundle identifier | `com.andremunay.videofetch` |
-| Version (`CFBundleShortVersionString`, `CFBundleVersion`) | 1.1.0, 1.1.0.0 |
+| Version (`CFBundleShortVersionString`, `CFBundleVersion`) | 1.1.1, 1.1.1.0 |
 | Minimum macOS (`LSMinimumSystemVersion`) | 13.5 |
 | Architecture | arm64 only. The build thins universal2 wheels and stops if any Mach-O file holds another architecture. |
 | Signing | Developer ID Application: Andremunay LLC (88K8R9BVAR), hardened runtime, secure timestamp |
@@ -35,12 +35,12 @@ bash scripts/build-macos-ffmpeg.sh ~/build/ffmpeg-9.1
 Then, from a clean checkout, in Terminal on the Mac whose login keychain holds the Developer ID certificate and the `video-fetch-notary` notarytool profile:
 
 ```sh
-bash scripts/build-macos-app.sh --media-directory ~/build/ffmpeg-9.1/bin --output ~/build/video-fetch-1.1.0.0 \
+bash scripts/build-macos-app.sh --media-directory ~/build/ffmpeg-9.1/bin --output ~/build/video-fetch-1.1.1.0 \
     --input-cache ~/build/inputs \
     --identity "Developer ID Application: Andremunay LLC (88K8R9BVAR)" --notary-profile video-fetch-notary
 ```
 
-The script verifies every input in `packaging/macos/inputs.tsv` by SHA-256, then stages the app with the pinned Python itself. It checks the media tools against the hashes from `build-macos-ffmpeg.sh` and Node against its upstream hash. It thins every Mach-O file to arm64 and stops unless all are arm64 and none needs a newer macOS than 13.5. It signs every Mach-O file from the inside out, then the bundle, each with `--options runtime` and `--timestamp`. It zips the app with `ditto`, submits it with `xcrun notarytool submit --keychain-profile video-fetch-notary --wait`, saves the notarization log and stops if the status is not Accepted or the log lists issues. It staples the ticket to the app, builds `Video-Fetch-1.1.0.0-macOS-arm64.dmg` with the app and an Applications link, signs, notarizes and staples the disk image the same way, and prints the sizes and SHA-256 of the zip and the disk image. `SHA256SUMS.txt` keeps those hashes.
+The script verifies every input in `packaging/macos/inputs.tsv` by SHA-256, then stages the app with the pinned Python itself. It checks the media tools against the hashes from `build-macos-ffmpeg.sh` and Node against its upstream hash. It thins every Mach-O file to arm64 and stops unless all are arm64 and none needs a newer macOS than 13.5. It signs every Mach-O file from the inside out, then the bundle, each with `--options runtime` and `--timestamp`. It zips the app with `ditto`, submits it with `xcrun notarytool submit --keychain-profile video-fetch-notary --wait`, saves the notarization log and stops if the status is not Accepted or the log lists issues. It staples the ticket to the app, builds `Video-Fetch-1.1.1.0-macOS-arm64.dmg` with the app and an Applications link, signs, notarizes and staples the disk image the same way, and prints the sizes and SHA-256 of the zip and the disk image. `SHA256SUMS.txt` keeps those hashes.
 
 To notarize, set up the profile once in Terminal (the password is an app-specific password for the Apple ID):
 
@@ -48,7 +48,7 @@ To notarize, set up the profile once in Terminal (the password is an app-specifi
 xcrun notarytool store-credentials video-fetch-notary --apple-id APPLE_ID --team-id 88K8R9BVAR
 ```
 
-`codesign` and `notarytool` need the login keychain unlocked. Over SSH it stays locked, and `codesign` fails with `errSecInternalComponent`, so run the signed build in Terminal on the Mac. Build the release from the commit that is tagged `v1.1.0.0`.
+`codesign` and `notarytool` need the login keychain unlocked. Over SSH it stays locked, and `codesign` fails with `errSecInternalComponent`, so run the signed build in Terminal on the Mac. Build the release from the commit that is tagged `v1.1.1.0`.
 
 Without `--identity` the script signs ad hoc for local testing. An ad hoc signature has no Team ID, and the hardened runtime then refuses the bundle's own ad hoc signed libraries. Ad hoc builds therefore add `com.apple.security.cs.disable-library-validation` to the Python executable and the launcher only (`packaging/macos/adhoc-library-validation.entitlements`). Developer ID builds never use it.
 
@@ -57,7 +57,7 @@ Without `--identity` the script signs ad hoc for local testing. An ad hoc signat
 Record the results of these checks against the SHA of the commit that is tagged, which is the commit the signed build was made from.
 
 ```sh
-app=~/build/video-fetch-1.1.0.0/"Video Fetch.app"; dmg=~/build/video-fetch-1.1.0.0/Video-Fetch-1.1.0.0-macOS-arm64.dmg
+app=~/build/video-fetch-1.1.1.0/"Video Fetch.app"; dmg=~/build/video-fetch-1.1.1.0/Video-Fetch-1.1.1.0-macOS-arm64.dmg
 codesign --verify --deep --strict --verbose=2 "$app"
 spctl --assess --type execute -vv "$app"                         # source=Notarized Developer ID
 spctl -a -t open --context context:primary-signature -vv "$dmg"  # source=Notarized Developer ID

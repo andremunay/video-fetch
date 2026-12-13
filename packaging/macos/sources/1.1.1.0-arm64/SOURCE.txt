@@ -1,4 +1,4 @@
-Video Fetch 1.1.0.0 for macOS (Apple silicon): how to get the source
+Video Fetch 1.1.1.0 for macOS (Apple silicon): how to get the source
 
 This app includes ffmpeg and ffprobe (FFmpeg 9.1 with dav1d 1.5.5), licensed
 under the GNU Lesser General Public License, version 2.1 or later
@@ -9,9 +9,9 @@ archive also contains the build script, configuration and build records used
 for this app, so you can rebuild the media tools with modified libraries.
 
 Download
-  Release page: https://github.com/andremunay/video-fetch/releases/tag/v1.1.0.0
+  Release page: https://github.com/andremunay/video-fetch/releases/tag/v1.1.1.0
 
-  Video-Fetch-1.1.0.0-arm64-media-tools-sources.zip
+  Video-Fetch-1.1.1.0-arm64-media-tools-sources.zip
     FFmpeg 9.1 and dav1d 1.5.5 sources, the build script, configuration
     and build records for ffmpeg and ffprobe (Mac, Apple silicon).
 
@@ -27,7 +27,7 @@ Download
 
 If a download does not work
   Open an issue at https://github.com/andremunay/video-fetch/issues and ask
-  for the source of Video Fetch 1.1.0.0 for macOS. The publisher will provide
+  for the source of Video Fetch 1.1.1.0 for macOS. The publisher will provide
   the same archive at no charge. It stays available for as long as this
   version is distributed, and for at least three years after that.
 
