@@ -483,6 +483,25 @@ class LauncherProgramTests(unittest.TestCase):
         self.assertTrue(video_fetch.remove_work_folder(folder))
         self.assertNotIn(os.fspath(folder), video_fetch.held_work_locks)
 
+    def test_picking_an_unlabeled_title_names_the_video_after_the_file_name_the_chooser_showed(self):
+        url = "https://example.test/watch"
+        page = video_fetch.FetchedPage(url, Message(), b'<video src="/media/Trailer.mp4"></video>'
+                                                       b'<video src="/media/Feature.mp4"></video>')
+        capture = StringIO()
+        with (patch("builtins.input", side_effect=(url, "2")),
+              patch.object(video_fetch, "fetch_with_deadline", return_value=page),
+              patch.object(video_fetch, "downloads_folder", return_value=self.downloads),
+              patch("download_video.group_static_candidates", side_effect=lambda candidates, playback, **kwargs: candidates),
+              patch("download_video.download", side_effect=fake_download()) as download,
+              contextlib.redirect_stdout(capture)):
+            status = video_fetch.main()
+        output = capture.getvalue()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(self.listed_sources(output), ["[MP4] Trailer.mp4: https://example.test/media/Trailer.mp4",
+                                                       "[MP4] Feature.mp4: https://example.test/media/Feature.mp4"])
+        self.assertEqual(download.call_args.args[0].url, "https://example.test/media/Feature.mp4")
+        self.assertEqual(self.saved_video(output).name, "Feature.mp4")
+
     def test_a_direct_responses_content_disposition_names_the_file(self):
         class MediaResponse(BytesIO):
             url = "https://cdn.example.test/0f3a9c1e7b2d4a6f8e0c1d2e.mp4"

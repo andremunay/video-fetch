@@ -29,7 +29,7 @@ from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_po
 from browser_download import BrowserMP4, browser_downloads, release_unused_browsers
 from progress_events import failure_code, report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
-from output_name import claim_name, file_title
+from output_name import claim_name, file_title, generic_stem, url_stem
 from site_pages import POST_EXTRACTORS, PostEntry, PublishedPlayer, post_id, post_site, post_target, vimeo_video_id
 
 
@@ -965,6 +965,18 @@ def candidate_label(candidate):
     return candidate.label or display_label(filename) or "Media source"
 
 
+def chosen_title(candidate) -> str:
+    """Return the title text the chooser showed for candidate, for naming its video.
+
+    An unlabeled title is listed by its file name. Its stem names the video
+    unless it only names a playlist or an identifier.
+    """
+    if candidate.label:
+        return candidate.label
+    stem = url_stem(candidate.url)
+    return "" if generic_stem(stem) else stem
+
+
 def select_candidate(candidates, *, confirm_single=False):
     numbered = confirm_single or len(candidates) > 1
     for index, candidate in enumerate(candidates, 1):
@@ -1088,7 +1100,8 @@ def download_title(url, result, folder, started, choose, retry_unfiltered) -> in
     stem = file_title(
         started=started,
         extractor_title=extractor_title if selected.kind in {"Site video", "YouTube"} else "",
-        chosen_label=selected.label if chose else "",
+        # Among several titles, an unlabeled one is known by the file name the chooser showed.
+        chosen_label=(chosen_title(selected) if len(candidates) > 1 else selected.label) if chose else "",
         page_title=selected.page_title or title,
         single_label="" if chose else selected.label,
         direct_file_name=result.file_name if direct else "",
