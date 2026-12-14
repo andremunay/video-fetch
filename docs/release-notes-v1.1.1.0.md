@@ -1,6 +1,6 @@
-# Video Fetch 1.1.1.0: draft release notes
+# Video Fetch 1.1.1.0: release notes
 
-Draft for the GitHub Release `v1.1.1.0`. The sizes and SHA-256 values below are placeholders until the signed build exists. Fill them in from the signed build of the commit the `v1.1.1.0` tag will name.
+Release notes for the GitHub Release `v1.1.1.0`, built from `a54aaff6ff51afe78253bff99041af96c7019530`.
 
 ---
 
@@ -17,7 +17,7 @@ Videos and folders saved by Video Fetch 1.1.0.0 stay where they are.
 
 ## Download for Mac
 
-- **Video-Fetch-1.1.1.0-macOS-arm64.dmg** (SIZE bytes), SHA-256 `SHA256_OF_DMG`
+- **Video-Fetch-1.1.1.0-macOS-arm64.dmg** (92,584,504 bytes), SHA-256 `3d7c81d4e6292313faf77aff8337b9c2573347073d587f03daf1a40cf9003784`
 - Requirements: a Mac with Apple silicon (M1 or later) and macOS 13.5 or later. Google Chrome or Microsoft Edge must be installed for pages that load their player with scripts.
 - Signed with the Developer ID of Andremunay LLC (88K8R9BVAR) and notarized by Apple. The ticket is stapled to both the app and the disk image.
 
@@ -37,6 +37,6 @@ Version 1.1.1 (build 1.1.1.0), bundle identifier `com.andremunay.videofetch`, ar
 
 The app's **Notices** button opens its license texts and notices. [docs/macos-dependencies.md](https://github.com/andremunay/video-fetch/blob/v1.1.1.0/docs/macos-dependencies.md) lists every component with its source and license. FFmpeg and ffprobe are under LGPL-2.1-or-later.
 
-- **Video-Fetch-1.1.1.0-arm64-media-tools-sources.zip** (SIZE bytes), SHA-256 `SHA256_OF_SOURCES_ZIP`: the FFmpeg 9.1 and dav1d 1.5.5 sources, the build script, configuration and source list used for the Mac media tools. The media tools are the same builds as in 1.1.0.0.
+- **Video-Fetch-1.1.1.0-arm64-media-tools-sources.zip** (14,013,722 bytes), SHA-256 `bf6369279c8f698764e959363e9cfac72d69d9f8baa86d3f397ba8b9aa54bfc4`: the FFmpeg 9.1 and dav1d 1.5.5 sources, the build script, configuration and source list used for the Mac media tools. The media tools are the same builds as in 1.1.0.0.
 
 If a download does not work, ask for the source in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). It stays available for as long as this version is distributed and for at least three years after that.
