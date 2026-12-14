@@ -17,6 +17,7 @@ from secrets import token_urlsafe
 import shutil
 import signal
 import subprocess
+import sys
 from tempfile import SpooledTemporaryFile, TemporaryDirectory
 from threading import Lock, Thread
 from time import monotonic
@@ -610,20 +611,26 @@ def player_formats(candidate, stack, executable, ffprobe):
 
 
 def download(candidate, folder):
-    executable = package_runtime.tool("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+    """Download the candidate into folder as video.<ext> and verify it.
+
+    Return the selected format identifiers, the file's path and the title
+    yt-dlp reported for it ("" if none).
+    """
+    name = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
+    executable = package_runtime.tool(name)
     if not executable:
-        raise DownloadError("Install yt-dlp.exe and make it available on PATH, then open Video Fetch again.", failure="dependency-missing")
+        raise DownloadError(f"Install {name} and make it available on PATH, then open Video Fetch again.", failure="dependency-missing")
     ffmpeg = package_runtime.tool("ffmpeg")
     ffprobe = package_runtime.tool("ffprobe")
     if not ffmpeg or not ffprobe:
         raise DownloadError("Install FFmpeg and make ffmpeg and ffprobe available on PATH, then open Video Fetch again.", failure="dependency-missing")
 
-    # On Windows even direct downloads use the relay so every redirect uses
-    # the same native certificate verifier as the initial page request.
+    # On Windows and macOS even direct downloads use the relay so every redirect
+    # uses the same native certificate verifier as the initial page request.
     playback = candidate.playback
     path = urlsplit(candidate.url).path.lower()
     suffix = ".m3u8" if candidate.kind.startswith("HLS") else ".mp4"
-    direct = (os.name != "nt" and candidate.browser_mp4 is None
+    direct = (os.name != "nt" and sys.platform != "darwin" and candidate.browser_mp4 is None
               and candidate.ad_filter is None and not candidate.alternatives
               and suffix == ".mp4" and path.endswith(suffix)
               and (playback is None or not (playback.page or playback.observed or playback.cookies)))
@@ -638,7 +645,7 @@ def download(candidate, folder):
                 "--progress-delta", "0.5", "--no-colors", "--encoding", "utf-8", "--ffmpeg-location", ffmpeg,
                 "--socket-timeout", str(REQUEST_TIMEOUT), "--retries", "2", "--fragment-retries", "2",
                 "--no-hls-use-mpegts", "-f", "bv*+ba/b", "-P", str(folder), "-o", "video.%(ext)s",
-                "--print-to-file", "after_move:%(.{format_id,filepath})j", str(result_path)]
+                "--print-to-file", "after_move:%(.{format_id,filepath,title})j", str(result_path)]
         if candidate.post_entry is None:
             args.append("--no-playlist")
         if candidate.kind in {"Site video", "YouTube"}:
@@ -684,12 +691,15 @@ def download(candidate, folder):
             status = run_downloader(args)
         if status:
             message = f"yt-dlp exited with status {status}."
-            if candidate.kind == "YouTube" and package_runtime.ROOT:
+            if candidate.kind == "YouTube" and package_runtime.MAC_APP:
+                message += (" Check the extractor message above and check "
+                            f"{package_runtime.MAC_DOWNLOAD_PAGE} for a newer Video Fetch.")
+            elif candidate.kind == "YouTube" and package_runtime.ROOT:
                 message += " Check the extractor message above and check the Microsoft Store for Video Fetch updates."
             elif candidate.kind == "YouTube":
                 message += " Check the yt-dlp message above and make sure yt-dlp and Deno are up to date."
             elif candidate.kind == "Site video":
-                message += f" See the {post_site(candidate.url)} extractor message above. Original HTML: {folder / 'page.dump'}"
+                message += f" See the {post_site(candidate.url)} extractor message above."
             raise DownloadError(message)
         if candidate.kind == "Site video" and not result_path.is_file():
             raise DownloadError("The site extractor returned no single on-demand video for this post.", failure="no-media")
@@ -699,8 +709,10 @@ def download(candidate, folder):
             video = Path(metadata["filepath"]).resolve(strict=True)
             if not isinstance(formats, str) or not formats or video.parent != folder.resolve() or not video.is_file():
                 raise ValueError
-        except (KeyError, TypeError, ValueError, OSError) as error:
-            raise DownloadError("yt-dlp did not report a completed video in the run folder.") from error
+            title = metadata.get("title")
+            title = title if isinstance(title, str) else ""
+        except (KeyError, TypeError, ValueError, OSError, AttributeError) as error:
+            raise DownloadError("yt-dlp did not report a completed video in the download folder.") from error
     report("stage", "Verifying the saved video with FFmpeg", stage="FFmpeg verification")
     probe = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
                             "-protocol_whitelist", "file", "-i", str(video), "-map", "0:V:0",
@@ -708,4 +720,4 @@ def download(candidate, folder):
                            stdin=subprocess.DEVNULL, capture_output=True)
     if probe.returncode:
         raise DownloadError("FFmpeg could not decode a video frame in the downloaded file.")
-    return formats, video
+    return formats, video, title

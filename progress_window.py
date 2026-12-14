@@ -1,289 +1,25 @@
 """Responsive Windows front end for the shared Video Fetch workflow."""
 
-from contextlib import redirect_stdout
 import ctypes
-import json
 import os
 from pathlib import Path
-from queue import Empty, SimpleQueue
-import re
-import subprocess
+from queue import Empty
 import sys
-from tempfile import TemporaryDirectory
-from threading import Lock, Thread
-from time import monotonic, sleep
-from urllib.parse import urlsplit
-from xml.etree import ElementTree
+from time import monotonic
 
 import package_runtime
-from process_output import output_lines
-from progress_events import ERROR_CODES, event_sink, report
-from video_fetch import candidate_label, run
-from windows_job import WindowsJob
+import platform_support
+# The shared run, re-exported for the launcher, tests and the worker command line.
+from run_session import (COPYRIGHT, KNOWN_STAGES, NEXT_ACTIONS, POLL_MS, SOURCE_DEPENDENCY_ACTION, TRANSFER_STAGE,
+                         UNKNOWN_TOTAL_ANNOUNCE_SECONDS, RunWorker, app_version, copyright_line, next_action,
+                         package_version, site_host, summary_stage, support_summary, windows_build, worker,
+                         worker_event)
 
 if os.name == "nt":
     import win32_ui as ui
 
 
-def worker():
-    # The parent installs the job before sending the first command. Only the
-    # structured event writer uses stdout, including when a dependency logs.
-    wire = sys.stdout
-
-    def send(event):
-        print(json.dumps(event, ensure_ascii=True), file=wire, flush=True)
-
-    def choose(candidates, *, confirm_single=False):
-        if len(candidates) == 1 and not confirm_single:
-            return candidates[0]
-        titles = [f"{candidate_label(item)}  [{item.kind}]  {item.url}" for item in candidates]
-        report("choices", "Choose a title", titles=titles)
-        index = json.loads(sys.stdin.readline())
-        return candidates[index] if isinstance(index, int) and 0 <= index < len(candidates) else None
-
-    def retry_unfiltered(allow_continue=False):
-        answer = json.loads(sys.stdin.readline())
-        return "continue" if allow_continue and answer == "continue" else answer is True
-
-    with redirect_stdout(sys.stderr):
-        event_sink.set(send)
-        try:
-            return run(json.loads(sys.stdin.readline()), choose, retry_unfiltered)
-        except Exception as error:
-            report("error", f"The run stopped: {error}", code="unexpected")
-            return 1
-
-
-def worker_event(line):
-    event = json.loads(line)
-
-    def text(value):
-        # Window text APIs stop at NUL and need encodable (non-surrogate) text.
-        return isinstance(value, str) and "\x00" not in value and value.encode("utf-8")
-
-    if not isinstance(event, dict) or not text(event.get("kind")):
-        raise ValueError("Expected a worker event with a kind")
-    kind = event["kind"]
-    if kind not in {"folder", "html", "rendered", "stage", "note", "choices", "retry", "transfer",
-                    "success", "cancelled", "error"}:
-        raise ValueError(f"Unknown worker event: {kind}")
-    if event.get("message") != "" and not text(event.get("message")):
-        raise ValueError("Expected a message")
-    if ("stage" in event or kind in {"stage", "transfer"}) and not text(event.get("stage")):
-        raise ValueError("Expected a stage")
-    if "code" in event and (kind != "error" or not isinstance(event["code"], str) or event["code"] not in ERROR_CODES):
-        raise ValueError("Unknown error code")
-    if "input" in event and event["input"] != "direct media":
-        raise ValueError("Unknown input type")
-    if "formats" in event and not text(event["formats"]):
-        raise ValueError("Expected format text")
-    if kind == "folder" and not text(event.get("folder")):
-        raise ValueError("Expected a run folder")
-    if kind in {"html", "rendered", "success"} and not text(event.get("path")):
-        raise ValueError("Expected a file path")
-    if kind == "choices":
-        titles = event.get("titles")
-        if not isinstance(titles, list) or not titles or not all(map(text, titles)):
-            raise ValueError("Expected a list of titles")
-    if kind == "transfer":
-        percent = event.get("percent")
-        if ("percent" not in event or type(event.get("finished")) is not bool or
-                percent is not None and (type(percent) not in {int, float} or not 0 <= percent <= 100)):
-            raise ValueError("Invalid transfer progress")
-    return event
-
-
-class RunWorker:
-    def __init__(self, url):
-        self.events = SimpleQueue()
-        self.input_lock = Lock()
-        self.scratch = TemporaryDirectory(prefix="video-fetch-run-")
-        python = Path(sys.executable).with_name("python.exe")
-        # Keep temporary downloader metadata and Chromium profiles under a
-        # parent-owned directory, including when the worker cannot unwind.
-        env = {**os.environ, **dict.fromkeys(("TMP", "TEMP", "TMPDIR"), self.scratch.name),
-               "PYTHONIOENCODING": "utf-8"}
-        try:
-            self.process = subprocess.Popen([python, "-B", "-u", str(Path(__file__).resolve()), "--worker"], stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
-                                            env=env, creationflags=subprocess.CREATE_NO_WINDOW)
-        except OSError:
-            self.scratch.cleanup()
-            raise
-        try:
-            self.job = WindowsJob(self.process.pid)
-        except OSError:
-            self.process.kill()
-            self.process.wait()
-            self.process.stdin.close()
-            self.process.stdout.close()
-            self.scratch.cleanup()
-            raise
-        Thread(target=self.receive).start()
-        try:
-            self.send(url)
-        except OSError:
-            self.stop()
-            raise
-
-    def send(self, value):
-        with self.input_lock:
-            if self.process.stdin.closed:
-                raise BrokenPipeError("The worker has stopped")
-            self.process.stdin.write(json.dumps(value) + "\n")
-            self.process.stdin.flush()
-
-    def receive(self):
-        try:
-            with self.process.stdout:
-                for line in output_lines(self.process):
-                    self.events.put(worker_event(line))
-        except (ValueError, OSError, RecursionError) as error:
-            self.events.put({"kind": "error", "message": f"Could not read worker progress: {error}",
-                             "code": "unexpected"})
-            self.stop()
-        finally:
-            status = self.process.wait()
-            self.stop()
-            with self.input_lock:
-                try:
-                    self.process.stdin.close()
-                except BrokenPipeError:
-                    pass
-            # Job termination may release the last child's file handle just
-            # after the worker exits. Retry on this background thread.
-            for attempt in range(21):
-                try:
-                    self.scratch.cleanup()
-                    break
-                except OSError as error:
-                    if attempt == 20:
-                        self.events.put({"kind": "note", "message": f"Could not clean {self.scratch.name}: {error}"})
-                    else:
-                        sleep(0.1)
-            self.events.put({"kind": "exit", "status": status})
-
-    def stop(self):
-        self.job.close()
-
-
-# Plain next steps for each failure category. Package installs are repaired
-# from Windows Settings; source checkouts install the named component.
-NEXT_ACTIONS = {
-    "invalid-url": "Check that the link is complete and try again.",
-    "http-error": "The site did not return a usable page. Open the link in a web browser to check it, then try again.",
-    "network": "Check your internet connection, then try again.",
-    "no-media": "This page has no downloadable video. Choose View HTML to see what was saved.",
-    "browser-missing": "Install or repair Microsoft Edge or Google Chrome, then try again.",
-    "dependency-missing": "Repair or reinstall Video Fetch from Settings > Apps.",
-    "download-failed": "Try again later. If it fails again, choose Copy support summary and report the problem.",
-    "output-folder": "Check that your Downloads folder is available and has free space, then try again.",
-    "unexpected": "Try again. If it fails again, choose Copy support summary and report the problem.",
-}
-SOURCE_DEPENDENCY_ACTION = "Install the missing component named in the activity list, then try again."
-KNOWN_STAGES = {
-    "URL entry", "Page retrieval", "Saving original HTML", "Site discovery", "Static discovery", "Browser discovery",
-    "Title selection", "Preparing download", "Browser download", "Merging video and audio", "FFmpeg verification",
-    "Output folder",
-}
-TRANSFER_STAGE = re.compile(r"(Video and audio|Video|Audio|Media) transfer\b")
-
-
-def next_action(code, *, packaged=None):
-    if packaged is None:
-        packaged = package_runtime.ROOT is not None
-    if code == "dependency-missing" and not packaged:
-        return SOURCE_DEPENDENCY_ACTION
-    return NEXT_ACTIONS.get(code, NEXT_ACTIONS["unexpected"])
-
-
-def site_host(url):
-    """Return only the lowercase host name of a URL, or None."""
-    try:
-        host = urlsplit(url.strip()).hostname
-        if host:
-            host = host.encode("idna").decode("ascii").lower()
-    except (ValueError, UnicodeError):
-        return None
-    if host and re.fullmatch(r"[a-z0-9.-]{1,253}|[0-9a-f:.]{2,45}", host):
-        return host
-    return None
-
-
-def summary_stage(stage):
-    if stage in KNOWN_STAGES:
-        return stage
-    if stage and (match := TRANSFER_STAGE.match(stage)):
-        return match.group(0)
-    return "Other" if stage else "None"
-
-
-def support_summary(*, version, windows, outcome, stage, code, input_kind, host):
-    """Build the support text only from structured, non-identifying fields."""
-    failed = outcome in {"Failed", "Cancelled"}
-    return "\r\n".join((
-        "Video Fetch support summary",
-        f"App version: {version}",
-        f"Windows: {windows}",
-        f"Outcome: {outcome}",
-        f"Failed stage: {summary_stage(stage) if failed else 'None'}",
-        f"Error code: {code if code in ERROR_CODES else 'None'}",
-        f"Input type: {input_kind}",
-        f"Site host: {host or 'Not available'}",
-    ))
-
-
-def package_version():
-    """Return the installed package's four-part version, or None outside a readable package."""
-    if package_runtime.ROOT is None:
-        return None
-    try:
-        identity = ElementTree.parse(package_runtime.ROOT / "AppxManifest.xml").getroot().find(
-            "{http://schemas.microsoft.com/appx/manifest/foundation/windows10}Identity")
-        version = identity.get("Version") if identity is not None else None
-        if version and re.fullmatch(r"\d+(\.\d+){3}", version):
-            return version
-    except (OSError, ElementTree.ParseError):
-        pass
-    return None
-
-
-# The publisher's notice, as in LICENSE. The Windows SDK terms for the Microsoft runtime
-# inside yt-dlp require a valid copyright notice on the program.
-COPYRIGHT = "Copyright © 2026 andremunay"
-
-
-def copyright_line():
-    version = package_version()
-    return f"Video Fetch {version} · {COPYRIGHT}" if version else f"Video Fetch · {COPYRIGHT}"
-
-
-def app_version():
-    if package_runtime.ROOT is not None:
-        return package_version() or "package (version unavailable)"
-    try:
-        result = subprocess.run(["git", "describe", "--always", "--dirty", "--abbrev=12"], cwd=package_runtime.APP,
-                                capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        described = result.stdout.strip()
-        if result.returncode == 0 and re.fullmatch(r"[\w.+-]{1,80}", described):
-            return f"source {described}"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "source"
-
-
-def windows_build():
-    try:
-        version = sys.getwindowsversion()
-        return f"{version.major}.{version.minor}.{version.build}"
-    except AttributeError:
-        return "Not Windows"
-
-
 TIMER_ID = 1
-POLL_MS = 75
-UNKNOWN_TOTAL_ANNOUNCE_SECONDS = 10
 URL_LABEL = "&Paste the link to a video page or video file"
 
 
@@ -315,7 +51,7 @@ class ProgressWindow:
         self.live_regions = [self.annotations.live_region(control.hwnd) for control in (self.status, self.detail)]
         self.annotations.name(self.progress.hwnd, "Download progress")
         self.active = None
-        self.folder = self.html = self.rendered = self.video = None
+        self.video = None
         self.discovering_since = None
         self.stage = "URL entry"
         self.outcome = None
@@ -386,9 +122,6 @@ class ProgressWindow:
         self.cancel = button("&Cancel", self.interrupt, enabled=False)
         self.format_label = ui.Control(child, "STATIC", "Selected format", ui.SS_LEFT | ui.SS_NOPREFIX)
         self.format = field(ui.ES_READONLY, visible=False)
-        self.view = button("View &HTML", lambda: self.view_html(self.html), visible=False, enabled=False)
-        self.rendered_view = button("View re&ndered HTML", lambda: self.view_html(self.rendered),
-                                    visible=False, enabled=False)
         # Created before the Activity label, so Narrator reads it first and the label
         # stays directly before the Activity log.
         self.copyright = label(copyright_line(), ui.SS_NOPREFIX)
@@ -403,8 +136,8 @@ class ProgressWindow:
         self.text_controls = [self.url_label, self.url, self.start_button, self.progress, self.detail, self.elapsed,
                               self.choice_label, self.choice, self.select_button, self.retry, self.continue_titles,
                               self.location_label, self.location, self.open_video, self.open, self.copy_summary,
-                              self.details, self.cancel, self.format_label, self.format, self.view,
-                              self.rendered_view, self.copyright, self.history_label, self.history]
+                              self.details, self.cancel, self.format_label, self.format, self.copyright,
+                              self.history_label, self.history]
         if self.notices:
             self.text_controls.append(self.notices)
 
@@ -629,8 +362,7 @@ class ProgressWindow:
                 actions.append(self.notices)
             y = flow(actions + [self.cancel], y) + gap
             if self.details_open:
-                y = field_row(self.format_label, self.format, None, y) + small
-                y = flow([self.view, self.rendered_view], y) + gap
+                y = field_row(self.format_label, self.format, None, y) + gap
             # The copyright line shares the Activity label's row when it fits. Otherwise it
             # wraps on its own lines above the label, which stays directly above the log.
             notice_width = measure.width(self.copyright.text()) + self.scaled(4)
@@ -834,7 +566,7 @@ class ProgressWindow:
         if self.active:
             return
         self.history.set_text("")
-        self.folder = self.html = self.rendered = self.video = None
+        self.video = None
         self.last_transfer = self.outcome = self.code = self.formats = self.input_kind = self.result = None
         self.discovering_since = None
         self.announced_bucket = self.announced_at = None
@@ -844,7 +576,7 @@ class ProgressWindow:
         self.stopping = False
         self.stage = "URL entry"
         self.submitted = self.url.text()
-        for control in (self.open, self.open_video, self.view, self.rendered_view, self.copy_summary):
+        for control in (self.open, self.open_video, self.copy_summary):
             self.set_enabled(control, False)
         self.format.set_text("")
         self.location.set_text("")
@@ -930,20 +662,9 @@ class ProgressWindow:
         kind = event["kind"]
         message = event["message"]
         if kind == "folder":
-            self.folder = Path(event["folder"])
-            self.show_location("Run folder", self.folder)
-            return
-        if kind == "html":
-            self.html = Path(event["path"])
-            self.folder = self.html.parent
-            self.input_kind = "page"
-            self.view.enable(True)
-            self.show_location("Run folder", self.folder)
-        if kind == "rendered":
-            self.rendered = Path(event["path"])
-            self.rendered_view.enable(True)
-        if event.get("input") == "direct media":
-            self.input_kind = "direct media"
+            return  # The run's hidden work folder. Only the finished video is shown.
+        if event.get("input") in {"direct media", "page"}:
+            self.input_kind = event["input"]
         if stage := event.get("stage"):
             if stage != self.stage:
                 self.announced_bucket = self.announced_at = None
@@ -1037,8 +758,10 @@ class ProgressWindow:
             self.format.set_text(self.formats or "")
             if self.video:
                 self.show_location("Saved video", self.video)
-                self.open_video.enable(self.video.is_file())
-                if self.open_video.enabled():
+                saved = self.video.is_file()
+                self.open_video.enable(saved)
+                self.open.enable(saved)
+                if saved:
                     focus = self.open_video
             self.set_status("Verified · Download complete")
         else:
@@ -1046,31 +769,14 @@ class ProgressWindow:
             self.log(f"{result} during {self.stage}. Run incomplete.")
             if self.outcome is None and not cancelled:
                 self.log(f"The worker stopped with exit code {code}.")
-            if self.folder and self.folder.is_dir():
-                self.log(f"Run folder: {self.folder}")
-                for path in sorted(self.folder.iterdir()):
-                    if path.is_file():
-                        self.log(f"Retained: {path}")
-                        if path.name == "page.dump":
-                            self.html = path
-                            self.view.enable(True)
-                        elif path.name == "rendered-retry.dump" or (path.name == "rendered.dump" and not self.rendered):
-                            self.rendered = path
-                            self.rendered_view.enable(True)
             if not cancelled and not self.code:
                 self.code = "unexpected"
             status = f"{result} · {self.stage}"
             if not cancelled:
                 status += f". {next_action(self.code)}"
-            if self.html and not cancelled and self.code in {"no-media", "browser-missing", "unexpected"}:
-                self.toggle_details(open_=True)
-                if self.code == "no-media":
-                    focus = self.view
+            if self.code == "no-media" and not cancelled:
+                focus = self.copy_summary
             self.set_status(status)
-        if self.folder and self.folder.is_dir():
-            self.open.enable(True)
-            if not succeeded:
-                self.show_location("Run folder", self.folder)
         self.copy_summary.enable(True)
         self.refresh_layout()
         self.focus_control(focus)
@@ -1102,7 +808,7 @@ class ProgressWindow:
     def toggle_details(self, open_=None):
         self.details_open = (not self.details_open) if open_ is None else open_
         self.details.set_text("Hide d&etails" if self.details_open else "Show d&etails")
-        for control in (self.format_label, self.format, self.view, self.rendered_view):
+        for control in (self.format_label, self.format):
             self.set_visible(control, self.details_open, fallback=self.details)
         self.refresh_layout()
 
@@ -1130,29 +836,26 @@ class ProgressWindow:
         # Confirm the copy without replacing the run result.
         self.set_detail(text, announce=True)
 
-    def view_html(self, path):
-        try:
-            subprocess.Popen(["notepad.exe", str(path)])
-        except OSError as error:
-            self.log(f"Could not open HTML: {error}")
-
     def open_notices(self):
         if package_runtime.ROOT is None:
             return
         try:
-            os.startfile(package_runtime.ROOT / "Notices")
+            platform_support.open_path(package_runtime.ROOT / "Notices")
         except OSError as error:
             self.log(f"Could not open notices: {error}")
 
     def open_folder(self):
+        """Show the saved video selected in its folder."""
+        if not self.video:
+            return
         try:
-            os.startfile(self.folder)
+            platform_support.reveal_path(self.video)
         except OSError as error:
             self.log(f"Could not open folder: {error}")
 
     def open_saved_video(self):
         try:
-            os.startfile(self.video)
+            platform_support.open_path(self.video)
         except OSError as error:
             self.log(f"Could not open the video: {error}")
 

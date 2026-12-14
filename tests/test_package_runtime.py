@@ -59,12 +59,13 @@ class PackageBrowserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(call.kwargs["chromium_sandbox"] for call in calls))
                 self.assertGreater(calls[0].kwargs["timeout"], 6000)
 
-    async def test_missing_installed_browsers_give_recovery_and_original_dump_action(self):
+    async def test_missing_installed_browsers_give_a_recovery_action(self):
         chromium = Mock()
         chromium.launch = AsyncMock(side_effect=RuntimeError("unavailable"))
         with patch.object(package_runtime, "ROOT", Path("package")), \
                 patch("browser_discovery.monotonic", return_value=0):
-            with self.assertRaisesRegex(BrowserDiscoveryError, "Install or repair Microsoft Edge or Google Chrome.*View HTML"):
+            with self.assertRaisesRegex(BrowserDiscoveryError,
+                                        r"^Install or repair Microsoft Edge or Google Chrome, then retry\.$"):
                 await launch_browser(chromium, self.api, 30)
             self.assertEqual(chromium.launch.await_count, 2)
 
@@ -73,7 +74,8 @@ class PackageBrowserTests(unittest.IsolatedAsyncioTestCase):
         chromium.launch = AsyncMock(side_effect=[TimeoutError(), RuntimeError("unavailable")])
         with patch.object(package_runtime, "ROOT", Path("package")), \
                 patch("browser_discovery.monotonic", side_effect=[4, 17]):
-            with self.assertRaisesRegex(BrowserDiscoveryError, "Timed out starting Microsoft Edge.*View HTML"):
+            with self.assertRaisesRegex(BrowserDiscoveryError,
+                                        r"^Timed out starting Microsoft Edge\. Retry after the browser finishes starting\.$"):
                 await launch_browser(chromium, self.api, 30)
         edge, chrome = chromium.launch.await_args_list
         self.assertEqual((edge.kwargs["timeout"], chrome.kwargs["timeout"]), (13000, 13000))
@@ -103,7 +105,7 @@ class VimeoLaunchTests(unittest.TestCase):
             with self.subTest(root=root), patch.object(package_runtime, "ROOT", root), \
                     patch("vimeo_player.playwright_driver", driver):
                 launch.reset_mock()
-                self.assertIsNone(discover_vimeo("https://vimeo.com/1", "1", Path("rendered.dump")))
+                self.assertIsNone(discover_vimeo("https://vimeo.com/1", "1"))
                 options = {"chromium_sandbox": True} if root else {}
                 self.assertEqual([call.kwargs for call in launch.await_args_list],
                                  [dict(channel=name, headless=False, **options) for name in ("chrome", "msedge")])

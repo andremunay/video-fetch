@@ -36,6 +36,28 @@ from video_fetch import Candidate, discover, discover_page, fetch, select_candid
 HLS = "application/vnd.apple.mpegurl"
 
 
+def ffmpeg_cannot_write_encrypted_hls():
+    """Return why the ffmpeg on PATH cannot write AES-128 HLS with -hls_key_info_file, or None if it can.
+
+    That needs the hls muxer and the crypto output protocol. Builds limited to
+    what the app plays, like the Mac app's LGPL ffmpeg, leave the muxer out.
+    """
+    try:
+        muxers = subprocess.run(["ffmpeg", "-hide_banner", "-muxers"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=30).stdout
+        protocols = subprocess.run(["ffmpeg", "-hide_banner", "-protocols"], capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"Could not list FFmpeg's capabilities: {error}"
+    if not any(len(fields) > 1 and "E" in fields[0] and fields[1] == "hls"
+               for fields in map(str.split, muxers.splitlines())):
+        return "This FFmpeg has no hls muxer to write the encrypted fixture"
+    _, _, outputs = protocols.partition("Output:")
+    if "crypto" not in outputs.split():
+        return "This FFmpeg has no crypto output protocol to encrypt the fixture"
+    return None
+
+
 class FixtureHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append((self.command, self.path, self.headers))
@@ -119,7 +141,7 @@ class DownloadRegressions(unittest.TestCase):
         if not find_spec("playwright"):
             self.skipTest("Requires Playwright Chromium")
         try:
-            return discover_browser(self.origin + "/watch", self.folder / "rendered.dump", timeout=9)
+            return discover_browser(self.origin + "/watch", timeout=9)
         except BrowserDiscoveryError as error:
             if "Chromium is missing" in str(error):
                 self.skipTest(str(error))
@@ -128,7 +150,7 @@ class DownloadRegressions(unittest.TestCase):
     def output(self, candidate, directory):
         folder = self.folder / directory
         folder.mkdir()
-        formats, video = download(candidate, folder)
+        formats, video, _ = download(candidate, folder)
         info = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
                                         "-of", "json", str(video)])
         streams = json.loads(info)["streams"]
@@ -227,9 +249,10 @@ class DownloadRegressions(unittest.TestCase):
                 self.assertNotIn("Video 3", log)
                 self.assertNotIn("Video 4", log)
                 self.assertEqual(set(self.counts()), {"/high/clip.mp4"})
-                folder, = (downloads / "Video Fetch").iterdir()
-                self.assertEqual((folder / "page.dump").read_bytes(), page.body)
-                self.assertEqual((folder / "video.mp4").read_bytes(), (self.assets / "high/clip.mp4").read_bytes())
+                # yt-dlp's title for the entry names the file. Nothing else is saved.
+                saved, = (downloads / "Video Fetch").iterdir()
+                self.assertEqual(saved.name, "Feature.mp4")
+                self.assertEqual(saved.read_bytes(), (self.assets / "high/clip.mp4").read_bytes())
 
     def test_r1_chunked_mp4_and_hls_fail_or_retry_the_incomplete_payload(self):
         for kind, path, member in (("MP4", "/chunk.mp4", "/chunk.mp4"),
@@ -579,9 +602,7 @@ class DownloadRegressions(unittest.TestCase):
         self.routes["/allowed.m3u8"] = (b"#EXTM3U\n#EXT-X-ENDLIST\n",)
 
         url = self.origin + page + "#position"
-        with patch("video_fetch.downloads_folder", return_value=self.folder):
-            choices, folder = discover_page(url, fetch(url))
-        self.assertIn(b"/private.m3u8", (folder / "page.dump").read_bytes())
+        choices, _ = discover_page(url, fetch(url))
         private = next(candidate for candidate in choices if candidate.label == "Private")
         self.assertEqual(self.output(private, "private")[1:], ((320, 180), True))
         for path, expected in (("/private.m3u8", None), ("/combined/index.m3u8", None),
@@ -604,8 +625,7 @@ class DownloadRegressions(unittest.TestCase):
         self.routes["/full.mp4"] = self.routes["/low/clip.mp4"]
 
         url = self.origin + page
-        with patch("video_fetch.downloads_folder", return_value=self.folder):
-            choices, _ = discover_page(url, fetch(url))
+        choices, _ = discover_page(url, fetch(url))
         choices = {candidate.label: candidate for candidate in choices}
         self.assertEqual(self.output(choices["Feature"], "feature")[1:], ((320, 180), True))
         self.assertEqual(self.output(choices["Full referrer"], "full")[1:], ((128, 72), True))
@@ -637,8 +657,7 @@ class DownloadRegressions(unittest.TestCase):
         self.routes["/combined/index.m3u8"] = child
 
         url = self.origin + page
-        with patch("video_fetch.downloads_folder", return_value=self.folder):
-            (selected,), _ = discover_page(url, fetch(url))
+        (selected,), _ = discover_page(url, fetch(url))
         self.assertEqual(self.output(selected, "master")[1:], ((320, 180), True))
         for path in ("/child.m3u8", "/combined/index.m3u8"):
             self.assertEqual([headers.get("Referer") for method, req, headers in self.server.requests
@@ -857,6 +876,8 @@ class DownloadRegressions(unittest.TestCase):
         self.assertNotIn("/preview-high", self.counts())
 
     def test_r9_encrypted_vod_keeps_key_headers_on_the_exact_request(self):
+        if reason := ffmpeg_cannot_write_encrypted_hls():
+            self.skipTest(reason)
         key = bytes(range(16))
         key_file = self.folder / "key.bin"
         key_file.write_bytes(key)

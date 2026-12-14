@@ -21,7 +21,8 @@ import package_runtime
 from progress_events import report
 from playback import Playback, header_referrer_policy, meta_referrer_policy, origin
 from video_fetch import (AD_FILENAME_STEMS, AD_MEDIA_EXTENSIONS, AD_PATH_COMPONENTS, Candidate, GENERIC_TYPES,
-                         MEDIA_TYPES, SNIFF_BYTES, discover, display_label, http_url, resolve_url, resource_url, sniff_media)
+                         MEDIA_TYPES, SNIFF_BYTES, discover, display_label, http_url, page_title, resolve_url,
+                         resource_url, sniff_media)
 
 
 DISCOVERY_TIMEOUT = 30
@@ -792,6 +793,7 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
     replies = {}
     parent_sessions = {}
     starting = {}
+    launching = {}
     observed_requests = set()
     paused_requests = {}
     session_targets = {}
@@ -820,7 +822,7 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
         task.add_done_callback(pending.discard)
         return task
 
-    async def send(session, method, params):
+    async def send(session, method, params, queued=None):
         command = next(command_ids)
         reply = asyncio.get_running_loop().create_future()
         replies[command] = reply
@@ -830,6 +832,8 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
                 await send(parent, "Target.sendMessageToTarget", envelope)
             else:
                 await client.send("Target.sendMessageToTarget", envelope)
+            if queued is not None and not queued.done():
+                queued.set_result(None)  # The browser holds the command for the target.
             return await asyncio.wait_for(reply, REQUEST_GRACE)
         except (browser_error, asyncio.TimeoutError):
             return None  # The worker may have terminated.
@@ -838,13 +842,17 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
 
     network_options = {"maxTotalBufferSize": MAX_MANIFEST_BYTES * 4, "maxResourceBufferSize": MAX_MANIFEST_BYTES}
 
-    async def attach(target):
-        with suppress(browser_error, asyncio.TimeoutError):
-            attached = await asyncio.wait_for(
-                client.send("Target.attachToTarget", {"targetId": target, "flatten": False}), REQUEST_GRACE,
-            )
-            session_targets[attached["sessionId"]] = target
-            await send(attached["sessionId"], "Network.enable", network_options)
+    async def attach(target, queued=None):
+        try:
+            with suppress(browser_error, asyncio.TimeoutError):
+                attached = await asyncio.wait_for(
+                    client.send("Target.attachToTarget", {"targetId": target, "flatten": False}), REQUEST_GRACE,
+                )
+                session_targets[attached["sessionId"]] = target
+                await send(attached["sessionId"], "Network.enable", network_options, queued)
+        finally:
+            if queued is not None and not queued.done():
+                queued.set_result(None)
 
     def created(event):
         info = event["targetInfo"]
@@ -852,7 +860,16 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
         target_urls[info["targetId"]] = info["url"]
         if block_ad and info["type"] in {"iframe", "service_worker"}:
             return  # The startup-paused session enables network observation.
-        task = schedule(attach(info["targetId"]))
+        queued = None
+        if info["type"] == "worker":
+            # Playwright resumes a new dedicated worker as soon as its main
+            # script arrives, before another CDP client can enable Network on
+            # it. continue_request holds that script until this session's
+            # Network.enable is queued, so it reaches the worker first.
+            queued = asyncio.get_running_loop().create_future()
+            launching[queued] = {info.get("parentId"), info.get("parentFrameId")} - {None}
+            queued.add_done_callback(launching.pop)
+        task = schedule(attach(info["targetId"], queued))
         starting[task] = info.get("parentFrameId") or info["targetId"]
         task.add_done_callback(starting.pop)
 
@@ -1009,6 +1026,14 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
                 return
             if not media.discovery_finished:
                 redirect_chains[event["requestId"]] = ((*previous, url), explicit)
+        if not media.discovery_finished and event["resourceType"] == "Other":
+            # A dedicated worker's main script (classic or module) is "Other"
+            # and comes from its parent frame, or from its parent worker.
+            # Until a worker answers it is not running, so its attach cannot
+            # finish; release the script once observation is queued.
+            launches = [queued for queued, parents in launching.items() if event.get("frameId") in parents]
+            if launches:
+                await asyncio.wait(launches, timeout=REQUEST_GRACE)
         if media.discovery_finished or event["resourceType"] not in {"Fetch", "XHR"}:
             with suppress(browser_error):
                 await network.send("Fetch.continueRequest", {"requestId": event["requestId"]})
@@ -1095,7 +1120,7 @@ async def observe_workers(context, page, media, mark_worker, worker_mp4, observe
 
         client.on("Target.attachedToTarget", watch_target)
         await client.send("Target.setAutoAttach", watch_workers)
-    patterns = [{}] if block_ad else [{"resourceType": kind} for kind in ("Fetch", "XHR")]
+    patterns = [{}] if block_ad else [{"resourceType": kind} for kind in ("Fetch", "XHR", "Other")]
     await network.send("Fetch.enable", {"patterns": patterns})
 
 
@@ -1277,13 +1302,20 @@ async def playwright_driver(api):
             await asyncio.wait([startup], timeout=0.5)
 
 
+def installed_browsers():
+    """Return the installed browser channels the package tries, in order."""
+    channels = (("msedge", "Microsoft Edge"), ("chrome", "Google Chrome"))
+    # Chrome is the more common browser on a Mac; Windows always includes Edge.
+    return channels[::-1] if package_runtime.MAC_APP else channels
+
+
 async def launch_browser(chromium, api, deadline):
     if package_runtime.ROOT:
         timed_out = []
-        channels = (("msedge", "Microsoft Edge"), ("chrome", "Google Chrome"))
+        channels = installed_browsers()
         for index, (channel, name) in enumerate(channels):
             # A cold start can take several seconds. Share the remaining discovery
-            # time, returning any unused Edge budget to Chrome.
+            # time, returning any unused budget of the first browser to the second.
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError
@@ -1300,9 +1332,8 @@ async def launch_browser(chromium, api, deadline):
         if timed_out:
             message = f"Timed out starting {' and '.join(timed_out)}. Retry after the browser finishes starting."
         else:
-            message = "Install or repair Microsoft Edge or Google Chrome, then retry."
-        raise BrowserDiscoveryError(f"{message} Choose View HTML to open the saved original page.",
-                                    failure="unexpected" if timed_out else "browser-missing")
+            message = f"Install or repair {' or '.join(name for _, name in channels)}, then retry."
+        raise BrowserDiscoveryError(message, failure="unexpected" if timed_out else "browser-missing")
 
     try:
         browser = await chromium.launch()
@@ -1317,7 +1348,7 @@ async def launch_browser(chromium, api, deadline):
     return browser
 
 
-async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_filter=None, retain=None):
+async def browser_session(url, timeout, playwright_api, *, ad_filter=None, retain=None):
     media = ObservedMedia(ad_filter)
     driver = AsyncExitStack()
     browser = page = context = None
@@ -1535,7 +1566,8 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
     async def scan():
         nonlocal browser, page, context, rendered_html, stage
         playwright = await driver.enter_async_context(playwright_driver(playwright_api))
-        stage = "launching Microsoft Edge or Google Chrome" if package_runtime.ROOT else "launching Chromium"
+        stage = (f"launching {' or '.join(name for _, name in installed_browsers())}" if package_runtime.ROOT
+                 else "launching Chromium")
         browser = await launch_browser(playwright.chromium, playwright_api, deadline)
         stage = "setting up browser observation"
         context = await browser.new_context()
@@ -1604,7 +1636,7 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
                     }""")
                     documents_ready &= ready
                     if frame == page.main_frame and frame.url != "about:blank":
-                        rendered_html = html
+                        rendered_html = html  # Read for its title only. Nothing is saved.
                     ancestor = frame
                     policy = document_policies.get(frame) or playback.referrer_policy
                     if document_url.startswith("about:") and frame.parent_frame:
@@ -1730,7 +1762,11 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
             return replace(item, playback=context or playback, browser_mp4=browser_mp4,
                            label=item.label or label,
                            alternatives=tuple(with_context(option) for option in item.alternatives))
-        results = [with_context(item) for item in candidates]
+        title = page_title(rendered_html) if rendered_html else ""
+
+        def with_title(item):
+            return replace(item, page_title=title, alternatives=tuple(with_title(option) for option in item.alternatives))
+        results = [with_title(with_context(item)) for item in candidates]
         if options & browser_sources.keys():
             # Keep request filtering active while the chooser or yt-dlp owns
             # the session. Discovery has finished collecting its snapshots.
@@ -1740,44 +1776,21 @@ async def browser_session(url, rendered_path, timeout, playwright_api, *, ad_fil
         return results
     finally:
         try:
-            if page and page.url != "about:blank":
-                with suppress(asyncio.TimeoutError, browser_error):
-                    rendered_html = await asyncio.wait_for(page.content(), 1)
-            if rendered_html is not None:
-                save_rendered(rendered_html, rendered_path)
+            if retained:
+                await retain(retained)
         finally:
+            player_tasks = {task for source in browser_sources.values() for task in (source.player, source.title)}
+            for task in pending | set(header_tasks.values()) | player_tasks:
+                task.cancel()
             try:
-                if retained:
-                    await retain(retained)
+                if browser:
+                    with suppress(asyncio.TimeoutError, browser_error):
+                        await asyncio.wait_for(browser.close(), 1)
             finally:
-                player_tasks = {task for source in browser_sources.values() for task in (source.player, source.title)}
-                for task in pending | set(header_tasks.values()) | player_tasks:
-                    task.cancel()
-                try:
-                    if browser:
-                        with suppress(asyncio.TimeoutError, browser_error):
-                            await asyncio.wait_for(browser.close(), 1)
-                finally:
-                    await driver.aclose()
+                await driver.aclose()
 
 
-def save_rendered(html, path):
-    # JavaScript strings may contain lone UTF-16 surrogates.
-    data = re.sub(r"[\ud800-\udfff]", "\ufffd", html).encode("utf-8")
-    temporary = path.with_name(path.name + ".tmp")
-    try:
-        temporary.write_bytes(data)
-        temporary.replace(path)
-    except OSError as error:
-        report("note", f"Could not save {path.name}: {error}")
-    else:
-        report("rendered", f"Rendered HTML: {path}", path=str(path))
-    finally:
-        with suppress(OSError):
-            temporary.unlink(missing_ok=True)
-
-
-def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT, *, ad_filter=None) -> list[Candidate]:
+def discover_browser(url: str, timeout=DISCOVERY_TIMEOUT, *, ad_filter=None) -> list[Candidate]:
     try:
         import playwright.async_api as playwright_api
     except ImportError as error:
@@ -1788,7 +1801,7 @@ def discover_browser(url: str, rendered_path: Path, timeout=DISCOVERY_TIMEOUT, *
         ) from error
     try:
         return discover_in_session(lambda retain: browser_session(
-            url, rendered_path, timeout, playwright_api, ad_filter=ad_filter, retain=retain))
+            url, timeout, playwright_api, ad_filter=ad_filter, retain=retain))
     except BrowserDiscoveryError:
         raise
     except Exception as error:

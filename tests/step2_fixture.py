@@ -133,7 +133,7 @@ def parse_args(argv=None):
 def describe(server):
     origin = server.origin
     return [f"Player: {origin}/watch", f"Expected master: {origin}{server.master}",
-            f"Expected page.dump SHA-256: {sha256(WATCH_HTML).hexdigest()}", f"No media: {origin}/no-media"]
+            f"Expected page SHA-256: {sha256(WATCH_HTML).hexdigest()}", f"No media: {origin}/no-media"]
 
 
 if __name__ == "__main__":

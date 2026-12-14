@@ -145,7 +145,7 @@ def parse_args(argv=None):
 
 
 def describe(server):
-    return [f"{server.origin}{path}  page.dump SHA-256 {sha256(body).hexdigest()}"
+    return [f"{server.origin}{path}  page SHA-256 {sha256(body).hexdigest()}"
             for path, body in (("/watch", WATCH), ("/choice", server.choice), ("/recover", RECOVERY))]
 
 

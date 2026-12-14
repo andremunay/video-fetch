@@ -102,12 +102,13 @@ class ProgressEventsTests(unittest.TestCase):
                 raise package_runtime.MissingComponent(
                     f"The packaged {name}.exe is missing. Repair or reinstall Video Fetch.")
 
-            with patch.object(video_fetch, "create_run_folder", return_value=Path(folder)), \
+            with patch.object(video_fetch, "downloads_folder", return_value=Path(folder)), \
                     patch.object(package_runtime, "tool", side_effect=missing):
                 self.assertEqual(run(origin + "/direct.mp4"), 1)
             self.assertEqual(self.events[-1]["code"], "dependency-missing")
             self.assertIn("Repair or reinstall Video Fetch", self.events[-1]["message"])
             self.assertTrue(any(event.get("input") == "direct media" for event in self.events))
+            self.assertEqual(list((Path(folder) / "Video Fetch").iterdir()), [])
 
     def test_downloader_exits_with_final_diagnostic_while_descendant_holds_pipe(self):
         with TemporaryDirectory() as work:
@@ -265,12 +266,15 @@ class WindowWorkerTests(unittest.TestCase):
 
     def fixture_worker(self, script, url="fixture"):
         import progress_window
+        import run_session
 
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         path = Path(temporary.name) / "worker.py"
         path.write_text(dedent(script), encoding="utf-8")
-        with patch.object(progress_window, "__file__", str(path)):
+        # The window's RunWorker is the shared one, which starts its own module as the worker.
+        self.assertIs(progress_window.RunWorker, run_session.RunWorker)
+        with patch.object(run_session, "__file__", str(path)):
             worker = progress_window.RunWorker(url)
         self.addCleanup(worker.stop)
         return worker
@@ -289,7 +293,8 @@ class WindowWorkerTests(unittest.TestCase):
         return not win32_ui.user32.GetWindowLongW(control.hwnd, -16) & win32_ui.ES_READONLY
 
     def test_bad_live_worker_is_stopped_and_controls_recover(self):
-        for bad_line in ("not JSON", "[]", '{"kind":"html","message":"missing file path"}'):
+        for bad_line in ("not JSON", "[]", '{"kind":"html","message":"no longer an event","path":"page.dump"}',
+                         '{"kind":"success","message":"missing file path"}'):
             with self.subTest(line=bad_line):
                 window = self.window()
                 worker = self.fixture_worker(f"import time; input(); print({bad_line!r},flush=True); time.sleep(20)")
@@ -316,7 +321,9 @@ class WindowWorkerTests(unittest.TestCase):
         for event in (None, 123, {}, {"kind": []}, {"kind": "exit", "status": 0},
                       {"kind": "note"}, {"kind": "note", "message": 7},
                       {"kind": "stage", "stage": []}, {"kind": "folder", "folder": None},
-                      {"kind": "rendered", "path": 1}, {"kind": "success", "path": "bad\x00path"},
+                      {"kind": "folder", "folder": "C:\\Users\\fixture\\Downloads\\Video Fetch"},
+                      {"kind": "html", "path": "page.dump"}, {"kind": "rendered", "path": "rendered.dump"},
+                      {"kind": "success", "path": "bad\x00path"},
                       {"kind": "choices", "titles": []}, {"kind": "choices", "titles": ["ok", 3]},
                       {"kind": "stage", "stage": "\ud800"},
                       {"kind": "transfer", "stage": "Video", "percent": False, "finished": False},
@@ -324,7 +331,7 @@ class WindowWorkerTests(unittest.TestCase):
                       {"kind": "transfer", "stage": "Video", "percent": None, "finished": "false"},
                       {"kind": "transfer", "stage": "Video", "finished": False},
                       {"kind": "error", "code": "not-a-code"}, {"kind": "error", "code": 7},
-                      {"kind": "note", "code": "network"}, {"kind": "note", "input": "page"},
+                      {"kind": "note", "code": "network"}, {"kind": "note", "input": "invalid"},
                       {"kind": "success", "path": "video.mp4", "formats": 7}):
             if isinstance(event, dict) and event.get("kind") not in ("note", "exit"):
                 event["message"] = ""
@@ -334,6 +341,9 @@ class WindowWorkerTests(unittest.TestCase):
                 worker_event(json.dumps(event))
         for valid in ({"kind": "error", "message": "x", "code": "no-media"},
                       {"kind": "note", "message": "x", "input": "direct media"},
+                      {"kind": "note", "message": "x", "input": "page"},
+                      {"kind": "folder", "message": "",
+                       "folder": str(Path.home() / "Downloads" / "Video Fetch" / ".video-fetch-a1b2")},
                       {"kind": "success", "message": "x", "path": "video.mp4", "formats": "450"}):
             self.assertEqual(worker_event(json.dumps(valid)), valid)
 
@@ -371,47 +381,40 @@ class WindowWorkerTests(unittest.TestCase):
                 self.assertIsNone(window.discovering_since)
                 self.assertEqual(window.elapsed.text(), "")
 
-    def test_cancel_at_dump_publication_boundaries(self):
+    def test_cancel_removes_the_work_folder_and_its_partial_download(self):
         import video_fetch
 
-        body = b"<html>complete HTML</html>"
-        for published in (False, True):
-            with self.subTest(published=published), TemporaryDirectory() as work:
-                worker = self.fixture_worker(f"""\
-                    import json, sys, time
-                    from pathlib import Path
-                    sys.path.insert(0, {str(Path(video_fetch.__file__).parent)!r})
-                    import video_fetch
-                    folder = Path(json.loads(input()))
-                    video_fetch.create_run_folder = lambda: folder
-                    write = Path.write_bytes
-
-                    def partial_write(path, data):
-                        write(path, data[:6])
-                        print(json.dumps({{"kind": "note", "message": "partial"}}), flush=True)
-                        time.sleep(20)
-
-                    if not {published}:
-                        Path.write_bytes = partial_write
-                    video_fetch.save_dump({body!r})
-                    print(json.dumps({{"kind": "note", "message": "published"}}), flush=True)
-                    time.sleep(20)
-                    """, url=work)
-                window = self.window()
-                window.active = worker
-                window.folder = Path(work)
-                event = worker.events.get(timeout=5)
-                self.assertEqual(event["message"], "published" if published else "partial")
-                window.interrupt()
-                terminal, = self.events_to_exit(worker)
-                window.finish(terminal["status"])
-                self.assertEqual(window.view.enabled(), published)
-                self.assertIn("Cancelled", window.status.text())
-                if published:
-                    self.assertEqual(window.html.read_bytes(), body)
-                else:
-                    self.assertIsNone(window.html)
-                    self.assertFalse((Path(work) / "page.dump").exists())
+        with TemporaryDirectory() as downloads:
+            worker = self.fixture_worker(f"""\
+                import json, sys, time
+                from pathlib import Path
+                sys.path.insert(0, {str(Path(video_fetch.__file__).parent)!r})
+                from progress_events import event_sink
+                import video_fetch
+                event_sink.set(lambda event: print(json.dumps(event), flush=True))
+                video_fetch.downloads_folder = lambda: Path(json.loads(input()))
+                folder = video_fetch.create_work_folder()
+                (folder / "video.f137.mp4.part").write_bytes(b"partial")
+                print(json.dumps({{"kind": "note", "message": "transferring"}}), flush=True)
+                time.sleep(20)
+                """, url=downloads)
+            window = self.window()
+            window.active = worker
+            folder = worker.events.get(timeout=10)
+            self.assertEqual(folder["kind"], "folder")
+            window.show(folder)
+            self.assertEqual(worker.events.get(timeout=10)["message"], "transferring")
+            work = Path(folder["folder"])
+            self.assertTrue((work / "video.f137.mp4.part").is_file())
+            self.assertFalse(window.location.visible())  # The hidden work folder is never shown.
+            window.interrupt()
+            terminal, = self.events_to_exit(worker)
+            window.finish(terminal["status"])
+            self.assertIn("Cancelled", window.status.text())
+            self.assertFalse(window.open.enabled())
+            self.assertFalse(window.open_video.enabled())
+            self.assertFalse(work.exists())
+            self.assertEqual(list((Path(downloads) / "Video Fetch").iterdir()), [])
 
     def test_window_keeps_transfer_boundaries_and_shows_success_only_after_exit(self):
         window = self.window()
@@ -487,11 +490,13 @@ class FirstDownloadWindowTests(unittest.TestCase):
         return window
 
     def run_folder(self, *names):
+        """Return a stand-in for Downloads/Video Fetch holding the named videos."""
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        folder = Path(temporary.name)
+        folder = Path(temporary.name) / "Video Fetch"
+        folder.mkdir()
         for name in names:
-            (folder / name).write_bytes(b"<html>original</html>" if name.endswith(".dump") else b"video")
+            (folder / name).write_bytes(b"video")
         return folder
 
     def test_each_failure_code_has_a_plain_next_action(self):
@@ -502,7 +507,7 @@ class FirstDownloadWindowTests(unittest.TestCase):
         expected = {
             "invalid-url": "Check that the link is complete and try again.",
             "browser-missing": "Install or repair Microsoft Edge or Google Chrome, then try again.",
-            "no-media": "This page has no downloadable video. Choose View HTML to see what was saved.",
+            "no-media": "This page has no downloadable video Video Fetch can find.",
         }
         for code in ERROR_CODES:
             with self.subTest(code=code):
@@ -523,12 +528,14 @@ class FirstDownloadWindowTests(unittest.TestCase):
                 self.assertEqual(window.status.text(), f"Failed · Browser discovery. {next_action(code)}")
 
     def test_open_video_and_folder_follow_only_a_verified_success(self):
-        folder = self.run_folder("page.dump", "video.mp4")
-        video = folder / "video.mp4"
+        folder = self.run_folder("Main feature.mp4")
+        video = folder / "Main feature.mp4"
         window = self.window()
         self.assertFalse(window.open_video.enabled())
         self.assertFalse(window.open.enabled())
-        window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump")})
+        window.show({"kind": "note", "message": "Final URL", "input": "page"})
+        window.show({"kind": "folder", "message": "", "folder": str(folder / ".video-fetch-x")})
+        self.assertFalse(window.location.visible())
         window.show({"kind": "success", "message": f"Selected formats: 450\nSaved video: {video}", "path": str(video),
                      "formats": "450"})
         self.assertFalse(window.open_video.enabled())
@@ -540,10 +547,16 @@ class FirstDownloadWindowTests(unittest.TestCase):
         self.assertTrue(window.location.visible())
         self.assertEqual(window.format.text(), "450")
         self.assertTrue(window.open_video.focused())
-        with patch("os.startfile") as start:
+        with patch("os.startfile") as start, patch("subprocess.Popen") as popen:
             window.open_saved_video()
             window.open_folder()
-        self.assertEqual(start.call_args_list, [((video,),), ((folder,),)])
+        start.assert_called_once_with(video)
+        # Open folder shows the saved video selected in the system's File Explorer, named by full path.
+        explorer = os.path.join(os.environ["SystemRoot"], "explorer.exe")
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args, (f'"{explorer}" /select,"{video}"',))
+        self.assertEqual(os.path.normcase(popen.call_args.kwargs["executable"]), os.path.normcase(explorer))
+        self.assertTrue(os.path.isfile(popen.call_args.kwargs["executable"]))
 
         for status, stage, events in (
                 (1, "Page retrieval", [{"kind": "error", "message": "Download failed", "code": "download-failed"}]),
@@ -551,41 +564,38 @@ class FirstDownloadWindowTests(unittest.TestCase):
                                             {"kind": "success", "message": "", "path": str(video)}])):
             with self.subTest(status=status):
                 window = self.window()
-                window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump"),
-                             "stage": "Page retrieval"})
+                window.show({"kind": "stage", "message": "", "stage": "Page retrieval"})
+                window.show({"kind": "folder", "message": "", "folder": str(folder / ".video-fetch-x")})
                 for event in events:
                     window.show(event)
                 window.finish(status)
                 self.assertFalse(window.open_video.enabled())
-                self.assertTrue(window.open.enabled())
-                self.assertEqual(window.location_label.text(), "Run folder")
-                self.assertEqual(window.location.text(), str(folder))
+                self.assertFalse(window.open.enabled())
+                self.assertFalse(window.location.visible())
                 # The summary reports the same result as the window.
                 self.assertTrue(window.status.text().startswith(f"Failed · {stage}."))
                 summary = window.support_text()
                 self.assertIn("Outcome: Failed", summary)
                 self.assertIn(f"Failed stage: {stage}", summary)
 
-    def test_details_keep_the_original_html_after_discovery_failure(self):
-        folder = self.run_folder("page.dump", "rendered.dump")
-        window = self.window()
-        self.assertFalse(window.view.visible())
-        window.show({"kind": "folder", "message": "", "folder": str(folder)})
+    def test_no_media_focuses_the_support_summary_and_details_show_only_the_format(self):
+        window = self.window(show=True)
+        window.show({"kind": "note", "message": "Final URL", "input": "page"})
         window.show({"kind": "stage", "message": "", "stage": "Browser discovery"})
         window.show({"kind": "error", "message": "Browser discovery failed: No HLS or MP4 source found.",
                      "code": "no-media"})
         window.finish(1)
-        self.assertTrue(window.details_open)
-        self.assertEqual(window.details.text(), "Hide d&etails")
-        self.assertTrue(window.view.visible() and window.view.enabled())
-        self.assertTrue(window.rendered_view.visible() and window.rendered_view.enabled())
-        self.assertEqual(window.html, folder / "page.dump")
-        self.assertTrue(window.view.focused())
-        with patch("subprocess.Popen") as popen:
-            window.view_html(window.html)
-        popen.assert_called_once_with(["notepad.exe", str(folder / "page.dump")])
+        self.assertEqual(window.status.text(),
+                         "Failed · Browser discovery. This page has no downloadable video Video Fetch can find.")
+        self.assertFalse(window.details_open)
+        self.assertTrue(window.copy_summary.focused())
+        self.assertFalse(window.open.enabled())
+        self.assertFalse(hasattr(window, "view") or hasattr(window, "rendered_view"))
         window.toggle_details()
-        self.assertFalse(window.view.visible())
+        self.assertTrue(window.format.visible() and window.format_label.visible())
+        self.assertEqual(window.details.text(), "Hide d&etails")
+        window.toggle_details()
+        self.assertFalse(window.format.visible())
         self.assertEqual(window.details.text(), "Show d&etails")
 
     def test_support_summary_omits_tokens_paths_queries_and_the_profile(self):
@@ -605,16 +615,17 @@ class FirstDownloadWindowTests(unittest.TestCase):
             "Site host: localhost.example",
         ])
 
-        folder = self.run_folder("page.dump")
+        folder = self.run_folder()
         window = self.window()
         window.submitted = f"http://127.0.0.1:8765/no-video?token={self.TOKEN}"
-        window.show({"kind": "html", "message": f"Saved HTML: {folder / 'page.dump'}", "path": str(folder / "page.dump")})
+        window.show({"kind": "note", "message": f"Final URL: {window.submitted}", "input": "page"})
+        window.show({"kind": "folder", "message": "", "folder": str(folder / ".video-fetch-x")})
         window.show({"kind": "stage", "message": f"Fetching {window.submitted} {profile}", "stage": "Browser discovery"})
         window.show({"kind": "error", "message": f"Browser discovery failed for {window.submitted}", "code": "no-media"})
         window.finish(1)
         self.assertTrue(window.copy_summary.enabled())
         summary = window.support_text()
-        for private in (self.TOKEN, "token", "no-video", "?", "8765", profile, str(folder), "page.dump",
+        for private in (self.TOKEN, "token", "no-video", "?", "8765", profile, str(folder), ".video-fetch",
                         os.environ.get("USERNAME", "fixture-user")):
             self.assertNotIn(private, summary)
         self.assertIn("Outcome: Failed", summary)
@@ -810,7 +821,7 @@ class FirstDownloadWindowTests(unittest.TestCase):
         self.assertFalse(window.history.focused())
         self.assertTrue(win32_ui.user32.IsChild(window.hwnd, win32_ui.user32.GetFocus()))
 
-    def test_retry_keys_continue_cancel_and_retained_rendered_preference(self):
+    def test_retry_keys_continue_and_cancel(self):
         window = self.window(show=True)
         event = {"kind": "retry", "message": "A Play request was filtered", "allow_continue": True}
 
@@ -840,15 +851,11 @@ class FirstDownloadWindowTests(unittest.TestCase):
         window.interrupt()
         window.active.stop.assert_called_once()
         self.assertFalse(window.awaiting_retry)
-        with TemporaryDirectory() as temp:
-            window.folder = Path(temp)
-            for name in ("page.dump", "rendered.dump", "rendered-retry.dump"):
-                (window.folder / name).touch()
-            window.finish(1)
-            self.assertEqual(window.rendered.name, "rendered-retry.dump")
-            self.assertEqual(window.html.name, "page.dump")
-            self.assertFalse(window.continue_titles.visible())
-            self.assertTrue(window.url.focused())
+        window.finish(1)
+        self.assertIn("Cancelled", window.status.text())
+        self.assertFalse(window.open.enabled())
+        self.assertFalse(window.continue_titles.visible())
+        self.assertTrue(window.url.focused())
 
     @staticmethod
     def client_span(window, control):
@@ -895,25 +902,25 @@ class FirstDownloadWindowTests(unittest.TestCase):
         original = win32_ui.message_font
 
         def enlarged(dpi, *, bold=False, scale=1.0):
-            return original(dpi, bold=bold, scale=scale * 1.5)
+            return original(dpi, bold=bold, scale=scale * 1.75)
 
-        folder = self.run_folder("page.dump")
-        # 150% Text size on a 1366x768 screen at 144 DPI, with a 708-pixel work area.
+        # 175% Text size on a 1366x768 screen at 144 DPI, with a 708-pixel work area.
         with patch.object(win32_ui, "message_font", enlarged), \
                 patch.object(win32_ui, "work_area", return_value=win32_ui.w.RECT(0, 0, 1366, 708)):
             window = self.window(show=True)
             window.dpi = 144
             window.apply_fonts(resize=False)
             window.initial_size()
-            window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump")})
             window.show({"kind": "stage", "message": "", "stage": "Browser discovery"})
             window.show({"kind": "error", "message": "No video", "code": "no-media"})
             window.finish(1)
+            window.toggle_details(open_=True)
+            window.focus_control(window.copy_summary)
             _, client_height = win32_ui.client_size(window.hwnd)
             self.assertGreater(window.required_height, client_height)
             self.assertTrue(vertical_scroll_bar(window))
-            self.assertTrue(window.view.focused())
-            top, bottom = self.client_span(window, window.view)
+            self.assertTrue(window.copy_summary.focused())
+            top, bottom = self.client_span(window, window.copy_summary)
             self.assertGreaterEqual(top, 0)
             self.assertLessEqual(bottom, client_height)
 
@@ -925,7 +932,7 @@ class FirstDownloadWindowTests(unittest.TestCase):
             self.assertLessEqual(bottom, client_height)
             window.focus_control(window.url)
             self.assertGreaterEqual(self.client_span(window, window.url_label)[0], 0)
-            window.focus_control(window.view)
+            window.focus_control(window.format)
             win32_ui.user32.SendMessageW(window.hwnd, win32_ui.WM_VSCROLL, win32_ui.SB_TOP, 0)
             self.assertEqual(window.scroll_y, 0)
             self.assertGreater(self.client_span(window, window.history)[1], client_height)
@@ -1055,12 +1062,10 @@ class FirstDownloadWindowTests(unittest.TestCase):
         self.assertIsNone(package_runtime.ROOT)  # A source checkout has no Notices button.
         window = self.window(show=True)
         self.assertIsNone(window.notices)
-        folder = self.run_folder("page.dump")
-        window.show({"kind": "html", "message": "Saved HTML", "path": str(folder / "page.dump")})
+        folder = self.run_folder()
         window.show({"kind": "retry", "message": "No video was found after filtering", "allow_continue": False})
-        self.assertTrue(window.view.enabled() and not window.view.visible())
         with patch("subprocess.Popen") as popen, patch("os.startfile") as startfile:
-            for char in "iothn":  # Notices, Continue, title list, View HTML, View rendered HTML.
+            for char in "iot":  # Notices, Continue, title list.
                 with self.subTest(key=f"Alt+{char.upper()}"):
                     self.alt_key(window, char)
                     self.assertEqual(window.callback_errors, [])
@@ -1074,8 +1079,7 @@ class FirstDownloadWindowTests(unittest.TestCase):
             # Shown controls still answer their keys.
             self.alt_key(window, "e")
             self.assertTrue(window.details_open)
-            self.alt_key(window, "h")
-            popen.assert_called_once_with(["notepad.exe", str(folder / "page.dump")])
+            self.assertTrue(window.format.visible())
 
         with patch.object(package_runtime, "ROOT", Path(folder)):
             packaged = self.window(show=True)
