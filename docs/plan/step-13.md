@@ -4,6 +4,30 @@
 
 **Depends on** Step 12 (the notarized Mac app, version 1.1.1.0). **Outcome** On a Mac with neither Google Chrome nor Microsoft Edge installed, a page whose player loads its video with scripts downloads like it does with Chrome, with nothing else to install.
 
+**Status, December 14, 2026: blocked on redistribution terms.** The build-choice gate below stopped the step before anything was staged. Both Chromium builds that Playwright 1.65.2 pins work technically, but neither clearly allows redistribution in Video Fetch. The owner decided on December 14, 2026 to mark the step blocked and keep requiring Google Chrome or Microsoft Edge on the Mac. No app, packaging or release change was made. The step can resume if Google or legal advice confirms that the headless shell may be redistributed, or if it is re-planned around an open-source Chromium build without H.264/AAC. That re-plan needs its own check with a real H.264 player, because the fixtures fetch their media before any codec check.
+
+### Gate evidence
+
+Run on the MacBook (macOS 27.2.1) from a source checkout of `8d62cca` on December 14, 2026. The CPython 3.14.6 venv had Playwright 1.65.2, and the fixtures ran on `127.0.0.1:18766`–`18768` with replayed encodes. Logs are in `~/vf-build/step13/logs/` on the Mac, starting with `GATE-SUMMARY.txt`.
+
+- **Inputs.** The wheel's registry URLs (`builds/cft/159.0.8154.6/mac-arm64/…`) redirect to Google's `chrome-for-testing-public` bucket. Each file's MD5 matched the bucket's published hash.
+
+  | Build | Zip | Unpacked | SHA-256 |
+  | --- | --- | --- | --- |
+  | Chrome for Testing, `chrome-mac-arm64.zip` | 201,252,789 bytes | 385,992 KiB | `43609676a41e29d1c7667935eb914a422eca98b2e49dcbfd6f3e9794202de12a` |
+  | Headless shell, `chrome-headless-shell-mac-arm64.zip` | 105,717,002 bytes | 211,068 KiB | `b08e7beaf02a19e2ee5ed6955f9c3853ab9176cd5bb57ba87afbb82e9f81cc29` |
+
+  Both are 159.0.8154.6 (revision `98a2592026af8d673b9fa83b626ac68bdf4ae78a`), arm64 only, declare macOS 13.0, and are signed ad hoc upstream with no Team ID.
+- **Codecs.** Installed Chrome 157.0.8103.78, Chrome for Testing and the headless shell each report `MediaSource.isTypeSupported` true for `avc1.42E01E`, `avc1.64001F`, `avc1.64000d`, `mp4a.40.2` and `avc1.64000d` with `mp4a.40.2`. Each decodes the fixture's H.264/AAC MP4 (256 × 144) and appends an H.264/AAC fragmented MP4 through Media Source Extensions (384 × 216). Only the shell reports no HEVC.
+- **Discovery.** The results were identical for the three browsers. `18768/watch`, `18766/watch` and `18767/watch` found their HLS master. `/choice` on both servers and `18767/separate` found their titles. `18766/no-media` ended with no media after 30 s. The Mux index (`https://test-streams.mux.dev/`) gave 7 HLS titles, including **Big Buck Bunny - adaptive qualities**. In the full source flow, both builds saved `18768/watch` as format 450, H.264 384 × 216 with mono AAC, and `18766/watch` as format 120, 128 × 72, checked with ffprobe.
+- **Sites, with browser discovery forced.** The results were the same for all three browsers. Facebook, Instagram, TikTok and Twitch gave MP4 candidates. YouTube, Reddit, LinkedIn, Bilibili, Dailymotion and Vimeo found no media in 30 s. X gave an HTTP error page with Chrome and Chrome for Testing, and no media with the shell. In the app's own flow none of these sites reaches `launch_browser`: each goes to its site extractor, and Vimeo goes to the Chrome/Edge player window.
+- **Terms.**
+  - **Chrome for Testing.** `chrome://terms` shows the Google Chrome and ChromeOS Additional Terms of Service, which apply the Google Terms of Service. The page carries the AVC patent notice, which limits use to personal, non-commercial use. The zip includes the Widevine CDM (`libwidevinecdm.dylib`), whose license forbids distribution without a separate agreement with Google.
+  - **Headless shell.** `LICENSE.headless_shell` holds the Chromium BSD license and third-party credits, including FFmpeg under LGPL-2.1-or-later. The shell has no Widevine, but its `ABOUT` file reads "Copyright 2026 Google LLC. All rights reserved. See the Terms of Service at chrome://terms." It is built with H.264 and AAC.
+  - **No grant found.** Neither the Chrome for Testing pages, its repository nor Playwright's browser documentation grants redistribution. Google describes Chrome for Testing as created purely for browser automation and testing.
+
+A1 to A10 were not run, because the gate stops before any implementation.
+
 ## What happens now
 
 The Mac app (1.1.1.0) finds media on scripted pages by driving an installed browser through Playwright. `browser_discovery.launch_browser` tries the `chrome` channel, then `msedge`, sharing the 30-second discovery budget between them. If neither opens, the run stops with `browser-missing` and the window says **Install or repair Google Chrome or Microsoft Edge, then try again.** (`run_session.MAC_NEXT_ACTIONS`). A Mac user without either browser cannot download from a Play-triggered page at all, even though the app already contains Playwright and its Node.js runtime. The app does not contain a browser of its own, and it never downloads one at run time.
