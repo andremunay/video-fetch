@@ -1,6 +1,6 @@
 # Microsoft Store submission for Video Fetch 1.0.0.0
 
-This packet lists what to enter in Partner Center for the first submission of Video Fetch, field by field. Owner decisions are marked **Decision** with their date. Microsoft Learn pages were read on December 7, 2026. [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app) records the package, archives and checks.
+This packet lists what to enter in Partner Center for the first submission of Video Fetch, field by field. Owner decisions are marked **Decision** with their date. Microsoft Learn pages were read on December 7, 2026. [Step 10](plan/step-10.md) records the package, archives and checks.
 
 | Identity | Value |
 | --- | --- |
@@ -94,7 +94,7 @@ Copyright (c) 2026 andremunay. Not affiliated with or endorsed by Microsoft, Goo
 
 **Privacy policy.** Answer **Yes** to whether the app accesses, collects or transmits personal information. It sends the pasted link to the site and saves page HTML that can include personal information, and Store policy 10.5.1 says Win32 products must always have a privacy policy. Privacy policy URL: `https://github.com/andremunay/video-fetch/blob/main/docs/privacy.md`. The repository must be public before submission. [Privacy policy and support info](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/support-info)
 
-**Website.** Leave blank. **Decision (owner, December 7, 2026):** leave it blank for the first submission. **Decision (owner, December 10, 2026):** do not enter `https://andremunay.com/video-fetch`. That page names the tested video sites, which the listing copy avoids (see [Listing copy and third-party sites](#listing-copy-and-third-party-sites)). See the [Step 11 record](../PLAN.md#step-11---publish-the-source-and-launch-on-andremunaycom).
+**Website.** Leave blank. **Decision (owner, December 7, 2026):** leave it blank for the first submission. **Decision (owner, December 10, 2026):** do not enter `https://andremunay.com/video-fetch`. That page names the tested video sites, which the listing copy avoids (see [Listing copy and third-party sites](#listing-copy-and-third-party-sites)). See the [Step 11 record](plan/step-11.md).
 
 **Support contact info.** `https://github.com/andremunay/video-fetch/issues`
 
@@ -169,14 +169,14 @@ Finish these steps before uploading the package to Partner Center. Certification
 
 1. Make the repository public and create the GitHub Release `v1.0.0.0` at `https://github.com/andremunay/video-fetch/releases/tag/v1.0.0.0` from the commit the MSIX was built from.
 2. Attach `Video-Fetch-1.0.0.0-x64-media-tools-sources.zip` and `Video-Fetch-1.0.0.0-x64-yt-dlp-sources.zip`, staged by `scripts/stage-windows-sources.py` from that commit. Never attach the media build directory or its `ffbuild/config.log`.
-3. List each archive's size and SHA-256 in the release notes, as `SOURCE.txt` in the package says, and in [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app). The tag stays on the build commit, whose `PLAN.md` may predate the final hashes. So the notes must name themselves, and the commit that records the final hashes, as the authoritative record.
+3. List each archive's size and SHA-256 in the release notes, as `SOURCE.txt` in the package says, and in [Step 10](plan/step-10.md). The tag stays on the build commit, whose `PLAN.md` may predate the final hashes. So the notes must name themselves, and the commit that records the final hashes, as the authoritative record.
 4. In a signed-out browser, open the release page, download both archives, compare their hashes and run `py -3 scripts/stage-windows-sources.py --output <folder> --verify-only` from a checkout of the tag.
 
 The package's `Notices\SOURCE.txt`, the license terms and this repository give the same release URL and the [GitHub Issues](https://github.com/andremunay/video-fetch/issues) fallback.
 
 ## As submitted, December 8, 2026
 
-Submission 1 used this packet's listing text, screenshot, caption, keywords and license terms unchanged. The differences are below. [Step 10](../PLAN.md#step-10---certify-and-publish-the-free-microsoft-store-app) records the certification result, the live listing and the Store install.
+Submission 1 used this packet's listing text, screenshot, caption, keywords and license terms unchanged. The differences are below. [Step 10](plan/step-10.md) records the certification result, the live listing and the Store install.
 
 - **Order.** The repository was made public, and Release `v1.0.0.0` was published and verified signed out, before the MSIX was uploaded.
 - **System requirements.** Partner Center offered no free-text field for additional system requirements, so none was entered. The package's `Windows.Desktop` 10.0.26200.0 minimum sets the supported Windows version.
