@@ -9,7 +9,8 @@ Each step's scope, verification and evidence are in its file under [docs/plan](d
 ## Active steps
 
 - [Step 13 — Ship a built-in Chromium in the Mac app](docs/plan/step-13.md) — blocked on Chromium redistribution terms
-- [Step 14 — Verify the first update and ongoing support](docs/plan/step-14.md) — planned; waits on Step 13 (blocked)
+- [Step 15 — Download from eleven more popular video sites](docs/plan/step-15.md) — planned
+- [Step 14 — Verify the first update and ongoing support](docs/plan/step-14.md) — planned; waits on Steps 13 (blocked) and 15
 
 ## Implemented steps
 
