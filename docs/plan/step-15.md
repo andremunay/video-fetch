@@ -19,7 +19,7 @@ A preliminary survey ranked the next sites by monthly visits and noted whether y
 | 12 | Pinterest | 1.22B | `Pinterest` |
 | 13 | Telegram | 848M | `telegram:embed` |
 | 14 | Kick | 316M | `kick:clip`, `kick:vod` (also `kick:live`, out of scope) |
-| 15 | Threads | 270M | No extractor; yt-dlp reports an unsupported URL |
+| 15 | Threads | 270M | No extractor; yt-dlp reports an unsupported URL. Video Fetch reads the post's own DASH master instead (below). |
 | 16 | VK Video | 230M | `vk` |
 | 17 | Snapchat | 205M | `SnapchatSpotlight` only, so it depends on the URL |
 | 18 | Internet Archive | 174M | `archive.org` |
@@ -32,36 +32,70 @@ The survey's traffic source and month are not recorded. Record them in the site 
 
 ## What should change, and why
 
-Route each site that yt-dlp recognizes to its extractor, the way Dailymotion and Bilibili are routed now, so the site's own player data decides which video it is and yt-dlp evaluates the formats it offers. Generic discovery stays the fallback for every other page and for Threads.
+Route each site that yt-dlp recognizes to its extractor, the way Dailymotion and Bilibili are routed now, so the site's own player data decides which video it is and yt-dlp evaluates the formats it offers. Threads gets a route of its own that hands yt-dlp the post's DASH master. Generic discovery stays the fallback for every other page.
 
 - **Routes.** Add host and path patterns to `site_pages.POST_PATHS` for the video page URLs a user would paste: Pinterest pins (including `pin.it` short links after redirect), public Telegram channel posts (`t.me/<channel>/<id>`), Kick clips and VODs, VK Video (`vkvideo.ru` and `vk.com/video…`), Snapchat Spotlight, Internet Archive items (`archive.org/details/<id>`), OK.ru videos, RUTUBE videos, Bluesky posts (`bsky.app/profile/<handle>/post/<id>`) and Niconico watch pages. Add host aliases for mobile and regional hosts that redirect to the same page. Live streams, channels, profiles, playlists and search pages stay out, as the [release specification](../product.md) excludes live broadcasts.
 - **Extractor restriction.** Where a site's post can hold several videos (Telegram, VK wall posts, Bluesky, Internet Archive items with several files), add it to `site_pages.POST_EXTRACTORS` so `discover_post_entries` lists its titles with `--use-extractors` and the existing title choice. Give `post_id` and `post_target` what each site needs to keep the selected video after a redirect.
 - **Snapchat.** Route only Spotlight URLs. A story or profile link keeps generic discovery. If that finds nothing, the existing no-media message applies.
-- **Threads.** yt-dlp has no Threads extractor, and this step does not write one. Run signed-out public Threads posts through generic discovery and record what it finds. If it reliably finds the post's MP4, keep it. If it finds nothing, the page needs a login, or it picks the wrong video, record the result and file a follow-up issue for a dedicated Threads route. Don't add site-specific scraping in this PR.
+- **Threads.** yt-dlp has no Threads extractor, but a signed-out Threads post page carries the post's own data, including a DASH master. Video Fetch routes Threads posts, reads that master and lets yt-dlp choose from it, following the rule to use a master when one is available. See [Threads investigation](#threads-investigation) for what this was tested on.
+  - **Route.** Add `threads.com` and `threads.net` posts (`/@<user>/post/<code>`) to `POST_PATHS`. `/share/<id>` short links and `threads.net` redirect to the canonical `threads.com/@<user>/post/<code>`, sometimes with an `xmt` query, so route on the final URL.
+  - **Page request.** Send `Accept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8` with the existing `User-Agent: Video Fetch/1` when requesting a Threads page. Without an `Accept` header, Threads returns a 0.66 MB page shell with no post data. Add the header only for Threads hosts, so other sites' responses don't change.
+  - **Post data.** Parse the page's `<script type="application/json">` blocks in memory, and pick the object whose `code` equals the post code from the URL. The page also embeds replies and other posts, each with its own `code`, so never take the first video found. `media_type` 2 is a video, and `video_dash_manifest` holds an MPD whose `BaseURL`s are absolute, signed CDN URLs. `video_versions` lists a progressive MP4 with audio, used only when there is no master. A carousel (`carousel_media`) with several videos becomes the existing title choice, one title per video item. A post with no video ends with the existing no-media message.
+  - **Download.** Give yt-dlp the master from a loopback URL, as the HLS relay does now: extend `download_video.MediaRelay` to serve an in-memory DASH manifest as `application/dash+xml` at a `.mpd` path. yt-dlp's generic MPD parser lists the formats, and the usual `-f bv*+ba/b` chooses and merges them. Media requests go straight from yt-dlp to the CDN, as they do for site extractors. The master's URLs are signed and expire (`oe=` query), so read it in the same run as the download.
+
+  The decision about [Threads quality](#threads-quality) below affects this route.
 - **Failures.** A site that requires login, is blocked in the user's region, or offers only DRM-protected formats ends with an existing failure code and a readable next action, and saves nothing. Niconico and the Russian sites may restrict access outside their regions, and the checks must record which applies.
 - **Docs.** Extend the site compatibility document with the eleven sites, their sample pages, results and credits.
 
 ## Scope and dependencies
 
 - **Prerequisite.** Step 12 is merged.
-- **This PR owns** the routes, aliases and per-site identity handling in `site_pages.py`, any changes they need in `video_fetch.py` and `download_video.py`, the unit tests, and the site compatibility document.
+- **This PR owns** the routes, aliases and per-site identity handling in `site_pages.py`; the Threads page request, post-data parser and DASH relay path in `video_fetch.py` and `download_video.py`; the unit tests and fixtures; and the site compatibility document.
 - **Unchanged.** The pinned yt-dlp version, the Windows MSIX version (1.0.0.0) and the Mac version (1.1.1.0). Packaging and release files don't change. If a site only works with a newer yt-dlp, record that and leave the update to Step 14, which owns refreshing pinned components.
 - **Step 14 owns** building, versioning and releasing these changes to existing Windows and Mac users.
-- **Step 13** (blocked) owns a built-in Chromium on the Mac. Threads results on a Mac without Chrome or Edge are not part of this step.
-- **Decisions.** Owner approval is needed for the Threads approach above, and for each sample page. Sample pages should be public posts by official accounts or of openly licensed works (for example *Big Buck Bunny* on Internet Archive), so the same title can be checked across sites.
+- **Step 13** (blocked) owns a built-in Chromium on the Mac.
+- **Sample pages.** On December 14, 2026 the owner left the choice of sample pages to the implementer and asked for simple, small ones. Use the *Wikipedia Art installation* clip (45.8 s), already used for five other sites, where it is posted: [Threads](https://www.threads.com/@wikipedia/post/DclaKNLlGqi) and [Bluesky](https://bsky.app/profile/wikipedia.org/post/3mu5g557znk2s), per the [Wikimedia credits list](https://meta.wikimedia.org/wiki/Social_media/Credits_and_attribution). For each other site, use the shortest public, on-demand video you can find from an official account or of an openly licensed work, preferably under one minute and 25 MB. Record its credit.
+- **Decisions.** The Threads approach above was investigated on December 14, 2026 at the owner's request. The [quality question](#threads-quality) still needs the owner's decision before implementation.
+
+### Threads quality
+
+Threads tailors the master to the requester. For the sample post:
+
+| Requester | Master size | Video tracks | Best |
+| --- | ---: | --- | --- |
+| `Video Fetch/1` with `Accept: text/html` | 6,184 bytes | 2 H.264 (`avc1.64001f`, `avc1.4d001e`) | 720 × 1280, 1.80 Mb/s |
+| Chromium 156 (the desktop app's browser pane), signed out | 17,181 bytes | 8 VP9 | 1080 × 1920, 3.18 Mb/s (`1643573047155277v`) |
+
+Both include the same AAC track (`1643560427156539a`). Chrome's 1080p track has the same ID Instagram gave for this clip in the existing compatibility run. The options are:
+
+- **A. Static request only.** Simple and fast, and needs no browser. Saves 720p H.264 for the sample.
+- **B. Rendered page when a browser is available.** Read the same post data from the page as Chrome or Edge renders it, in the way browser discovery already opens scripted pages, and use option A when no browser opens. Saves the full 1080p for the sample but adds a browser launch to every Threads run.
+
+Don't change the `User-Agent` to get the larger master.
 
 ## Acceptance criteria and verification
 
 | # | Observable outcome | How to verify |
 | --- | --- | --- |
-| A1 | Each supported video page URL is routed to its site extractor, and URLs that are not supported are not. | New unit tests in `tests/test_video_fetch.py` (or a new `tests/test_site_pages.py`) call `post_site` and `post_target` with a positive URL per site and alias and with negatives: a profile, a channel, a live stream, a Snapchat story and a Threads post. They return the site name for positives and `None` for negatives. |
+| A1 | Each supported video page URL is routed to its site extractor, and URLs that are not supported are not. | New unit tests in `tests/test_video_fetch.py` (or a new `tests/test_site_pages.py`) call `post_site` and `post_target` with a positive URL per site and alias, including a Threads `/share/` redirect target with an `xmt` query, and with negatives: a profile, a channel, a live stream, a Snapchat story and a Threads profile. They return the site name for positives and `None` for negatives. |
 | A2 | The existing sites and fixtures behave as before. | On Windows, `py -3 -m unittest discover -s tests` passes, apart from the two `test_ctrl_c_*` console errors that also occur on `main` in a console-less session. On the Mac from source, `test_browser_discovery`, `test_step3_regressions`, `test_video_fetch`, `test_filter_regressions`, `test_ad_filter`, `test_output_name` and `test_mac_support` pass. `git diff origin/main -- packaging` is empty. |
 | A3 | A post with several videos offers a choice, and a link to one video selects it. | A unit test with recorded `discover_post_entries` output for one multi-video site shows a title choice. For each site added to `POST_EXTRACTORS`, a live check of a multi-video post records the titles offered and the one saved. |
 | A4 | Each recognized site saves the intended video at the best offered quality on Windows. | In a signed-out Windows session, paste one public sample page per site (Pinterest, Telegram, Kick, VK Video, Snapchat Spotlight, Internet Archive, OK.ru, RUTUBE, Bluesky, Niconico) into the Windows CLI and the progress window. For each, record the URL, whether it selected automatically, asked for a choice or stopped, the format IDs, file name, duration, dimensions and audio from ffprobe. Decode the whole file and match a frame to the post. Compare the selected formats with `yt-dlp -F` for the same URL. |
 | A5 | The same pages work on a Mac. | Run the A4 pages from a source checkout on the MacBook and record the same fields. Note which runs used Chrome for browser discovery. |
-| A6 | Threads gives a recorded, readable result. | Run two signed-out public Threads video posts on Windows. Record whether generic discovery saved the post's video or which failure and next action appeared. If it failed, the follow-up issue is filed and linked from the site compatibility document. |
+| A6 | A Threads post saves its own video from the post's master at the quality the chosen [option](#threads-quality) provides. | Unit tests use a short local fixture page holding several posts' JSON, of which only the requested `code` is a video with a DASH master whose `BaseURL`s point to the step 3 fixture server. The relay serves the master as `application/dash+xml`, and the run saves the fixture's best video and audio. Further fixtures: a carousel with two videos offers both titles, a post without video ends with the no-media message, and a page with no matching `code` saves nothing. Live: paste the Threads sample, then its `/share/` link, on Windows and from the Mac source. Record the format IDs, dimensions, codecs, duration and audio, decode the whole file and match the frame at 3 s. |
 | A7 | A blocked, login-only or region-restricted page saves nothing and says why. | For any sample that fails this way, and for one Snapchat story link, record the failure code, the next action shown and that `Downloads/Video Fetch` gained no file and no `.video-fetch-` folder. |
 | A8 | The site compatibility document lists all twenty-two sites. | `docs/site-compatibility.md` has a row for each new site with its page, result, format IDs, dimensions and seconds, a note for each failure, the survey's source and month, and credits for the sample pages. |
+
+## Threads investigation
+
+Run on Windows on December 14, 2026, signed out, with yt-dlp 2026.11.23 and a script outside the repository. Nothing was saved apart from the test video.
+
+- **Sample.** `https://www.threads.com/@wikipedia/post/DclaKNLlGqi`, the *Wikipedia Art installation* clip.
+- **Without `Accept`.** Python `urllib` with Video Fetch's current headers (`User-Agent: Video Fetch/1`, `Accept-Encoding: gzip, deflate`) got HTTP 200 and 661,560 characters, with no `video_dash_manifest` and no `video_versions`.
+- **With `Accept`.** The same request with `Accept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8` got 964,609 characters with both fields. Exactly one embedded object had `code` `DclaKNLlGqi`: `media_type` 2, `has_audio` true, no carousel, and a 6,184-byte master.
+- **Download.** With the master served from `http://127.0.0.1:18790/post.mpd`, `yt-dlp -F` listed `1643560427156539a` (AAC audio only), `1643560713823177v` (360 × 640) and `1643560687156513v` (720 × 1280, H.264). `-f "bv*+ba/b"` saved `1643560687156513v+1643560427156539a`: H.264 720 × 1280 with AAC, 45.835 s, 10,662,158 bytes. `ffmpeg -f null` decoded the whole file without error, and the frame at 3 s shows the acrylic Wikipedia installation with the caption "It's Wikipedia's 25th birthday".
+- **Short links.** `https://www.threads.com/share/Dl0ZVu2wP/` redirected once to `https://www.threads.com/@wikipedia/post/DctZ8NJD63x?xmt=…`. `https://www.threads.net/@wikipedia/post/DclaKNLlGqi` and `https://www.threads.com/t/DclaKNLlGqi` redirected once to `https://www.threads.com/@wikipedia/post/DclaKNLlGqi`.
+- **Browser.** In a signed-out Chromium 156 browser pane (the Claude desktop app's, user agent `Chrome/156.0.8078.129`), the same post's JSON held the 17,181-byte VP9 master described under [Threads quality](#threads-quality). The page showed a sign-in prompt over the post but still played the video. Profile pages ask for sign-in after scrolling, so only post pages are in scope.
 
 ## Implementation notes
 
