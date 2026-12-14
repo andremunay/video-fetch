@@ -66,7 +66,7 @@ Threads tailors the master to the requester. For the sample post:
 | `Video Fetch/1` with `Accept: text/html` | 6,184 bytes | 2 H.264 (`avc1.64001f`, `avc1.4d001e`) | 720 × 1280, 1.80 Mb/s |
 | Chromium 156 (the desktop app's browser pane), signed out | 17,181 bytes | 8 VP9 | 1080 × 1920, 3.18 Mb/s (`1643573047155277v`) |
 
-Both include the same AAC track (`1643560427156539a`). Chrome's 1080p track has the same ID Instagram gave for this clip in the existing compatibility run. The options are:
+Both include the same AAC track (`1643560427156539a`). The browser's 1080p track has the same ID Instagram gave for this clip in the existing compatibility run. The options are:
 
 - **A. Static request only.** Simple and fast, and needs no browser. Saves 720p H.264 for the sample.
 - **B. Rendered page when a browser is available.** Read the same post data from the page as Chrome or Edge renders it, in the way browser discovery already opens scripted pages, and use option A when no browser opens. Saves the full 1080p for the sample but adds a browser launch to every Threads run.
