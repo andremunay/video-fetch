@@ -158,11 +158,24 @@ def open_path(path):
         raise OSError(result.stderr.strip() or f"open exited with status {result.returncode}")
 
 
+def windows_directory():
+    """Return the Windows folder from the system, not from an environment variable."""
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(260)
+    length = ctypes.windll.kernel32.GetWindowsDirectoryW(buffer, len(buffer))
+    if not 0 < length < len(buffer):
+        raise OSError("The Windows folder could not be found.")
+    return buffer.value
+
+
 def reveal_path(path):
     """Show a saved video selected in File Explorer or Finder."""
     if WINDOWS:
         # Explorer reads its own command line. Windows paths cannot contain quotes.
-        subprocess.Popen(f'explorer.exe /select,"{os.fspath(path)}"')
+        # Name it by full path so a file called explorer.exe in the working folder is never run.
+        explorer = os.path.join(windows_directory(), "explorer.exe")
+        subprocess.Popen(f'"{explorer}" /select,"{os.fspath(path)}"', executable=explorer)
         return
     if not MACOS:
         raise OSError("Showing files is supported on Windows and macOS.")

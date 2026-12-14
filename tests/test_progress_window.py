@@ -551,8 +551,12 @@ class FirstDownloadWindowTests(unittest.TestCase):
             window.open_saved_video()
             window.open_folder()
         start.assert_called_once_with(video)
-        # Open folder shows the saved video selected in File Explorer.
-        popen.assert_called_once_with(f'explorer.exe /select,"{video}"')
+        # Open folder shows the saved video selected in the system's File Explorer, named by full path.
+        explorer = os.path.join(os.environ["SystemRoot"], "explorer.exe")
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args, (f'"{explorer}" /select,"{video}"',))
+        self.assertEqual(os.path.normcase(popen.call_args.kwargs["executable"]), os.path.normcase(explorer))
+        self.assertTrue(os.path.isfile(popen.call_args.kwargs["executable"]))
 
         for status, stage, events in (
                 (1, "Page retrieval", [{"kind": "error", "message": "Download failed", "code": "download-failed"}]),
