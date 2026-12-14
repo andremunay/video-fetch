@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--choose", type=int, default=0, help="title number to choose, from 0")
     parser.add_argument("--choose-title", help="choose the first title containing this text instead")
     parser.add_argument("--when", choices=("transfer", "browser"), default="transfer")
+    parser.add_argument("--timeout", type=float, default=240,
+                        help="seconds to wait for the run; the licensed sample can need 900")
     args = parser.parse_args()
     resources = args.app.resolve() / "Contents" / "Resources"
     sys.path.insert(0, str(resources / "app"))
@@ -64,7 +66,7 @@ def main():
     stopped_at = None
     video = None
     status = None
-    deadline = monotonic() + 240
+    deadline = monotonic() + args.timeout
     try:
         while monotonic() < deadline:
             try:
@@ -99,7 +101,7 @@ def main():
                 status = event["status"]
                 break
         else:
-            print(json.dumps({"failed": "The run did not finish within four minutes"}), flush=True)
+            print(json.dumps({"failed": f"The run did not finish within {args.timeout:g} seconds"}), flush=True)
             return 1
     finally:
         worker.stop()
