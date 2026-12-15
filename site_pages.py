@@ -22,7 +22,8 @@ POST_PATHS = {
     "dailymotion.com": ("Dailymotion", r"/video/[A-Za-z0-9]+(?:_[^/]+)?"),
     "vimeo.com": ("Vimeo", r"/(?:\d+(?:/[a-fA-F0-9]+)?|channels/[\w-]+/\d+|groups/[\w-]+/videos/\d+)"),
     "player.vimeo.com": ("Vimeo", r"/video/\d+"),
-    "pinterest.com": ("Pinterest", r"/pin/(?:[\w-]+--)?\d+"),
+    # pin.it share links open /pin/<id>/sent/?invite_code=..., which the Pinterest extractor also accepts.
+    "pinterest.com": ("Pinterest", r"/pin/(?:[\w-]+--)?\d+(?:/sent)?"),
     # A public channel's post. Usernames have 5 to 32 letters, digits and underscores.
     "t.me": ("Telegram", r"/[A-Za-z]\w{3,31}/\d+"),
     "kick.com": ("Kick", r"/[\w-]+/(?:clips/clip_[\w-]+|videos/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})"),
@@ -83,7 +84,7 @@ def post_id(site, url):
     if site == "Internet Archive" and len(path) > 1:
         return path[1]  # The item. A path below it names one of its files.
     if site == "Pinterest":
-        return path[-1].rpartition("--")[2]
+        return path[1].rpartition("--")[2]  # The pin, also when a share link adds /sent.
     return path[-1]
 
 
@@ -237,11 +238,14 @@ def threads_code(url):
     return path[2] if len(path) >= 3 and path[1] == "post" else ""
 
 
-def threads_post(blocks, code):
+def threads_post(blocks, code, source):
     """Return the post whose code is code, or None.
 
     The page also embeds replies and other posts, each with its own code, so
-    the first video on the page is not necessarily this post's.
+    the first video on the page is not necessarily this post's. It can also
+    embed copies of the post without media data, so a copy is complete only
+    when source(video) gives a usable source for one of its videos. Without a
+    complete copy, return the first one found.
     """
     found = None
     for block in blocks:
@@ -255,7 +259,7 @@ def threads_post(blocks, code):
                 pending.extend(reversed(node))
             elif isinstance(node, dict):
                 if code and node.get("code") == code and "media_type" in node:
-                    if threads_videos(node) or node.get("carousel_media"):
+                    if threads_complete(node, source):
                         return node
                     found = found or node  # A copy without media data; keep looking for a fuller one.
                 pending.extend(reversed(node.values()))
@@ -269,3 +273,8 @@ def threads_videos(post):
         return [item for item in items if isinstance(item, dict) and item.get("media_type") == THREADS_VIDEO] \
             if isinstance(items, list) else []
     return [post] if post.get("media_type") == THREADS_VIDEO else []
+
+
+def threads_complete(post, source):
+    """Return whether source gives a usable source for at least one of the post's videos."""
+    return any(source(item) is not None for item in threads_videos(post))

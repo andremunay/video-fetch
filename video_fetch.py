@@ -32,7 +32,8 @@ from progress_events import failure_code, report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
 from output_name import claim_name, file_title, generic_stem, url_stem
 from site_pages import (POST_EXTRACTORS, THREADS_ACCEPT, PostEntry, PublishedPlayer, post_id, post_site, post_target,
-                        threads_blocks, threads_code, threads_page, threads_post, threads_videos, vimeo_video_id)
+                        threads_blocks, threads_code, threads_complete, threads_page, threads_post, threads_videos,
+                        vimeo_video_id)
 
 
 REQUEST_TIMEOUT = 10
@@ -173,7 +174,14 @@ def youtube_watch_url(url: str) -> str | None:
 class HTTPRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         newurl = http_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if request is not None:
+            # Ask for HTML at each Threads address the page redirects to, and only there.
+            for fields in (request.headers, request.unredirected_hdrs):
+                fields.pop("Accept", None)
+            if threads_page(newurl):
+                request.add_header("Accept", THREADS_ACCEPT)
+        return request
 
 
 def fetch(url: str) -> Candidate | FetchedPage:
@@ -908,6 +916,8 @@ THREADS_FALLBACK = "Using the Threads page without a browser; quality may be low
 # Video Fetch's own request, a headless browser or Edge. Try Chrome first.
 THREADS_BROWSERS = (("chrome", "Google Chrome"), ("msedge", "Microsoft Edge"))
 DASH_BASE_URL = re.compile(r"<BaseURL[^>]*>\s*([^<\s]*)\s*</BaseURL>")
+# Segment addresses in a master, which resolve against the relay's address unless they are absolute.
+DASH_SEGMENT_URL = re.compile(r"""\b(?:media|initialization|sourceURL)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 # The text of each application/json script and whether the document has finished loading.
 THREADS_PAGE_DATA = """() => [document.readyState === 'complete',
     Array.from(document.querySelectorAll('script[type="application/json"]'), script => script.textContent)]"""
@@ -917,8 +927,10 @@ def threads_source(item):
     """Return ("DASH", master) or ("MP4", url) for one Threads video; the progressive MP4 only without a master."""
     manifest = item.get("video_dash_manifest")
     if isinstance(manifest, str) and "<MPD" in manifest[:4096]:
-        # The relay serves only the master, so each BaseURL must name its CDN.
-        if all(urlsplit(url).scheme in {"http", "https"} for url in DASH_BASE_URL.findall(manifest)):
+        # The relay serves only the master, so each address in it must name its CDN.
+        bases = DASH_BASE_URL.findall(manifest)
+        segments = ["".join(value) for value in DASH_SEGMENT_URL.findall(manifest)]
+        if bases and all(absolute_http_url(url) for url in (*bases, *segments)):
             return "DASH", manifest.encode("utf-8")
     versions = [version for version in item.get("video_versions") or ()
                 if isinstance(version, dict) and isinstance(version.get("url"), str)]
@@ -934,6 +946,11 @@ def threads_source(item):
         except ValueError:
             pass
     return None
+
+
+def absolute_http_url(url):
+    parts = urlsplit(url)
+    return parts.scheme.lower() in {"http", "https"} and bool(parts.netloc)
 
 
 def threads_candidates(post, url):
@@ -997,8 +1014,13 @@ def rendered_threads_post(url, code):
                     try:
                         loaded, blocks = await page.evaluate(THREADS_PAGE_DATA)
                     except api.Error:
+                        if page.is_closed() or not browser.is_connected():
+                            report("note", "The Threads post window was closed.")
+                            return None
                         loaded, blocks = False, []  # The document was replaced while it was read.
-                    if post := threads_post(blocks, code):
+                    post = threads_post(blocks, code, threads_source)
+                    # A copy of the post without its media can come before the full one while the page loads.
+                    if post is not None and (loaded or threads_complete(post, threads_source)):
                         return post
                     if loaded:
                         report("note", "The rendered Threads page has no data for this post.")
@@ -1022,13 +1044,16 @@ def discover_threads(url, html):
     code = threads_code(url)
     report("stage", "Opening the Threads post in a signed-out browser window.", stage="Browser discovery")
     post = rendered_threads_post(url, code)
-    if post is None:
+    candidates = threads_candidates(post, url) if post is not None else []
+    if not candidates:
+        # The rendered page may hold only a copy of the post without its media; the static page may not.
         report("note", THREADS_FALLBACK)
-        post = threads_post(threads_blocks(html), code)
-    if post is None:
-        report("note", "The Threads page has no data for this post.")
-        return []
-    candidates = threads_candidates(post, url)
+        if (static := threads_post(threads_blocks(html), code, threads_source)) is not None:
+            post = static
+        if post is None:
+            report("note", "The Threads page has no data for this post.")
+            return []
+        candidates = threads_candidates(post, url)
     if not candidates:
         report("note", "This Threads post has no video.")
     return candidates

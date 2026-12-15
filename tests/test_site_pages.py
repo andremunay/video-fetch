@@ -96,10 +96,13 @@ class RouteTests(unittest.TestCase):
 
     def test_selection_survives_short_links_and_share_redirects(self):
         # pin.it, vk.cc and Threads /share/ links are routed by the page they redirect to.
-        self.assertEqual(post_target("https://pin.it/4ux4a5Q", "https://www.pinterest.com/pin/142567144448951872/sent/"
-                                     "?invite_code=a"), "https://www.pinterest.com/pin/142567144448951872/sent/"
-                                                         "?invite_code=a")
-        self.assertIsNone(post_site("https://www.pinterest.com/pin/142567144448951872/sent/"))
+        sent = "https://www.pinterest.com/pin/142567144448951872/sent/?invite_code=a"
+        target = post_target("https://pin.it/x", sent)
+        self.assertEqual((target, post_site(target), post_id("Pinterest", target)),
+                         (sent, "Pinterest", "142567144448951872"))
+        target = post_target("https://pin.it/x", "https://pinterest.com/pin/kitchen-ideas--142567144448951872/sent/")
+        self.assertEqual((post_site(target), post_id("Pinterest", target)), ("Pinterest", "142567144448951872"))
+        self.assertIsNone(post_site("https://www.pinterest.com/pin/142567144448951872/sent/other"))
         final = "https://www.pinterest.com/pin/142567144448951872/"
         self.assertEqual(post_site(post_target("https://pin.it/4ux4a5Q", final)), "Pinterest")
         final = "https://vkvideo.ru/video-22822305_456241864"
@@ -194,9 +197,26 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(re.fullmatch(pattern, titles[1].post_entry.id))
         self.assertFalse(re.fullmatch(pattern, "Election_Ads/Commercial-JFK1960ElectionAdTheGreatIssueXavi"))
 
+    def test_a_single_video_internet_archive_item_is_named_by_its_bare_identifier(self):
+        # yt-dlp's row for https://archive.org/details/gov.archives.arc.12171, which holds one film.
+        url = "https://archive.org/details/gov.archives.arc.12171"
+        titles, _ = self.entries("Internet Archive", url, [{"id": "gov.archives.arc.12171", "title": "Film"}])
+        self.assertEqual([(t.label, t.post_entry.id, t.post_entry.index) for t in titles],
+                         [("Film", "gov.archives.arc.12171", None)])
+        with TemporaryDirectory() as folder, \
+                patch("download_video.package_runtime.tool", side_effect=lambda name: name), \
+                patch("download_video.run_downloader", return_value=1) as downloader:
+            with self.assertRaisesRegex(DownloadError, "yt-dlp exited"):
+                download(titles[0], Path(folder))
+        args = downloader.call_args.args[0]
+        self.assertNotIn("--playlist-items", args)
+        selector = args[args.index("--match-filter") + 1]
+        self.assertTrue(selector.endswith(" & !playlist_index & id~='^gov\\.archives\\.arc\\.12171$'"), selector)
+
     def test_identifiers_outside_each_sites_form_are_refused(self):
         for site, ident in (("Telegram", "Election_Ads/clip.mpg"), ("Internet Archive", "item/\nclip"),
-                            ("Internet Archive", "/clip.mpg"), ("VK", "-1_2' & id~='.*")):
+                            ("Internet Archive", "/clip.mpg"), ("Internet Archive", ".item"),
+                            ("Telegram", "gov.archives.arc.12171"), ("VK", "-1_2' & id~='.*")):
             with self.subTest(site=site, ident=ident), self.assertRaisesRegex(DownloadError, "invalid video"):
                 self.entries(site, "https://archive.org/details/a", [{"id": ident, "title": "x"}])
 

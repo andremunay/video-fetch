@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager, redirect_stdout
 from importlib.util import find_spec
+from email.message import Message
 from io import StringIO
 import json
 from pathlib import Path
@@ -9,17 +10,18 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
-from urllib.request import urlopen
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.request import Request, urlopen
 
 import download_video
 import package_runtime
 from saved_output import saved_files, saved_path
 import site_pages
 import threads_fixture
-from threads_fixture import ACCEPT, CAROUSEL, MISSING, PROGRESSIVE, TEXT, VIDEO, master, page
+from threads_fixture import ACCEPT, CAROUSEL, MISSING, PROGRESSIVE, STUB, TEXT, VIDEO, master, page
 import video_fetch
 from video_fetch import Candidate
 
@@ -31,9 +33,13 @@ def blocks(code, rendered=True):
     return site_pages.threads_blocks(page(ORIGIN, code, rendered).decode())
 
 
+def post_of(page_blocks, code):
+    return site_pages.threads_post(page_blocks, code, video_fetch.threads_source)
+
+
 class PostDataTests(unittest.TestCase):
     def test_the_requested_code_is_chosen_never_the_first_video_on_the_page(self):
-        post = site_pages.threads_post(blocks(VIDEO), VIDEO)
+        post = post_of(blocks(VIDEO), VIDEO)
         self.assertEqual(post["code"], VIDEO)
         candidate, = video_fetch.threads_candidates(post, f"https://www.threads.com/@fixture/post/{VIDEO}?xmt=abc")
         self.assertEqual((candidate.kind, candidate.label, candidate.page_title), ("DASH", "Fixture post", "Fixture post"))
@@ -41,19 +47,19 @@ class PostDataTests(unittest.TestCase):
         self.assertIn(b'id="fixture-216v"', candidate.manifest)
         self.assertNotIn(b"decoy", candidate.manifest)
         # The decoy is the first video on the page and is found only by its own code.
-        self.assertEqual(site_pages.threads_post(blocks(VIDEO), "DecoyVideo")["caption"]["text"], "Another post")
+        self.assertEqual(post_of(blocks(VIDEO), "DecoyVideo")["caption"]["text"], "Another post")
 
     def test_a_carousel_offers_one_title_per_video_and_other_posts_offer_none(self):
         url = f"https://www.threads.com/@fixture/post/{CAROUSEL}"
-        titles = video_fetch.threads_candidates(site_pages.threads_post(blocks(CAROUSEL), CAROUSEL), url)
+        titles = video_fetch.threads_candidates(post_of(blocks(CAROUSEL), CAROUSEL), url)
         self.assertEqual([(c.label, c.url) for c in titles], [
             ("Video 1 — Fixture carousel", url + "#video-1"), ("Video 2 — Fixture carousel", url + "#video-2")])
-        self.assertEqual(video_fetch.threads_candidates(site_pages.threads_post(blocks(TEXT), TEXT), url), [])
-        self.assertIsNone(site_pages.threads_post(blocks(MISSING), MISSING))
-        self.assertIsNone(site_pages.threads_post(blocks(VIDEO), ""))
+        self.assertEqual(video_fetch.threads_candidates(post_of(blocks(TEXT), TEXT), url), [])
+        self.assertIsNone(post_of(blocks(MISSING), MISSING))
+        self.assertIsNone(post_of(blocks(VIDEO), ""))
 
     def test_master_is_preferred_and_the_largest_progressive_mp4_is_used_without_one(self):
-        post = site_pages.threads_post(blocks(PROGRESSIVE), PROGRESSIVE)
+        post = post_of(blocks(PROGRESSIVE), PROGRESSIVE)
         candidate, = video_fetch.threads_candidates(post, "https://www.threads.com/@fixture/post/x")
         self.assertEqual((candidate.kind, candidate.url), ("MP4", f"{ORIGIN}/direct.mp4"))
         both = {"code": "x", "media_type": 2, "video_dash_manifest": master(ORIGIN, threads_fixture.LOW),
@@ -62,6 +68,41 @@ class PostDataTests(unittest.TestCase):
         # A master whose media addresses are relative cannot be served from the relay alone.
         relative = dict(both, video_dash_manifest=master("", threads_fixture.LOW).replace("<BaseURL>/", "<BaseURL>"))
         self.assertEqual(video_fetch.threads_source(relative), ("MP4", f"{ORIGIN}/v.mp4"))
+
+    def test_a_copy_of_the_post_without_media_does_not_hide_the_full_copy(self):
+        url = "https://www.threads.com/@fixture/post/x"
+        full = {"code": "x", "media_type": 2, "caption": {"text": "Full"},
+                "video_dash_manifest": master(ORIGIN, threads_fixture.LOW)}
+        for stub in ({"code": "x", "media_type": 2, "caption": {"text": "Stub"}},
+                     {"code": "x", "media_type": 2, "video_versions": [], "video_dash_manifest": None},
+                     {"code": "x", "media_type": 8, "carousel_media": []},
+                     {"code": "x", "media_type": 8, "carousel_media": [{"media_type": 2}]}):
+            for order in ((stub, full), (full, stub)):
+                with self.subTest(stub=stub, first=order[0] is stub):
+                    page_blocks = [json.dumps({"post": post}) for post in order]
+                    candidate, = video_fetch.threads_candidates(post_of(page_blocks, "x"), url)
+                    self.assertEqual((candidate.kind, candidate.label), ("DASH", "Full"))
+                    self.assertIn(b'id="fixture-72v"', candidate.manifest)
+            # Alone, the copy is still this post's data, so a run can try the static page and then report no video.
+            self.assertEqual(post_of([json.dumps(stub)], "x"), stub)
+            self.assertEqual(video_fetch.threads_candidates(stub, url), [])
+
+    def test_a_master_is_used_only_when_every_address_in_it_is_absolute(self):
+        versions = [{"url": f"{ORIGIN}/v.mp4", "width": 720, "height": 1280}]
+        template = ('<?xml version="1.0"?><MPD type="static"><Period><AdaptationSet><Representation id="v" '
+                    'bandwidth="1"><SegmentTemplate media="$Number$.m4s" initialization="init.mp4"/>'
+                    '</Representation></AdaptationSet></Period></MPD>')
+        self.assertEqual(video_fetch.threads_source({"video_dash_manifest": template, "video_versions": versions}),
+                         ("MP4", f"{ORIGIN}/v.mp4"))
+        self.assertIsNone(video_fetch.threads_source({"video_dash_manifest": template}))
+        # Absolute BaseURLs with a relative segment address would still resolve against the relay.
+        mixed = master(ORIGIN, threads_fixture.LOW).replace(
+            "</BaseURL>", "</BaseURL><SegmentList><SegmentURL media='part1.m4s'/></SegmentList>", 1)
+        self.assertEqual(video_fetch.threads_source({"video_dash_manifest": mixed, "video_versions": versions})[0],
+                         "MP4")
+        absolute = template.replace('"$Number$.m4s"', f'"{ORIGIN}/$Number$.m4s"').replace(
+            '"init.mp4"', f'"{ORIGIN}/init.mp4"').replace("<Period>", f"<Period><BaseURL>{ORIGIN}/</BaseURL>")
+        self.assertEqual(video_fetch.threads_source({"video_dash_manifest": absolute})[0], "DASH")
 
     def test_post_code_comes_from_the_post_address(self):
         self.assertEqual(site_pages.threads_code("https://www.threads.com/@wikipedia/post/DclaKNLlGqi?xmt=a"),
@@ -95,6 +136,83 @@ class BrowserLaunchTests(unittest.TestCase):
                 self.assertIn("No installed Chrome or Edge browser could open the Threads post.", notes)
                 self.assertIn("Using the Threads page without a browser; quality may be lower.", notes)
                 self.assertNotIn(b"fixture-216v", candidate.manifest)
+
+
+class RenderedPageTests(unittest.TestCase):
+    """The rendered page's loop, with Playwright's browser and page replaced."""
+
+    def setUp(self):
+        try:
+            from playwright.async_api import Error
+        except ImportError:
+            self.skipTest("requires Playwright")
+        self.Error = Error
+        self.page = SimpleNamespace(goto=AsyncMock(), evaluate=AsyncMock(), is_closed=Mock(return_value=False))
+        self.browser = SimpleNamespace(new_page=AsyncMock(return_value=self.page), close=AsyncMock(),
+                                       is_connected=Mock(return_value=True))
+
+        @asynccontextmanager
+        async def driver(api):
+            yield SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=self.browser)))
+
+        for patcher in (patch("browser_discovery.playwright_driver", driver),
+                        patch.object(video_fetch, "launch_threads_browser", new=AsyncMock(return_value=self.browser))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def discover(self):
+        with patch.object(video_fetch, "report") as report:
+            started = monotonic()
+            titles = video_fetch.discover_threads(f"https://www.threads.com/@fixture/post/{VIDEO}",
+                                                  page(ORIGIN, VIDEO, False).decode())
+            elapsed = monotonic() - started
+        return titles, [call.args[1] for call in report.call_args_list], elapsed
+
+    def test_a_copy_without_media_while_the_page_loads_waits_for_the_full_copy(self):
+        stub = [json.dumps({"post": {"code": VIDEO, "media_type": 2}})]
+        self.page.evaluate.side_effect = [(False, stub), (False, blocks(VIDEO))]
+        candidate, = self.discover()[0]
+        self.assertIn(b"fixture-216v", candidate.manifest)
+
+    def test_a_loaded_page_with_only_a_copy_without_media_falls_back_to_the_static_page(self):
+        stub = [json.dumps({"post": {"code": VIDEO, "media_type": 2}})]
+        self.page.evaluate.side_effect = [(False, stub), (True, stub)]
+        (candidate,), notes, _ = self.discover()
+        self.assertIn(video_fetch.THREADS_FALLBACK, notes)
+        self.assertIn(b"fixture-72v", candidate.manifest)
+        self.assertNotIn(b"fixture-216v", candidate.manifest)
+
+    def test_closing_the_window_falls_back_to_the_static_page_at_once(self):
+        for closed, connected in ((True, True), (False, False)):
+            with self.subTest(closed=closed, connected=connected):
+                self.page.is_closed.return_value = closed
+                self.browser.is_connected.return_value = connected
+                self.page.evaluate.side_effect = self.Error("Target page, context or browser has been closed")
+                (candidate,), notes, elapsed = self.discover()
+                self.assertLess(elapsed, 1)
+                self.assertEqual(self.page.evaluate.await_count, 1)
+                self.assertIn("The Threads post window was closed.", notes)
+                self.assertIn(video_fetch.THREADS_FALLBACK, notes)
+                self.assertIn(b"fixture-72v", candidate.manifest)
+                self.page.evaluate.reset_mock()
+
+
+class RedirectTests(unittest.TestCase):
+    def redirect(self, request, newurl):
+        return video_fetch.HTTPRedirects().redirect_request(request, None, 302, "Found", Message(), newurl)
+
+    def test_the_html_accept_header_follows_a_redirect_onto_threads(self):
+        request = self.redirect(Request("https://example.test/go", headers={"Accept": "*/*"}),
+                                "https://www.threads.com/@a/post/b")
+        self.assertEqual(request.get_header("Accept"), site_pages.THREADS_ACCEPT)
+        self.assertEqual(request.full_url, "https://www.threads.com/@a/post/b")
+
+    def test_the_html_accept_header_is_dropped_on_a_redirect_off_threads(self):
+        original = Request("https://www.threads.com/@a/post/b", headers={"Accept": site_pages.THREADS_ACCEPT})
+        original.add_unredirected_header("Accept", site_pages.THREADS_ACCEPT)
+        request = self.redirect(original, "https://www.instagram.com/p/b/")
+        self.assertFalse(request.has_header("Accept"))
+        self.assertEqual(request.full_url, "https://www.instagram.com/p/b/")
 
 
 class RelayTests(unittest.TestCase):
@@ -205,6 +323,15 @@ class ThreadsRunTests(unittest.TestCase):
         # Without the code in the rendered page, the static page was used as well.
         self.assertIn("Using the Threads page without a browser; quality may be lower.", output)
 
+    def test_a_rendered_page_with_only_a_copy_without_media_saves_the_static_pages_video(self):
+        status, output = self.run_program(STUB)
+        self.assertEqual(status, 0, output)
+        self.assertIn("Google Chrome opened the signed-out Threads post window.", output)
+        self.assertIn("Using the Threads page without a browser; quality may be lower.", output)
+        self.assertIn("Selected formats: fixture-72v+fixture-a", output)
+        self.assertEqual(saved_path(output).name, "Stub post.mp4")
+        self.assertEqual(self.probe(saved_path(output)), ((128, 72), True))
+
     def test_a9_without_a_browser_the_static_page_requested_as_html_saves_the_video(self):
         from playwright.async_api import Error
 
@@ -224,6 +351,15 @@ class ThreadsRunTests(unittest.TestCase):
         self.assertNotEqual(self.server.page_requests[-1][2], ACCEPT)
         self.assertTrue(site_pages.threads_page("https://www.threads.net/@a/post/b"))
         self.assertFalse(site_pages.threads_page("https://www.instagram.com/p/b/"))
+
+    def test_the_html_accept_header_follows_redirects_onto_and_off_threads(self):
+        origin = self.server.origin
+        with patch.object(video_fetch, "threads_page", side_effect=lambda url: url.startswith(origin + "/@")):
+            result = video_fetch.fetch(f"{origin}/go/{VIDEO}")
+            self.assertIn(b"FixtureVideo", result.body)
+            video_fetch.fetch(f"{origin}/@fixture/away/{VIDEO}")
+        self.assertEqual([(path, accept) for path, _, accept in self.server.page_requests],
+                         [(f"/@fixture/post/{VIDEO}", ACCEPT), (f"/elsewhere/{VIDEO}", "")])
 
 
 if __name__ == "__main__":

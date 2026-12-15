@@ -9,7 +9,8 @@ Each step's scope, verification and evidence are in its file under [docs/plan](d
 ## Active steps
 
 - [Step 13 — Ship a built-in Chromium in the Mac app](docs/plan/step-13.md) — blocked on Chromium redistribution terms
-- [Step 14 — Verify the first update and ongoing support](docs/plan/step-14.md) — planned; waits on Step 13 (blocked)
+- [Step 15 — Download from eleven more popular video sites](docs/plan/step-15.md) — implemented; pending owner checks
+- [Step 14 — Verify the first update and ongoing support](docs/plan/step-14.md) — planned; waits on Steps 13 (blocked) and 15
 
 ## Implemented steps
 
@@ -25,4 +26,3 @@ Each step's scope, verification and evidence are in its file under [docs/plan](d
 - [Step 10 — Certify and publish the free Microsoft Store app](docs/plan/step-10.md)
 - [Step 11 — Publish the source and launch on andremunay.com](docs/plan/step-11.md)
 - [Step 12 — Release a notarized macOS app for Apple silicon](docs/plan/step-12.md)
-- [Step 15 — Download from eleven more popular video sites](docs/plan/step-15.md)

@@ -484,12 +484,12 @@ def downloader_line(line):
         report("note", line.rstrip())
 
 
-# Video Fetch gives yt-dlp's generic extractor a media address on purpose, such as a DASH master on
-# the relay, so this warning only describes the intended path.
+# Video Fetch gives yt-dlp's generic extractor a DASH master on the relay on purpose, so for that
+# download this warning only describes the intended path.
 GENERIC_FALLBACK = "WARNING: [generic] Falling back on generic information extractor"
 
 
-def run_downloader(args, *, site=None):
+def run_downloader(args, *, site=None, generic_expected=False):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           creationflags=flags) as process:
@@ -501,7 +501,7 @@ def run_downloader(args, *, site=None):
                         "login is required", "you need to log in", "only available for registered users",
                         "redirected to the login page")):
                     access_denied = True
-                if line.rstrip() == GENERIC_FALLBACK:
+                if generic_expected and line.rstrip() == GENERIC_FALLBACK:
                     continue
                 try:
                     downloader_line(line)
@@ -531,10 +531,11 @@ def post_extractor_options(site, url):
             "--no-playlist" if selected else "--yes-playlist"]
 
 
-# Native post video IDs use ASCII numbers, letters, hyphens and underscores. An
-# Internet Archive file is named item/path within the item, which can hold any printable text.
+# Native post video IDs use ASCII numbers, letters, hyphens and underscores. An Internet Archive
+# item with a single video is named by its identifier, such as gov.archives.arc.12171, and a file
+# of an item with several is named item/path within the item, which can hold any printable text.
 POST_ENTRY_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
-ARCHIVE_ENTRY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[^\x00-\x1f\x7f]{1,512}")
+ARCHIVE_ENTRY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(?:/[^\x00-\x1f\x7f]{1,512})?")
 VK_VIDEO_ID = re.compile(r"-?\d+_\d+")
 
 
@@ -739,7 +740,7 @@ def download(candidate, folder):
         if candidate.kind == "Site video":
             status = run_downloader(args, site=post_site(candidate.url))
         else:
-            status = run_downloader(args)
+            status = run_downloader(args, generic_expected=candidate.kind == "DASH")
         if status:
             message = f"yt-dlp exited with status {status}."
             if candidate.kind == "YouTube" and package_runtime.MAC_APP:

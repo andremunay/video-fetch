@@ -17,6 +17,8 @@ CAROUSEL = "FixtureCarousel"
 TEXT = "FixtureText"
 MISSING = "FixtureMissing"
 PROGRESSIVE = "FixtureProgressive"
+# The rendered page holds only a copy of this post without its media; the static page holds the full post.
+STUB = "FixtureStub"
 # Representation IDs become yt-dlp's format IDs.
 HIGH = ("fixture-216v", "high", 384, 216, 400_000)
 LOW = ("fixture-72v", "low", 128, 72, 100_000)
@@ -57,6 +59,8 @@ def page(origin, code, rendered):
         PROGRESSIVE: {"code": PROGRESSIVE, "media_type": 2, "caption": {"text": "Progressive post"},
                       "video_versions": [{"type": 101, "width": 128, "height": 72, "url": f"{origin}/dash/low.mp4"},
                                          {"type": 102, "width": 256, "height": 144, "url": f"{origin}/direct.mp4"}]},
+        STUB: {"code": STUB, "media_type": 2, "caption": {"text": "Stub post"}} if rendered
+        else video(STUB, master(origin, LOW), caption={"text": "Stub post"}),
     }
     blocks = [{"require": [["ScheduledServerJS", {"__bbox": {"result": {"data": {"edges": [
         {"node": {"thread_items": [{"post": post}]}} for post in others]}}}}]]}]
@@ -92,6 +96,14 @@ class ThreadsHandler(Step3Handler):
             else:
                 body = b"<!doctype html><title>Threads</title><div id='root'></div>"  # The shell without post data.
             return self.send(send_body, "text/html; charset=utf-8", body)
+        # A short link onto a post, and a post address that redirects to a page off Threads.
+        if len(parts) == 2 and parts[0] == "go":
+            return self.redirect(f"/@fixture/post/{parts[1]}")
+        if len(parts) == 3 and parts[0] == "@fixture" and parts[1] == "away":
+            return self.redirect(f"/elsewhere/{parts[2]}")
+        if len(parts) == 2 and parts[0] == "elsewhere":
+            self.server.page_requests.append((path, self.headers.get("User-Agent", ""), self.headers.get("Accept", "")))
+            return self.send(send_body, "text/html; charset=utf-8", b"<!doctype html><title>Elsewhere</title>")
         if len(parts) == 2 and parts[0] == "dash" and parts[1] in {"high.mp4", "low.mp4", "audio.mp4"}:
             body = (self.server.directory / f"dash_{parts[1][:-4]}" / "clip.mp4").read_bytes()
             return self.send(send_body, "audio/mp4" if parts[1] == "audio.mp4" else "video/mp4", body)
