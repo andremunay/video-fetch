@@ -1,0 +1,7 @@
+sha256	filename	source
+ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e	dav1d-1.5.5.tar.xz	https://download.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz
+1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433	ffmpeg-9.1.tar.xz	https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+3258635a11aa2561b1b1443b9a5b8ff1f2701b943f34de615df4c43173a3b7e8	llvm-mingw-10242c0ae0aa9b25d29b26065d04165da17d1f90.tar.gz	https://codeload.github.com/mstorsjo/llvm-mingw/tar.gz/10242c0ae0aa9b25d29b26065d04165da17d1f90
+a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b	llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz	https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz
+dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c	llvm-project-23.1.7.src.tar.xz	https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz
+6ed451192b8333e2c806fbe13e90f715388f6f0d718ab988c5e6ef4dc0ffc69b	mingw-w64-44440eafbd82db5accf0d0adb7ae07caf405a816.tar.gz	https://codeload.github.com/mingw-w64/mingw-w64/tar.gz/44440eafbd82db5accf0d0adb7ae07caf405a816

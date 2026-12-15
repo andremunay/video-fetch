@@ -1,0 +1,8 @@
+sha256	filename	source
+353f622f6432a3d65bedd3c23e0af98c2c438650b497b355772a56a05ebf7dd0	libpkgconf7_2.5.1-4_amd64.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/main/p/pkgconf/libpkgconf7_2.5.1-4_amd64.deb
+a86f39d57a32b7c919c0ad721fc2f17ab533a42fda348c8d81a4eea1577a014f	make_4.4.1-3_amd64.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/main/m/make-dfsg/make_4.4.1-3_amd64.deb
+854f70286df0fa259e9e6c2c18cdfeb41276dc3afa4356f2a2605439baf31d5f	meson_1.10.1-1ubuntu2_all.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/universe/m/meson/meson_1.10.1-1ubuntu2_all.deb
+6a254be70caa3515b04e5b1abd048bc158ad6cd58a5c61a907d3deb744104dc1	musl-dev_1.2.5-3build1_amd64.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/universe/m/musl/musl-dev_1.2.5-3build1_amd64.deb
+a611d0d8f35d49e8c9f4b76ff6ef77fba2183ef1b46d0699431a848ba8d2cb46	nasm_3.01-1_amd64.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/universe/n/nasm/nasm_3.01-1_amd64.deb
+533239a464183f041f7c979f899fd8419e31ac82366540e57902a255de78f156	ninja-build_1.13.2-1_amd64.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/universe/n/ninja-build/ninja-build_1.13.2-1_amd64.deb
+9690471f395b6652f2cd8962334b9400e26a10daf4af7bf2f2c1a0325c193f0b	pkgconf-bin_2.5.1-4_amd64.deb	https://snapshot.ubuntu.com/ubuntu/20261205T000000Z/pool/main/p/pkgconf/pkgconf-bin_2.5.1-4_amd64.deb

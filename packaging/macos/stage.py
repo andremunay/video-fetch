@@ -23,7 +23,7 @@ MEDIA = {
     "ffmpeg": "c7f01bf05ed515feca3cbb73b6fb14ce2ca251b8d2598aec7f589b8a6af293e4",
     "ffprobe": "07ab2d0139b3ddf11a7f9c72cfdfae867860b2461665c0a76b1fa3405a290a57",
 }
-NODE_SHA256 = "266dec4dce3a6cdcf5cdc38722a00cf5ae6a12cc51068d2a227655bbb75751ec"
+NODE_SHA256 = "01664f317e265db40aafb46abcc7c3800fda6f315a07349219d9041da0722e8b"
 # Shared with the Windows package, plus the macOS window and the yt-dlp entry point.
 APP_FILES = (
     "browser_discovery.py", "browser_download.py", "browser_observer.js", "download_video.py",
@@ -33,7 +33,7 @@ APP_FILES = (
 )
 # Standard library folders the app never imports, as in the Windows runtime.
 STDLIB_OMIT = ("ensurepip", "idlelib", "site-packages", "test", "turtledemo", "venv", f"config-{PYTHON_VERSION}-darwin")
-SOURCE_RELEASE = "1.1.1.0-arm64"
+SOURCE_RELEASE = "1.2.0.0-arm64"
 # The inventory and every file it links to, at their checkout paths so its links resolve in
 # Notices. scripts/stage-macos-sources.sh puts the same files in the media tools source archive.
 NOTICE_FILES = ("docs/macos-dependencies.md", "docs/macos-build.md", "docs/ffmpeg-macos-configuration.txt",
@@ -108,7 +108,7 @@ def minimum_macos(path):
 
 
 def install_python(cache, resources):
-    archive = cache / "cpython-3.14.6+20260804-aarch64-apple-darwin-install_only.tar.gz"
+    archive = cache / "cpython-3.14.11+20261211-aarch64-apple-darwin-install_only.tar.gz"
     extracted = resources.parent.parent.parent / "python-input"
     with tarfile.open(archive) as bundle:
         bundle.extractall(extracted, filter="tar")
@@ -192,7 +192,7 @@ def stage_notices(cache, resources, site):
     notices = resources / "Notices"
     stage_inventory(notices)
     # CPython and the libraries python-build-standalone compiled into it.
-    full = cache / "cpython-3.14.6+20260804-aarch64-apple-darwin-pgo+lto-full.tar.zst"
+    full = cache / "cpython-3.14.11+20261211-aarch64-apple-darwin-pgo+lto-full.tar.zst"
     with tarfile.open(full, "r:zst") as bundle:
         names = [member.name for member in bundle.getmembers()
                  if member.isfile() and (member.name.startswith("python/licenses/") or member.name == "python/PYTHON.json")]
@@ -200,8 +200,9 @@ def stage_notices(cache, resources, site):
                            for name in names}, notices)
     shutil.copyfile(resources / "python" / "lib" / f"python{PYTHON_VERSION}" / "LICENSE.txt",
                     notices / "python" / "LICENSE.txt")
-    # PYTHON.json lists licenses/LICENSE.zstd.txt for the zstd 1.5.7 linked into _zstd, but the
-    # archive leaves it out. This is zstd 1.5.7's LICENSE, as in python/cpython-source-deps.
+    # Releases before 20261211 left licenses/LICENSE.zstd.txt out of the archive. 20261211 ships it for
+    # zstd 1.6.0 with the same text as this copy of python/cpython-source-deps' zstd LICENSE, so this
+    # writes identical bytes and keeps the notice if a later archive leaves it out again.
     shutil.copyfile(PACKAGING / "notices" / "LICENSE.zstd.txt", notices / "python" / "LICENSE.zstd.txt")
     # Python packages keep their dist-info licenses in place; Notices repeats them.
     for info in sorted(site.glob("*.dist-info")):

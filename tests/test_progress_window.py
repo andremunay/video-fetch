@@ -615,11 +615,11 @@ class FirstDownloadWindowTests(unittest.TestCase):
                f"?token={self.TOKEN}&cookie=session#{self.TOKEN}")
         self.assertEqual(site_host(url), "localhost.example")
         self.assertIsNone(site_host("not a URL"))
-        text = support_summary(version="1.0.0.0", windows="10.0.26200", outcome="Failed",
+        text = support_summary(version="1.2.0.0", windows="10.0.26200", outcome="Failed",
                                stage="Video and audio transfer (137+251)", code="download-failed",
                                input_kind="page", host=site_host(url))
         self.assertEqual(text.splitlines(), [
-            "Video Fetch support summary", "App version: 1.0.0.0", "Windows: 10.0.26200", "Outcome: Failed",
+            "Video Fetch support summary", "App version: 1.2.0.0", "Windows: 10.0.26200", "Outcome: Failed",
             "Failed stage: Video and audio transfer", "Error code: download-failed", "Input type: page",
             "Site host: localhost.example",
         ])
@@ -662,7 +662,7 @@ class FirstDownloadWindowTests(unittest.TestCase):
             shutil.copyfile(Path(__file__).resolve().parents[1] / "packaging/windows/AppxManifest.xml",
                             root / "AppxManifest.xml")
             with patch.object(package_runtime, "ROOT", root):
-                self.assertEqual(app_version(), "1.0.0.0")
+                self.assertEqual(app_version(), "1.2.0.0")
                 (root / "AppxManifest.xml").write_text("<broken", encoding="utf-8")
                 self.assertEqual(app_version(), "package (version unavailable)")
 
@@ -679,7 +679,7 @@ class FirstDownloadWindowTests(unittest.TestCase):
             root = Path(directory)
             shutil.copyfile(repo / "packaging/windows/AppxManifest.xml", root / "AppxManifest.xml")
             with patch.object(package_runtime, "ROOT", root):
-                self.assertEqual(copyright_line(), "Video Fetch 1.0.0.0 · Copyright © 2026 andremunay")
+                self.assertEqual(copyright_line(), "Video Fetch 1.2.0.0 · Copyright © 2026 andremunay")
                 (root / "AppxManifest.xml").write_text("<broken", encoding="utf-8")
                 self.assertEqual(copyright_line(), "Video Fetch · Copyright © 2026 andremunay")
 

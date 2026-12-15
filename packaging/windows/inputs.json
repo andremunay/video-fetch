@@ -1,28 +1,23 @@
 [
   {
     "name": "core.msi",
-    "sha256": "17015d877ea07d71f2da6a57dd3c2f94f737dee503f28c87f35f700251896e94",
-    "url": "https://www.python.org/ftp/python/3.14.6/amd64/core.msi"
+    "sha256": "05ff209bceef630ad8c2d2228af96bc05f4890ba71fc0d2fa96572cd902410f5",
+    "url": "https://www.python.org/ftp/python/3.14.11/amd64/core.msi"
   },
   {
     "name": "exe.msi",
-    "sha256": "7b582d761fa0bd491d46bf143164ecf50ed090b657c9b28e9fb97b42993e4ed4",
-    "url": "https://www.python.org/ftp/python/3.14.6/amd64/exe.msi"
+    "sha256": "847464d900e1419439970dfe0a70f4dcd70f8afca40ff9a6e6db8d4207a39a6a",
+    "url": "https://www.python.org/ftp/python/3.14.11/amd64/exe.msi"
   },
   {
     "name": "lib.msi",
-    "sha256": "2ef284bcad45387e63f98e23ad057604af146d02f71d99157003f6c8dec9b5cb",
-    "url": "https://www.python.org/ftp/python/3.14.6/amd64/lib.msi"
+    "sha256": "e29ed8f7c3b090fc8f59b7858ccc2e489693e52c286daf26552534ad57d71e75",
+    "url": "https://www.python.org/ftp/python/3.14.11/amd64/lib.msi"
   },
   {
-    "name": "tcltk.msi",
-    "sha256": "dab0df06908825a607867acc0f79223263b00677149accfb44554678cb8b9378",
-    "url": "https://www.python.org/ftp/python/3.14.6/amd64/tcltk.msi"
-  },
-  {
-    "name": "playwright-1.65.2-py3-none-win_amd64.whl",
-    "sha256": "d0aec9e1c97b6f497f3d9f2ad6e1b7f299968e61239d71f100298b0690f3c776",
-    "url": "https://files.pythonhosted.org/packages/51/9b/f071a3f3250017941a9d0ae27b8fe4deb141ce37b6b9fa176ff5bf8f34df/playwright-1.65.2-py3-none-win_amd64.whl"
+    "name": "playwright-1.66.0-py3-none-win_amd64.whl",
+    "sha256": "7e5dc3ecbe73242f85dc0379dcb18f39938a9ab2463cc960662bd7cd3becaf7d",
+    "url": "https://files.pythonhosted.org/packages/f6/8c/5432c73bf7e2226ec91a2abbe326ac9a626c3191ed9b8eb960f75a110b3b/playwright-1.66.0-py3-none-win_amd64.whl"
   },
   {
     "name": "greenlet-3.5.6-cp314-cp314-win_amd64.whl",
@@ -36,7 +31,7 @@
   },
   {
     "name": "yt-dlp.exe",
-    "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
-    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe"
+    "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe"
   }
 ]

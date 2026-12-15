@@ -55,7 +55,7 @@ class SourceArchiveTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         script = Path("scripts/stage-windows-sources.py")
         handoff = runpy.run_path(str(repo / script))["HANDOFF"]
-        release = "1.0.0.0-x64"
+        release = "-".join(release_name())
         pins = Path("packaging/windows/sources") / release
         allowlist = pins / "media-build-files.txt"
         tools = pins / "build-tools.tsv"
@@ -225,7 +225,8 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             packaging = Path(directory)
             shutil.copyfile(repo / "packaging/windows/AppxManifest.xml", packaging / "AppxManifest.xml")
-            pins = packaging / "sources" / "1.0.0.0-x64"
+            release = "-".join(release_name())
+            pins = packaging / "sources" / release
             pins.mkdir(parents=True)
             inventory = pins / "yt-dlp-microsoft-runtime.tsv"
             rows = ["sha256\tbytes\tfilename"]
@@ -294,7 +295,7 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
 
             # A manifest version without release pins names the missing folder.
             inventory.unlink()
-            with self.assertRaisesRegex(ValueError, "yt-dlp-microsoft-runtime.tsv is missing; add the release pins for 1.0.0.0-x64"):
+            with self.assertRaisesRegex(ValueError, f"yt-dlp-microsoft-runtime.tsv is missing; add the release pins for {release}"):
                 check(executable)
 
             # A repeated archive entry could hide one copy, so it is refused.
@@ -336,7 +337,7 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             packaging = Path(directory)
             shutil.copyfile(repo / "packaging/windows/AppxManifest.xml", packaging / "AppxManifest.xml")
-            inventory = packaging / "sources" / "1.0.0.0-x64" / "yt-dlp-microsoft-runtime.tsv"
+            inventory = packaging / "sources" / "-".join(release_name()) / "yt-dlp-microsoft-runtime.tsv"
             inventory.parent.mkdir(parents=True)
             check.__globals__["PACKAGING"] = packaging
             executable = packaging / "yt-dlp.exe"
@@ -382,7 +383,7 @@ class MicrosoftRuntimeInventoryTests(unittest.TestCase):
         downloaded = {(digest, path.rsplit("/", 1)[-1], snapshot + path)
                       for digest, path in (line.split() for line in packages)}
         self.assertIn(snapshot, recipe)
-        listed = (repo / "packaging/windows/sources/1.0.0.0-x64/build-tools.tsv").read_text().splitlines()
+        listed = (repo / "packaging/windows/sources" / "-".join(release_name()) / "build-tools.tsv").read_text().splitlines()
         self.assertEqual(listed[0], "sha256\tfilename\tsource")
         self.assertEqual({tuple(row.split("\t")) for row in listed[1:]}, downloaded)
 

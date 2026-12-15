@@ -54,7 +54,7 @@ done < "$repo/packaging/macos/inputs.tsv"
 
 # Stage with the pinned Python itself, so the bundle never depends on a system Python.
 mkdir "$output/build-python"
-tar xzf "$cache/cpython-3.14.6+20260804-aarch64-apple-darwin-install_only.tar.gz" -C "$output/build-python"
+tar xzf "$cache/cpython-3.14.11+20261211-aarch64-apple-darwin-install_only.tar.gz" -C "$output/build-python"
 py="$output/build-python/python/bin/python3"
 "$py" -I -B "$repo/packaging/macos/stage.py" "$cache" "$media" "$output" "$identity"
 
