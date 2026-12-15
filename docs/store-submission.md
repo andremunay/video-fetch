@@ -1,6 +1,6 @@
 # Microsoft Store submission for Video Fetch 1.0.0.0
 
-This packet lists what to enter in Partner Center for the first submission of Video Fetch, field by field. Owner decisions are marked **Decision** with their date. Microsoft Learn pages were read on December 7, 2026. [Step 10](plan/step-10.md) records the package, archives and checks.
+This packet lists what to enter in Partner Center for the first submission of Video Fetch, field by field. For the 1.2.0.0 update, see [Update to 1.2.0.0](#update-to-1200). Owner decisions are marked **Decision** with their date. Microsoft Learn pages were read on December 7, 2026. [Step 10](plan/step-10.md) records the package, archives and checks.
 
 | Identity | Value |
 | --- | --- |
@@ -191,3 +191,72 @@ Video Fetch is a Win32 desktop app packaged as MSIX. Its entry point is runtime\
 ```
 
 - **Certification notes.** These went on the product's **Additional testing information** page rather than in the submission, with the date `December 8, 2026 (UTC)`.
+
+## Update to 1.2.0.0
+
+This section lists what changes in Partner Center for the first update, version 1.2.0.0. Create a new submission for the existing product. Everything not listed here stays as submitted on December 8, 2026. [Step 14](plan/step-14.md) records the package and its checks.
+
+| Identity | Value |
+| --- | --- |
+| Package name | `Andremunay.VideoFetch` (unchanged) |
+| Publisher | `CN=8869B3D9-6401-458D-9B43-7C1F94EC80FF` (unchanged) |
+| Package | Unsigned `Andremunay.VideoFetch_1.2.0.0_x64.msix`, version 1.2.0.0, x64 |
+
+**Order.** Publish the GitHub Release `v1.2.0.0` with the three source archives and verify it signed out, as in [Source availability](#source-availability), before uploading the package. The license terms and `SOURCE.txt` in the package name that release.
+
+**Packages.** Upload the unsigned 1.2.0.0 MSIX built from the tagged commit. Partner Center replaces 1.0.0.0 with it. Don't upload the `-dev.msix` or `-dev.cer`.
+
+**What's new in this version** (up to 1,500 characters; this text is 697 characters):
+
+```text
+Video Fetch now downloads from eleven more video sites, including Pinterest, Telegram, Threads, Bluesky and other public video sites. When a post has several videos, choose which one to save.
+
+Video Fetch now saves only the video, never the page's HTML. Videos are saved directly in Downloads > Video Fetch, named after their title, and a new video never replaces an earlier one. Open folder selects the video in File Explorer. A failed or cancelled download leaves nothing behind.
+
+Folders and page copies saved by the earlier version stay where they are. Delete them yourself when you no longer need them.
+
+This version also updates the bundled yt-dlp, Playwright and Python, and has a new icon.
+```
+
+**Description.** 1.0.0.0's description says that Video Fetch keeps the page's original HTML, saves each download in its own folder and opens the saved HTML. None of that is true from 1.2.0.0. Store policy 10.1 requires accurate metadata, so replace the description with:
+
+```text
+Video Fetch saves a playable copy of a public, on-demand video. Paste the link to a video page or a video file and choose Download.
+
+Video Fetch reads the page to find the video's playlist or file and lets the bundled yt-dlp choose the best available video and audio. When the video and audio arrive separately, the bundled FFmpeg joins them. Video Fetch checks the finished file before it reports success. It saves only the video, never the page itself.
+
+Some pages load their player with scripts. For these, Video Fetch opens Microsoft Edge or Google Chrome, already installed on your PC, in a temporary session and can press Play to find the video. When a page offers several titles, choose one from the list.
+
+Videos are saved in Downloads > Video Fetch, named after their title. A new video never replaces an earlier one. After a download, choose Open video to play it or Open folder to find it. Show details lists the selected format.
+
+To try it, use a public test page that links the licensed short film Big Buck Bunny (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0.
+
+Video Fetch is for videos you are allowed to download. It doesn't download DRM-protected video, video that needs a sign-in or many links at once. Live streams aren't supported. Some sites block downloads or change how their pages work. Networks that require an HTTP proxy for HTTPS connections aren't supported yet.
+
+Video Fetch has no account, ads or telemetry. Its own code is open source under the MIT License. Bundled components keep their own licenses, listed under Notices in the app.
+```
+
+**Short description.** Replace it with:
+
+```text
+Paste a link to a public video page or video file. Video Fetch saves the best available playable copy in your Downloads folder, named after the video's title.
+```
+
+**Product features.** Replace features 3 and 6 with:
+
+3. Save only the video, never the page itself
+6. Name each video after its title, without replacing earlier downloads
+
+**Privacy policy.** Keep **Yes** and the same URL. The app still sends the pasted link to the site, and the earlier version's saved HTML stays on users' PCs. The [privacy statement](privacy.md) covers 1.2.0.0 and earlier versions.
+
+**Additional license terms.** Replace the pasted text with the [current terms](store-license-terms.md#terms-to-paste). Only section 5 changes: it names the `v1.2.0.0` release.
+
+**Notes for certification.** Replace step 4 of the [earlier notes](#notes-for-certification) with:
+
+```text
+4. Expected: progress through page retrieval, preparing download and transfer, then "Verified · Download complete". The selected format is 1080: 1920x1080 H.264 video with stereo AAC audio, about 488 MB and 10 min 34 s. The video is saved as Downloads\Video Fetch\Big Buck Bunny - adaptive qualities.mp4, shown under "Saved video". "Open video" plays it in the default player. "Open folder" opens File Explorer with the video selected.
+```
+
+**runFullTrust.** Keep the justification as submitted. It says the app writes to `Downloads\Video Fetch`, which is still true.
+
+**Publishing hold.** Choose **Don't publish this submission until I select Publish now**, then publish once the release and the listing have been checked.

@@ -1,6 +1,6 @@
 # Video Fetch privacy
 
-Last updated December 13, 2026. This page covers Video Fetch 1.0.0.0 for Windows from Microsoft Store, Video Fetch 1.1.1.0 for Mac, and both run from this repository. Video Fetch 1.0.0.0 for Windows still saves each run in its own folder with the page's HTML, as described under [Earlier versions](#earlier-versions).
+Last updated December 15, 2026. This page covers Video Fetch 1.2.0.0 for Windows from Microsoft Store and for Mac, and both run from this repository. Earlier versions saved each run in its own folder with the page's HTML, as described under [Earlier versions](#earlier-versions). Updating doesn't change or delete those folders.
 
 Video Fetch runs on your computer. It has no account, advertising or telemetry, and it sends nothing to its publisher. The publisher receives information only when you choose to send it, for example in a [GitHub issue](https://github.com/andremunay/video-fetch/issues).
 
@@ -19,7 +19,7 @@ Cookies that a site sets during a run are used only for that run. Video Fetch do
 
 ## Files saved on your computer
 
-Video Fetch 1.1.1.0 for Mac, and Video Fetch run from this repository, save only the finished video, in the **Video Fetch** folder inside your Downloads folder. The video is named after the video's title, for example `Big Buck Bunny.mp4`. A new video never replaces an earlier one: a name already in use gets ` (2)`, ` (3)` and so on. Video Fetch reads the page you paste in memory to find the video and its title. It doesn't save the page's HTML.
+Video Fetch 1.2.0.0 for Windows and Mac, Video Fetch 1.1.1.0 for Mac, and Video Fetch run from this repository save only the finished video, in the **Video Fetch** folder inside your Downloads folder. The video is named after the video's title, for example `Big Buck Bunny.mp4`. A new video never replaces an earlier one: a name already in use gets ` (2)`, ` (3)` and so on. Video Fetch reads the page you paste in memory to find the video and its title. It doesn't save the page's HTML.
 
 While a run is in progress, the download is kept in a hidden folder whose name starts with `.video-fetch-`, inside **Video Fetch**. When the video is verified, Video Fetch moves it to its name and deletes the hidden folder. It also deletes the hidden folder when a run fails or is cancelled, or when you close the window. If one is left behind, for example after a power cut, the next run deletes it once it is more than a day old. A run marks its hidden folder as its own while it runs, so Video Fetch never deletes the folder of a run that is still going, or a folder it didn't make.
 
@@ -42,7 +42,7 @@ After a run, **Copy support summary** copies a short text to the clipboard. Noth
 
 ## Earlier versions
 
-Video Fetch 1.0.0.0 for Windows and 1.1.0.0 for Mac create a new folder for each run under **Downloads → Video Fetch**, named with the date, time and a random suffix. Besides the video (`video.mp4` or another video file), the folder can contain `page.dump`, the original HTML of the page you pasted, and `rendered.dump` and `rendered-retry.dump`, the page as the browser rendered it. An unfinished download leaves files ending in `.part`. For a private or signed-in link, these files can include names, email addresses, session tokens or other details from that page. Check them before you share them, and delete the run folder to delete them.
+Video Fetch 1.0.0.0 for Windows and 1.1.0.0 for Mac created a new folder for each run under **Downloads → Video Fetch**, named with the date, time and a random suffix. Besides the video (`video.mp4` or another video file), the folder can contain `page.dump`, the original HTML of the page you pasted, and `rendered.dump` and `rendered-retry.dump`, the page as the browser rendered it. An unfinished download leaves files ending in `.part`. For a private or signed-in link, these files can include names, email addresses, session tokens or other details from that page. Updating to 1.2.0.0, or uninstalling Video Fetch, leaves these folders in place. Check them before you share them, and delete the run folder to delete them.
 
 ## Contact
 
