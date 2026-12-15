@@ -54,6 +54,15 @@ class ProgressEventsTests(unittest.TestCase):
         self.assertIn("unreadable progress", self.events[0]["message"])
         self.assertEqual(self.events[-1]["message"], "last diagnostic")
 
+    def test_the_generic_extractor_warning_is_hidden_only_where_it_is_expected(self):
+        warning = "WARNING: [generic] Falling back on generic information extractor"
+        command = f"print({warning!r}); print('last diagnostic')"
+        self.assertEqual(run_downloader([sys.executable, "-c", command], generic_expected=True), 0)
+        self.assertEqual([event["message"] for event in self.events], ["last diagnostic"])
+        self.events.clear()
+        self.assertEqual(run_downloader([sys.executable, "-c", command]), 0)
+        self.assertEqual([event["message"] for event in self.events], [warning, "last diagnostic"])
+
     def test_site_denial_preserves_upstream_message_and_reports_the_site(self):
         command = "print('ERROR: [vimeo] Account authentication is required'); raise SystemExit(1)"
         with self.assertRaisesRegex(DownloadError, "Vimeo denied signed-out access"):

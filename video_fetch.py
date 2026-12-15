@@ -31,7 +31,9 @@ from browser_download import BrowserMP4, browser_downloads, release_unused_brows
 from progress_events import failure_code, report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
 from output_name import claim_name, file_title, generic_stem, url_stem
-from site_pages import POST_EXTRACTORS, PostEntry, PublishedPlayer, post_id, post_site, post_target, vimeo_video_id
+from site_pages import (POST_EXTRACTORS, THREADS_ACCEPT, PostEntry, PublishedPlayer, post_id, post_site, post_target,
+                        threads_blocks, threads_code, threads_complete, threads_page, threads_post, threads_videos,
+                        vimeo_video_id)
 
 
 REQUEST_TIMEOUT = 10
@@ -105,6 +107,8 @@ class Candidate:
     # Content-Disposition file name of a direct media response. Both name the file.
     page_title: str = field(default="", compare=False, repr=False)
     file_name: str = field(default="", compare=False, repr=False)
+    # The DASH master of a "DASH" source, read from its page in memory during this run.
+    manifest: bytes | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -170,12 +174,22 @@ def youtube_watch_url(url: str) -> str | None:
 class HTTPRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         newurl = http_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if request is not None:
+            # Ask for HTML at each Threads address the page redirects to, and only there.
+            for fields in (request.headers, request.unredirected_hdrs):
+                fields.pop("Accept", None)
+            if threads_page(newurl):
+                request.add_header("Accept", THREADS_ACCEPT)
+        return request
 
 
 def fetch(url: str) -> Candidate | FetchedPage:
     playback = Playback()
-    request = Request(url, headers={"Accept-Encoding": "gzip, deflate", "User-Agent": USER_AGENT})
+    headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": USER_AGENT}
+    if threads_page(url):
+        headers["Accept"] = THREADS_ACCEPT  # Only for Threads, so other sites' responses don't change.
+    request = Request(url, headers=headers)
     with build_opener(HTTPRedirects(), HTTPCookieProcessor(playback.cookies)).open(request, timeout=REQUEST_TIMEOUT) as response:
         final_url = response.url
         # An explicit HTML response takes precedence over a media-looking URL.
@@ -897,6 +911,154 @@ def browser_candidates(url, ad_filter, retry_unfiltered):
         return None
 
 
+THREADS_FALLBACK = "Using the Threads page without a browser; quality may be lower."
+# Threads gives a browser that names itself Chrome a larger master than it gives
+# Video Fetch's own request, a headless browser or Edge. Try Chrome first.
+THREADS_BROWSERS = (("chrome", "Google Chrome"), ("msedge", "Microsoft Edge"))
+DASH_BASE_URL = re.compile(r"<BaseURL[^>]*>\s*([^<\s]*)\s*</BaseURL>")
+# Segment addresses in a master, which resolve against the relay's address unless they are absolute.
+DASH_SEGMENT_URL = re.compile(r"""\b(?:media|initialization|sourceURL)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+# The text of each application/json script and whether the document has finished loading.
+THREADS_PAGE_DATA = """() => [document.readyState === 'complete',
+    Array.from(document.querySelectorAll('script[type="application/json"]'), script => script.textContent)]"""
+
+
+def threads_source(item):
+    """Return ("DASH", master) or ("MP4", url) for one Threads video; the progressive MP4 only without a master."""
+    manifest = item.get("video_dash_manifest")
+    if isinstance(manifest, str) and "<MPD" in manifest[:4096]:
+        # The relay serves only the master, so each address in it must name its CDN.
+        bases = DASH_BASE_URL.findall(manifest)
+        segments = ["".join(value) for value in DASH_SEGMENT_URL.findall(manifest)]
+        if bases and all(absolute_http_url(url) for url in (*bases, *segments)):
+            return "DASH", manifest.encode("utf-8")
+    versions = [version for version in item.get("video_versions") or ()
+                if isinstance(version, dict) and isinstance(version.get("url"), str)]
+
+    def area(version):
+        try:
+            return int(version.get("width") or 0) * int(version.get("height") or 0)
+        except (TypeError, ValueError):
+            return 0
+    if versions:
+        try:
+            return "MP4", http_url(max(versions, key=area)["url"])
+        except ValueError:
+            pass
+    return None
+
+
+def absolute_http_url(url):
+    parts = urlsplit(url)
+    return parts.scheme.lower() in {"http", "https"} and bool(parts.netloc)
+
+
+def threads_candidates(post, url):
+    """Return one title per video in the Threads post, labeled with its caption."""
+    caption = post.get("caption")
+    caption = display_label(caption["text"]) if isinstance(caption, dict) and isinstance(caption.get("text"), str) \
+        else ""
+    page = urlsplit(url)._replace(query="", fragment="").geturl()
+    items = threads_videos(post)
+    candidates = []
+    for index, item in enumerate(items, 1):
+        if (source := threads_source(item)) is None:
+            continue
+        label = caption or "Threads video"
+        if len(items) > 1:
+            label = f"Video {index} — {label}"
+        kind, value = source
+        if kind == "DASH":
+            address = page if len(items) == 1 else f"{page}#video-{index}"
+            candidates.append(Candidate(address, "DASH", label, manifest=value, page_title=caption))
+        else:
+            candidates.append(Candidate(value, "MP4", label, playback=Playback(page=page), page_title=caption))
+    return candidates
+
+
+async def launch_threads_browser(chromium, channel):
+    """Open an installed browser in a visible signed-out window, as the Vimeo player does."""
+    import package_runtime
+
+    options = {"chromium_sandbox": True} if package_runtime.ROOT else {}
+    return await chromium.launch(channel=channel, headless=False, **options)
+
+
+def rendered_threads_post(url, code):
+    """Return the post as Chrome or Edge renders its page, or None. The browser only reads the page."""
+    import asyncio
+    from contextlib import suppress
+
+    try:
+        import playwright.async_api as api
+    except ImportError:
+        return None
+    from browser_discovery import DISCOVERY_TIMEOUT, playwright_driver
+
+    async def read():
+        async with playwright_driver(api) as driver:
+            for channel, name in THREADS_BROWSERS:
+                try:
+                    browser = await launch_threads_browser(driver.chromium, channel)
+                except api.Error:
+                    continue
+                report("note", f"{name} opened the signed-out Threads post window.")
+                break
+            else:
+                report("note", "No installed Chrome or Edge browser could open the Threads post.")
+                return None
+            try:
+                page = await browser.new_page()
+                await page.goto(url, wait_until="commit")
+                while True:
+                    try:
+                        loaded, blocks = await page.evaluate(THREADS_PAGE_DATA)
+                    except api.Error:
+                        if page.is_closed() or not browser.is_connected():
+                            report("note", "The Threads post window was closed.")
+                            return None
+                        loaded, blocks = False, []  # The document was replaced while it was read.
+                    post = threads_post(blocks, code, threads_source)
+                    # A copy of the post without its media can come before the full one while the page loads.
+                    if post is not None and (loaded or threads_complete(post, threads_source)):
+                        return post
+                    if loaded:
+                        report("note", "The rendered Threads page has no data for this post.")
+                        return None
+                    await asyncio.sleep(0.25)
+            finally:
+                with suppress(asyncio.TimeoutError, api.Error):
+                    await asyncio.wait_for(browser.close(), 1)
+
+    try:
+        return asyncio.run(asyncio.wait_for(read(), DISCOVERY_TIMEOUT))
+    except asyncio.TimeoutError:
+        report("note", f"The browser did not supply the Threads post within {DISCOVERY_TIMEOUT} seconds.")
+    except (api.Error, OSError, ValueError) as error:
+        report("note", f"The browser could not read the Threads post: {display_label(str(error))[:200]}")
+    return None
+
+
+def discover_threads(url, html):
+    """Return the post's titles, from the rendered page when a browser opens, else from the static page html."""
+    code = threads_code(url)
+    report("stage", "Opening the Threads post in a signed-out browser window.", stage="Browser discovery")
+    post = rendered_threads_post(url, code)
+    candidates = threads_candidates(post, url) if post is not None else []
+    if not candidates:
+        # The rendered page may hold only a copy of the post without its media; the static page may not.
+        report("note", THREADS_FALLBACK)
+        if (static := threads_post(threads_blocks(html), code, threads_source)) is not None:
+            post = static
+        if post is None:
+            report("note", "The Threads page has no data for this post.")
+            return []
+        candidates = threads_candidates(post, url)
+    if not candidates:
+        report("note", "This Threads post has no video.")
+    return candidates
+
+
 def page_playback(page):
     context = page.playback or Playback()
     policy = header_referrer_policy(",".join(page.headers.get_all("Referrer-Policy", [])))
@@ -963,6 +1125,8 @@ def discover_page(url, result, retry_unfiltered=prompt_retry_unfiltered):
     target = post_target(url, result.url)
     if site := post_site(target):
         report("stage", f"Looking up the video identified by this {site} page.", stage="Site discovery")
+        if site == "Threads":
+            return discover_threads(target, html), title
         try:
             source = site_video(site, result, html, target=target)
             candidates = (discover_post_entries(source, site)
@@ -1154,6 +1318,9 @@ def download_title(url, result, folder, started, choose, retry_unfiltered) -> in
         # Last, the media file's own name: Holiday.mp4, but not master.m3u8. A post's URL names no file.
         direct_url=result.url if direct else "" if selected.kind in {"Site video", "YouTube"} else selected.url,
     )
+    if video.suffix and stem.lower().endswith(video.suffix.lower()) and len(stem) > len(video.suffix):
+        # A title that is a file name, as Internet Archive gives, already ends in the saved extension.
+        stem = stem[:-len(video.suffix)].rstrip(" .") or stem
     try:
         saved = claim_name(video, folder.parent, stem, video.suffix)
     except OSError as error:
