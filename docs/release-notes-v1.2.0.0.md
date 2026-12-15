@@ -4,7 +4,7 @@ Release notes for the GitHub Release `v1.2.0.0`, the first update for both platf
 
 ---
 
-Video Fetch 1.2.0.0 is out for Windows and Mac. It downloads from eleven more video sites, updates its downloader and browser components, and on Windows saves only the video.
+Video Fetch 1.2.0.0 is out for Mac and is on its way to Microsoft Store for Windows. It downloads from eleven more video sites, updates its downloader and browser components, and on Windows saves only the video.
 
 ## What changed on both platforms
 
@@ -13,7 +13,7 @@ Video Fetch 1.2.0.0 is out for Windows and Mac. It downloads from eleven more vi
 
 ## What changed on Windows (from 1.0.0.0)
 
-Microsoft Store installs this update for you. Your saved videos and folders stay where they are.
+The Windows update reaches Microsoft Store after Microsoft certifies it, and the Store then installs it for you. Your saved videos and folders stay where they are.
 
 - **Only the video is saved.** Video Fetch reads the page in memory to find the video and its title. It no longer saves `page.dump`, `rendered.dump` or `rendered-retry.dump`, and the **View HTML** and **View Rendered HTML** buttons are gone.
 - **Videos are named after their title.** A video is saved directly in **Downloads → Video Fetch**, for example `Big Buck Bunny.mp4`, instead of `video.mp4` in a dated folder. A new video never replaces an earlier one: a name already in use gets ` (2)`, ` (3)` and so on.
@@ -41,7 +41,7 @@ To check the download in Terminal: `shasum -a 256 ~/Downloads/Video-Fetch-1.2.0.
 
 ## Windows
 
-Microsoft Store installs the update from the [Store listing](https://apps.microsoft.com/detail/9NG9TST18H9N). The Store package is `Andremunay.VideoFetch` version 1.2.0.0, x64. To check now, open Microsoft Store, choose **Library**, then **Get updates**.
+The Windows update is delivered through Microsoft Store, not from this page. It becomes available after Microsoft certifies the Store submission, which happens after this release is published. Once the [Store listing](https://apps.microsoft.com/detail/9NG9TST18H9N) offers version 1.2.0.0, the Store installs it for you, or open Microsoft Store, choose **Library**, then **Get updates**. The Store package is `Andremunay.VideoFetch` version 1.2.0.0, x64.
 
 ## Build
 

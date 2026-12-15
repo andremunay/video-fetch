@@ -81,7 +81,7 @@ Upstream signs Node with six entitlements, including `allow-unsigned-executable-
 
 ## Refresh the pinned components
 
-Do this for each update release, together with the [Windows refresh](windows-build.md#refresh-the-pinned-components), so both builds ship the same Playwright and yt-dlp. [Step 14](plan/step-14.md) records the 1.2.0.0 refresh.
+Do this for each update release, together with the Windows refresh (**Refresh the pinned components** in `docs/windows-build.md`), so both builds ship the same Playwright and yt-dlp. `docs/plan/step-14.md` records the 1.2.0.0 refresh.
 
 1. **Find the latest stable releases.** Check python-build-standalone for the newest CPython 3.14 `aarch64-apple-darwin` build, PyPI for Playwright, PyObjC, greenlet, truststore, yt-dlp and yt-dlp-ejs, ffmpeg.org for FFmpeg and VideoLAN for dav1d. Keep a component that has no newer stable release, or whose refresh fails and can't be fixed in the same change, and record why.
 2. **Take each SHA-256 from upstream and check it.** Use the python-build-standalone release's `SHA256SUMS`, PyPI's file digests and Node's `SHASUMS256.txt`. Download each file and compare.

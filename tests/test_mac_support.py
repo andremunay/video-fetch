@@ -301,6 +301,18 @@ class MacNoticesTests(unittest.TestCase):
                         self.assertTrue(resolved.is_file())
                         self.assertTrue(resolved.is_relative_to(root.resolve()))
 
+    def test_every_staged_markdown_file_links_only_to_staged_files(self):
+        stage = runpy.run_path(str(self.REPO / "packaging/macos/stage.py"))
+        staged = set(stage["NOTICE_FILES"])
+        for name in sorted(path for path in staged if path.endswith(".md")):
+            text = (self.REPO / name).read_text(encoding="utf-8")
+            for target in markdown_links(text):
+                linked = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+                with self.subTest(document=name, link=target):
+                    # Notices and the media tools source archive hold only NOTICE_FILES, so a link
+                    # to anything else would be broken there.
+                    self.assertIn(linked, staged)
+
 
 TREE = r"""
 import os, subprocess, sys, time

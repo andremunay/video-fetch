@@ -56,9 +56,6 @@ def js_options(*, require_node=False):
 
 
 def configure_environment():
-    if MAC_APP:
+    # A Mac app sets ROOT too. A source checkout uses the Node.js that Playwright ships with.
+    if ROOT is not None:
         os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(bundled_node())
-    elif ROOT is not None:
-        tcl = ROOT / "runtime" / "tcl"
-        os.environ.update(TCL_LIBRARY=str(tcl / "tcl8.6"), TK_LIBRARY=str(tcl / "tk8.6"),
-                          PLAYWRIGHT_NODEJS_PATH=str(bundled_node()))

@@ -492,3 +492,7 @@ class StoreLicenseTermsTests(unittest.TestCase):
                        "this section limits no right in any other component",
                        "apply instead of the Microsoft Store Standard Application License Terms"):
             self.assertIn(phrase, flat)
+        # The Windows package no longer ships Tcl/Tk, so the terms must not list it.
+        self.assertNotIn("Tcl/Tk", flat)
+        # The maintainer notes record the pasted text's length without its final line break.
+        self.assertIn(f"The text below is {len(terms.rstrip()):,} characters", page)

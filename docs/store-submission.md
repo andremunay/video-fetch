@@ -58,7 +58,7 @@ Video Fetch has no account, ads or telemetry. Its own code is open source under 
 | --- | --- |
 | [`store/video-fetch-download-complete.png`](store/video-fetch-download-complete.png) | Verified and saved: the licensed film Big Buck Bunny at 1920×1080, ready to open. Big Buck Bunny (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0. |
 
-It is a 1366 × 768 screen capture of the real window, run from the Step 10 build layout with its visible frame sized to 1366 × 768. Gray boxes cover the local Downloads path prefix. The PNG files hold only image chunks. Add more screenshots only of the real app, for example the local fixture with **Show details** open.
+It is a 1366 × 768 screen capture of the real window, with its visible frame sized to 1366 × 768. It was first taken from the Step 10 build layout and retaken from the 1.2.0.0 build layout for the [update](#update-to-1200). Gray boxes cover the local Downloads path prefix. The PNG files hold only image chunks. Add more screenshots only of the real app, for example the local fixture with **Show details** open.
 
 **Decision (owner, December 7, 2026).** Upload only this screenshot. A title-list capture of the Mux page would show the names of other test streams, including a broadcaster's, so it is left out under policy 11.2.
 
@@ -206,10 +206,10 @@ This section lists what changes in Partner Center for the first update, version 
 
 **Packages.** Upload the unsigned 1.2.0.0 MSIX built from the tagged commit. Partner Center replaces 1.0.0.0 with it. Don't upload the `-dev.msix` or `-dev.cer`.
 
-**What's new in this version** (up to 1,500 characters; this text is 697 characters):
+**What's new in this version** (up to 1,500 characters; this text is 626 characters):
 
 ```text
-Video Fetch now downloads from eleven more video sites, including Pinterest, Telegram, Threads, Bluesky and other public video sites. When a post has several videos, choose which one to save.
+Video Fetch now downloads from eleven more public video sites. When a post has several videos, choose which one to save.
 
 Video Fetch now saves only the video, never the page's HTML. Videos are saved directly in Downloads > Video Fetch, named after their title, and a new video never replaces an earlier one. Open folder selects the video in File Explorer. A failed or cancelled download leaves nothing behind.
 
@@ -247,9 +247,11 @@ Paste a link to a public video page or video file. Video Fetch saves the best av
 3. Save only the video, never the page itself
 6. Name each video after its title, without replacing earlier downloads
 
+**Screenshots.** Replace the screenshot with the retaken [`store/video-fetch-download-complete.png`](store/video-fetch-download-complete.png), with the same caption: "Verified and saved: the licensed film Big Buck Bunny at 1920×1080, ready to open. Big Buck Bunny (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0." The earlier capture showed a saved HTML line, a dated folder's `video.mp4` and version 1.0.0.0. The new one is a 1366 × 768 capture of the real 1.2.0.0 window, made as described under [Screenshots](#store-listing-english-united-states) from the unpacked 1.2.0.0 build layout, and shows the video saved as `Video Fetch\Big Buck Bunny - adaptive qualities.mp4`.
+
 **Privacy policy.** Keep **Yes** and the same URL. The app still sends the pasted link to the site, and the earlier version's saved HTML stays on users' PCs. The [privacy statement](privacy.md) covers 1.2.0.0 and earlier versions.
 
-**Additional license terms.** Replace the pasted text with the [current terms](store-license-terms.md#terms-to-paste). Only section 5 changes: it names the `v1.2.0.0` release.
+**Additional license terms.** Replace the pasted text with the [current terms](store-license-terms.md#terms-to-paste). Two sections change: section 2 no longer lists Tcl/Tk, which 1.2.0.0 doesn't ship, and section 5 names the `v1.2.0.0` release.
 
 **Notes for certification.** Replace step 4 of the [earlier notes](#notes-for-certification) with:
 
