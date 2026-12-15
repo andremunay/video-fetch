@@ -40,6 +40,7 @@ from video_fetch import (GENERIC_TYPES, HTML_TYPES, MEDIA_TYPES, REQUEST_TIMEOUT
 
 PLAYLIST_ATTRIBUTES = {"#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF", "#EXT-X-RENDITION-REPORT"}
 MIME_HLS = "application/vnd.apple.mpegurl"
+MIME_DASH = "application/dash+xml"
 
 
 class DownloadError(Exception):
@@ -201,6 +202,9 @@ class MediaRelay(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), RelayHandler)
         self.browser_mp4 = candidate.browser_mp4
         self.root = candidate.url
+        # A DASH master read from a page in this run. Its media URLs are absolute and signed,
+        # so yt-dlp requests them from their CDN directly.
+        self.dash = candidate.manifest if candidate.kind == "DASH" else None
         self.ad_filter = candidate.ad_filter
         self.root_blocked = False
         self.playback = (candidate.playback or Playback()).snapshot()
@@ -243,7 +247,7 @@ class MediaRelay(ThreadingHTTPServer):
             return cached
 
     def register(self, url, kind=None, variables=None, inherited=None):
-        suffix = {"HLS": ".m3u8", "MP4": ".mp4"}.get(kind)
+        suffix = {"HLS": ".m3u8", "MP4": ".mp4", "DASH": ".mpd"}.get(kind)
         if suffix is None:
             extension = re.search(r"\.[a-zA-Z0-9]{1,8}$", urlsplit(url).path)
             suffix = extension[0] if extension else ""
@@ -331,6 +335,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         url, kind, variables, inherited = resource
+        if kind == "DASH":
+            self.send_manifest(url)
+            return
         headers = {"Range": self.headers["Range"]} if "Range" in self.headers and kind != "HLS" else None
         responded = False
         self.close_connection = True
@@ -384,6 +391,23 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (DownloadError, HTTPException, OSError, ValueError, zlib.error) as error:
             if not responded:
                 self.send_error(502, explain=str(error))
+
+    def send_manifest(self, url):
+        body = self.server.dash
+        if url != self.server.root or body is None:
+            self.send_error(404)
+            return
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", MIME_DASH)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command == "GET":
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
     def send_playlist(self, final, body, variables, inherited, store_as=None):
         capture = None
@@ -460,6 +484,11 @@ def downloader_line(line):
         report("note", line.rstrip())
 
 
+# Video Fetch gives yt-dlp's generic extractor a media address on purpose, such as a DASH master on
+# the relay, so this warning only describes the intended path.
+GENERIC_FALLBACK = "WARNING: [generic] Falling back on generic information extractor"
+
+
 def run_downloader(args, *, site=None):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -472,6 +501,8 @@ def run_downloader(args, *, site=None):
                         "login is required", "you need to log in", "only available for registered users",
                         "redirected to the login page")):
                     access_denied = True
+                if line.rstrip() == GENERIC_FALLBACK:
+                    continue
                 try:
                     downloader_line(line)
                 except (ValueError, TypeError, AttributeError, OverflowError):
@@ -498,6 +529,18 @@ def post_extractor_options(site, url):
     selected = site == "X" and re.search(r"/video/\d+/?$", urlsplit(url).path)
     return ["--use-extractors", POST_EXTRACTORS[site],
             "--no-playlist" if selected else "--yes-playlist"]
+
+
+# Native post video IDs use ASCII numbers, letters, hyphens and underscores. An
+# Internet Archive file is named item/path within the item, which can hold any printable text.
+POST_ENTRY_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+ARCHIVE_ENTRY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[^\x00-\x1f\x7f]{1,512}")
+VK_VIDEO_ID = re.compile(r"-?\d+_\d+")
+
+
+def entry_id_allowed(site, media_id):
+    return bool(POST_ENTRY_ID.fullmatch(media_id)
+                or site == "Internet Archive" and ARCHIVE_ENTRY_ID.fullmatch(media_id))
 
 
 def discover_post_entries(candidate, site):
@@ -527,9 +570,8 @@ def discover_post_entries(candidate, site):
                         if (not isinstance(parent, str) or post_site(parent) != site
                                 or post_id(site, parent) != post_id(site, candidate.url)):
                             continue
-                    # Native post video IDs use ASCII numbers, letters, hyphens and underscores.
-                    # Only these identifiers can become part of a downloader filter.
-                    if (not isinstance(media_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", media_id)
+                    # Only these identifiers can become part of a downloader filter, escaped as a pattern.
+                    if (not isinstance(media_id, str) or not entry_id_allowed(site, media_id)
                             or (index is not None and (type(index) is not int or index < 1))):
                         raise DownloadError(f"The {site} extractor returned an invalid video identifier.")
                     label = display_label(row.get("title") or candidate.label)
@@ -540,6 +582,12 @@ def discover_post_entries(candidate, site):
             raise DownloadError(f"The {site} extractor found no on-demand videos on this post.", failure="no-media")
         if len(candidates) > 1 and any(c.post_entry.index is None for c in candidates):
             raise DownloadError(f"The {site} extractor returned several videos without attachment positions.")
+        if site == "VK":
+            # A wall post lists its videos in no fixed order, so a position could name another video
+            # when the post is read again. Download the chosen video from its own page instead.
+            candidates = [replace(c, url=f"https://vk.com/video{c.post_entry.id}", post_entry=PostEntry(c.post_entry.id, None))
+                          if c.post_entry.index is not None and VK_VIDEO_ID.fullmatch(c.post_entry.id) else c
+                          for c in candidates]
         return candidates
 
 
@@ -663,7 +711,7 @@ def download(candidate, folder):
                         match_filter += " & !playlist_index"
                     # Refuse a replacement title if the post changes between
                     # discovery and transfer, even when its position is reused.
-                    match_filter += f" & id~='^{entry.id}$'"
+                    match_filter += f" & id~='^{re.escape(entry.id)}$'"
                 else:
                     match_filter += " & !playlist_index"
                     args.extend(["--playlist-end", "1"])
@@ -678,6 +726,9 @@ def download(candidate, folder):
             args.extend(["--user-agent", (playback or Playback()).user_agent, "--", candidate.url])
         else:
             args.extend(["--proxy", ""])
+            if candidate.kind == "DASH":
+                # The relay serves only the master. Verify its CDN with the system's trust store.
+                args.extend(["--compat-options", "no-certifi"])
             if candidate.alternatives:
                 info = player_formats(candidate, stack, executable, ffprobe)
                 info_path = Path(work) / "player.json"

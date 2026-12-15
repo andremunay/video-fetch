@@ -54,7 +54,8 @@ class FileTitleOrderTests(unittest.TestCase):
         self.assertEqual(file_title(started=STARTED, extractor_title="Video", page_title="Page"), "Video")
 
     def test_generic_detection(self):
-        for label in ("", "video", "Media source", "Vimeo video", "X video", "youtube WATCH page", "Play"):
+        for label in ("", "video", "Media source", "Vimeo video", "X video", "youtube WATCH page", "Play",
+                      "Threads video", "OK.ru video", "Internet Archive video"):
             self.assertTrue(generic_label(label), label)
         for label in ("Selected feature", "Big Buck Bunny - adaptive qualities", "A video"):
             self.assertFalse(generic_label(label), label)

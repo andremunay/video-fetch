@@ -29,7 +29,8 @@ GENERIC_STEMS = {"video", "index", "master", "playlist", "manifest", "stream", "
 # Labels Video Fetch or a player gives a source when the page names no title.
 GENERIC_LABELS = GENERIC_STEMS | {"media source", "youtube watch page", "untitled", "play", "watch", "download",
                                   "video file", "video player", "player"}
-SITE_LABEL = re.compile(r"(?:reddit|vimeo|youtube|facebook|instagram|x|tiktok|linkedin|bilibili|dailymotion) video")
+SITE_LABEL = re.compile(r"(?:reddit|vimeo|youtube|facebook|instagram|x|tiktok|linkedin|bilibili|dailymotion|pinterest"
+                        r"|telegram|kick|threads|vk|internet archive|ok\.ru|rutube|bluesky|niconico) video")
 # Separators and characters that Windows or macOS refuse, or that Finder shows as "/".
 SEPARATORS = re.compile(r"\s*[/\\|]+\s*")
 COLON = re.compile(r"\s*:+(?:\s+|$)")
