@@ -8,6 +8,8 @@ Step 14 ships this work in the first maintenance release, so this step comes bef
 
 **Status, December 14, 2026: implemented, with pending owner checks.** The routes, the Threads reader and the docs are on branch `claude/step-15-more-sites`, based on `84e6e12`, committed as `d2536eb` plus the review fixes. Automated checks and the live runs below passed on Windows and on the Mac from source, except where noted. Pending: playback through **Open video** (especially the VP9 Threads file on the Mac), the Mac window checks, the Mac A9 run (which needs Chrome moved aside with the owner's agreement), the remaining Windows progress-window runs for A4, a live multi-video VK wall post, and the survey's source and month. See [Status and evidence](#status-and-evidence).
 
+**Update, December 15, 2026.** The owner folded this step's pending owner checks into [Step 14](step-14.md), the 1.2.0.0 release that ships these sites. They run on the 1.2.0.0 candidates. On those candidates, with yt-dlp 2026.12.12, the remaining Windows progress-window runs for A4 passed except Internet Archive, which hit the known Windows certificate failure, the Mac window checks passed for Threads, Telegram, Pinterest, Bluesky and a failing Niconico page, and every sample gave the same result as below on Windows and the Mac, apart from the known Internet Archive certificate failure on Windows. Still pending on the owner: **Open video** playback, the Mac A9 run with Chrome moved aside, a live multi-video VK wall post, and the survey's source and month. See [Step 14 results](#step-14-results-on-the-1200-candidates).
+
 ## What happens now
 
 [Site compatibility](../site-compatibility.md) covers eleven sites. Nine of them are routed to a yt-dlp site extractor by `site_pages.POST_PATHS`: `video_fetch.discover_page` sees a matching host and path, reports **Looking up the video identified by this … page.**, and passes the post to yt-dlp. YouTube watch pages fall back to yt-dlp's YouTube extractor, and Twitch goes through generic static discovery.
@@ -173,3 +175,15 @@ All runs on December 14, 2026, signed out, from the Step 15 code on branch `clau
 
 - **Snapchat stays unrouted.** yt-dlp's `SnapchatSpotlight` fails on every tested Spotlight with **Unable to extract next.js data** in 2026.11.23 and 2026.12.06, and Spotlight links redirect to `/@user/spotlight/…`, which it doesn't accept. Generic static discovery already saves the Spotlight's own MP4, so routing would only break it. Revisit when a yt-dlp release fixes the extractor (Step 14 owns updates).
 - **Windows certificate store.** The development PC's intermediate store holds an expired `ISRG Root X2` cross-sign, which OpenSSL prefers to the valid one the server sends, so yt-dlp with `--compat-options no-certifi` rejects Let's Encrypt `Root YE` hosts such as `dn711100.ca.archive.org` and `video.bsky.app`. Windows' own verifier and the Mac accept them. This predates Step 15 and affects any site on that chain; it needs its own change.
+
+### Step 14 results on the 1.2.0.0 candidates
+
+Run on December 15, 2026 from commit `f5e654b` (branch `claude/step-14-first-update`) with yt-dlp 2026.12.12, Python 3.14.11 and Playwright 1.66.0. Windows: Chrome 159.0.8154.59 and Edge 159.0.4402.55. Mac: macOS 27.2.1 with Chrome 157.0.8103.78. [Step 14](step-14.md#status-and-evidence) has the commands.
+
+| # | Result | Evidence |
+| --- | --- | --- |
+| A4 | Windows progress-window runs passed, except Internet Archive | The 1.2.0.0 progress window from the staged MSIX layout, driven through its own handlers (URL typed into the field, `start`, title choice through `select`), saved Pinterest (`V_720P`), Kick (`0`), Telegram 340 (`0`), RUTUBE (`m3u8-4031-1`), Bluesky (`blob`) and OK.ru (`sd`, on the second try; the first ended with yt-dlp's **Unable to extract player**), each with **Verified · Download complete** and **Open video** and **Open folder** enabled. The Internet Archive item failed at **Preparing download** with **certificate has expired** (the known Windows certificate store issue); the support summary named `archive.org` and `download-failed`. The CLI rerun of all eleven samples matched the [compatibility table](../site-compatibility.md#recheck-for-1200-step-14). |
+| A5 | Passed | The eleven samples from source on the Mac gave the same format IDs, dimensions and seconds, and decoded. Internet Archive saved the original MPEG-1. |
+| Mac window | Passed | `tests/mac_window_check.py` with the 1.2.0.0 ad hoc app: Threads (VP9 1080×1920, 45.83 s), Telegram Tips 244 (second title, 496×848, 14.50 s), Pinterest and Bluesky completed and each added exactly its video; `https://www.nicovideo.jp/watch/so38016254` ended **Failed · Preparing download** and added nothing. |
+| A6, A9 | Pending (owner) | **Open video** playback, including the VP9 Threads file on the Mac, and the Mac A9 run with Chrome moved aside. |
+

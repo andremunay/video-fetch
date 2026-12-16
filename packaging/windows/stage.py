@@ -18,8 +18,8 @@ MEDIA = {
     "ffmpeg.exe": "b040072ce9cf17735fa348661e2ca8ec7b21cc536e74c581976faf13839b21cd",
     "ffprobe.exe": "8ffec3fd1e67ce3d98e0b70e882a2f7f549293b87fa932ed83c2ca2564ff782f",
 }
-NODE_SHA256 = "f5109dc868ec38703ad8f305e0aceece717cb60d4889873f434017af4e96cccb"
-NOTICES_SHA256 = "94729b090ada08bd0b02b625c1057d25a06ec475c4f164a95887e81e64aa133f"
+NODE_SHA256 = "0f5adbd4ce3862a1e2105a32f0eeef8343ce57292547ca2e41b2f82ffb86dc73"
+NOTICES_SHA256 = "1a81d4fe4965bd97e214e50b8b27824871e4f652dfd9dee7368870ef12df067b"
 APP_FILES = (
     "browser_discovery.py", "browser_download.py", "browser_observer.js", "download_video.py",
     "hls_body.py", "http_transport.py", "output_name.py", "package_runtime.py", "platform_support.py", "playback.py",
@@ -185,8 +185,6 @@ def stage_runtime(image, runtime, inputs):
     for path in (image / "DLLs").iterdir():
         if path.suffix in (".dll", ".pyd") and not path.name.startswith(("_test", "_ctypes_test")):
             shutil.copyfile(path, runtime / "DLLs" / path.name)
-    for name in ("tcl8", "tcl8.6", "tk8.6", "dde1.4", "reg1.3"):
-        shutil.copytree(image / "tcl" / name, runtime / "tcl" / name, ignore=shutil.ignore_patterns("demos"))
 
     packages = runtime / "Lib" / "site-packages"
     for name, path in inputs.items():
