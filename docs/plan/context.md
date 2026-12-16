@@ -1,0 +1,5 @@
+# Release and attribution
+
+Video Fetch 1.0.0.0 is live as a free Microsoft Store app, andremunay.com/video-fetch links to the Store listing, and a notarized Mac app for Apple silicon (version 1.1.1.0) downloads from andremunay.com. For the public release, a visitor goes from the Software section of andremunay.com to the free Microsoft Store listing, installs Video Fetch, pastes a link and opens the saved video. GitHub hosts the source. Microsoft signs and distributes the certified MSIX and delivers updates. [Release behavior and sample sources](../../docs/product.md) · [Microsoft Store distribution](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/choose-distribution-path)
+
+The public film example throughout the steps is *Big Buck Bunny* © 2008 Blender Foundation, www.bigbuckbunny.org, licensed under CC BY 3.0. Keep the credits when sharing the complete film. [Credit instructions](https://peach.blender.org/about/) · [License](https://creativecommons.org/licenses/by/3.0/)
