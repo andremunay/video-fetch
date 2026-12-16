@@ -1,6 +1,6 @@
 # Video Fetch 1.2.0.0: release notes
 
-Release notes for the GitHub Release `v1.2.0.0`, the first update for both platforms, built from `<release commit>`. The owner fills in the placeholders in angle brackets from the signed builds before publishing.
+Release notes for the GitHub Release `v1.2.0.0`, the first update for both platforms, built from `f99cb6d6497c3be85997cbe95fae33062c608916`.
 
 ---
 
@@ -31,7 +31,7 @@ Download the new disk image and replace the app in Applications. Your saved vide
 
 ## Download for Mac
 
-- **Video-Fetch-1.2.0.0-macOS-arm64.dmg** (`<bytes>` bytes), SHA-256 `<sha256>`
+- **Video-Fetch-1.2.0.0-macOS-arm64.dmg** (90,833,638 bytes), SHA-256 `81088c4277d99b7ab1dcad1e255d99dd45379f4386f607f4473868faaf23ea16`
 - Requirements: a Mac with Apple silicon (M1 or later) and macOS 13.5 or later. Google Chrome or Microsoft Edge must be installed for pages that load their player with scripts.
 - Signed with the Developer ID of Andremunay LLC (88K8R9BVAR) and notarized by Apple. The ticket is stapled to both the app and the disk image.
 
@@ -54,9 +54,9 @@ Both are built from this tag.
 
 Each app's **Notices** button opens its license texts and notices. [docs/windows-dependencies.md](https://github.com/andremunay/video-fetch/blob/v1.2.0.0/docs/windows-dependencies.md) and [docs/macos-dependencies.md](https://github.com/andremunay/video-fetch/blob/v1.2.0.0/docs/macos-dependencies.md) list every component with its source and license. yt-dlp's Windows executable is under GPL-3.0-or-later, and FFmpeg and ffprobe are under LGPL-2.1-or-later.
 
-- **Video-Fetch-1.2.0.0-x64-media-tools-sources.zip** (`<bytes>` bytes), SHA-256 `<sha256>`: the FFmpeg 9.1, dav1d 1.5.5 and toolchain sources, the build script, configuration and build records for the Windows media tools. They are the same builds as in 1.0.0.0.
-- **Video-Fetch-1.2.0.0-x64-yt-dlp-sources.zip** (`<bytes>` bytes), SHA-256 `<sha256>`: the complete corresponding source for yt-dlp 2026.12.12 for Windows and the components it bundles.
-- **Video-Fetch-1.2.0.0-arm64-media-tools-sources.zip** (`<bytes>` bytes), SHA-256 `<sha256>`: the FFmpeg 9.1 and dav1d 1.5.5 sources, the build script, configuration and source list for the Mac media tools. They are the same builds as in 1.1.1.0.
+- **Video-Fetch-1.2.0.0-x64-media-tools-sources.zip** (301,899,073 bytes), SHA-256 `e6833b992afdb065aa11f5757d7a4ec479c3b16c72699a1cb106b9622fbb31cb`: the FFmpeg 9.1, dav1d 1.5.5 and toolchain sources, the build script, configuration and build records for the Windows media tools. They are the same builds as in 1.0.0.0.
+- **Video-Fetch-1.2.0.0-x64-yt-dlp-sources.zip** (224,903,758 bytes), SHA-256 `1ef65a76279877e9e1d32b9724b8819fa2ee400a102dbbccaa563403ab724d78`: the complete corresponding source for yt-dlp 2026.12.12 for Windows and the components it bundles.
+- **Video-Fetch-1.2.0.0-arm64-media-tools-sources.zip** (14,014,729 bytes), SHA-256 `16b3712a12269d860ca661d1028b97343c9694db25ffe58971f2b75136b3be74`: the FFmpeg 9.1 and dav1d 1.5.5 sources, the build script, configuration and source list for the Mac media tools. They are the same builds as in 1.1.1.0.
 
 These notes, and the commit that records the final hashes in [Step 14](https://github.com/andremunay/video-fetch/blob/main/docs/plan/step-14.md), are the authoritative record of the archive hashes. If a download does not work, ask for the source in [GitHub Issues](https://github.com/andremunay/video-fetch/issues). It stays available for as long as this version is distributed and for at least three years after that.
 
