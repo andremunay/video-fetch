@@ -22,6 +22,18 @@ from step1_fixture import BASED_HTML, GENERIC_HTML, PLAIN_HTML, FixtureHandler
 import video_fetch
 
 
+class PageTitleTests(unittest.TestCase):
+    def test_joined_emoji_survives_in_the_saved_title(self):
+        title = "Family 👩\u200d👩\u200d👧"
+        for html in (f'<meta property="og:title" content="{title}">',
+                     f'<meta name="twitter:title" content="{title}">',
+                     f"<title>{title}</title>"):
+            with self.subTest(html=html):
+                parsed = video_fetch.page_title(html)
+                self.assertEqual(parsed, title)
+                self.assertEqual(video_fetch.file_title(started=None, page_title=parsed), title)
+
+
 class LauncherProgramTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

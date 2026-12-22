@@ -30,7 +30,7 @@ from playback import Playback, REFERRER_POLICIES, USER_AGENT, header_referrer_po
 from browser_download import BrowserMP4, browser_downloads, release_unused_browsers
 from progress_events import failure_code, report
 from hls_body import ManifestTooLarge, SNIFF_BYTES, manifest_body
-from output_name import claim_name, file_title, generic_stem, url_stem
+from output_name import JOINERS, claim_name, file_title, generic_stem, url_stem
 from site_pages import (POST_EXTRACTORS, THREADS_ACCEPT, PostEntry, PublishedPlayer, post_id, post_site, post_target,
                         threads_blocks, threads_code, threads_complete, threads_page, threads_post, threads_videos,
                         vimeo_video_id)
@@ -734,7 +734,7 @@ class PageTitle(HTMLParser):
     def title(self):
         for value in (self.meta.get("og:title"), self.meta.get("twitter:title"),
                       self.text if self.text is not None else "".join(self.parts or ())):
-            if label := display_label(value or ""):
+            if label := display_label(value or "", keep_joiners=True):
                 return label
         return ""
 
@@ -815,8 +815,9 @@ def resource_url(url: str) -> str:
     return url
 
 
-def display_label(label: str) -> str:
-    return "".join(character for character in " ".join(label.split()) if character.isprintable())
+def display_label(label: str, *, keep_joiners: bool = False) -> str:
+    return "".join(character for character in " ".join(label.split())
+                   if character.isprintable() or (keep_joiners and character in JOINERS))
 
 
 def discover(html: str, final_url: str, *, document_base: str | None = None, playback=None,
